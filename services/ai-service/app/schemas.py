@@ -1,0 +1,345 @@
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+
+class StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+
+class AnalyzeOptions(StrictModel):
+    detect_structure: bool = True
+    detect_beats: bool = True
+    detect_emotion: bool = True
+    analyze_lyrics: bool = True
+
+
+class AnalyzeRequest(StrictModel):
+    project_id: str | None = None
+    audio_asset_id: str
+    audio_path: str
+    lyrics_text: str | None = None
+    options: AnalyzeOptions = Field(default_factory=AnalyzeOptions)
+
+
+class BeatEvent(StrictModel):
+    timestamp: float
+    beat_index: int
+    bar_index: int
+    strength: float = Field(ge=0, le=1)
+    event_type: str = "beat"
+
+
+class SongSection(StrictModel):
+    id: str
+    section_type: str
+    start_time: float = Field(ge=0)
+    end_time: float = Field(gt=0)
+    confidence: float = Field(ge=0, le=1)
+    order_index: int
+    energy: float = Field(default=0, ge=0, le=1)
+    label: str = ""
+
+
+class LyricLine(StrictModel):
+    id: str
+    line_index: int
+    text: str
+    start_time: float | None = Field(default=None, ge=0)
+    end_time: float | None = Field(default=None, ge=0)
+    section_id: str | None = None
+    emotion: str = "neutral"
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class EmotionPoint(StrictModel):
+    timestamp: float
+    valence: float = Field(ge=-1, le=1)
+    arousal: float = Field(ge=0, le=1)
+    intensity: float = Field(ge=0, le=1)
+    emotion_label: str
+    source: str = "signal"
+
+
+class MusicAnalysis(StrictModel):
+    id: str
+    audio_asset_id: str
+    duration: float
+    bpm: float
+    key_signature: str = "unknown"
+    time_signature: str = "4/4"
+    beats: list[BeatEvent]
+    sections: list[SongSection]
+    lyrics: list[LyricLine]
+    emotion_curve: list[EmotionPoint]
+    confidence: float = Field(ge=0, le=1)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class AnalysisPatch(StrictModel):
+    bpm: float | None = Field(default=None, gt=0, le=300)
+    key_signature: str | None = None
+    sections: list[SongSection] | None = None
+    lyrics: list[LyricLine] | None = None
+    reason: str | None = None
+
+
+class StoryOptions(StrictModel):
+    ending_type: str = "flexible"
+    character_count: Literal["auto"] | int = "auto"
+    allow_dialogue: bool = False
+
+
+class StoryGenerateRequest(StrictModel):
+    analysis_id: str | None = None
+    analysis: MusicAnalysis | None = None
+    narrative_mode: Literal["imagery_expansion", "narrative_adaptation", "symbolic_fable"] = "imagery_expansion"
+    story_style: str = "cinematic"
+    story_options: StoryOptions = Field(default_factory=StoryOptions)
+    candidate_count: int = Field(default=1, ge=1, le=4)
+
+    @model_validator(mode="after")
+    def needs_analysis(self):
+        if not self.analysis_id and not self.analysis:
+            raise ValueError("analysis_id 或 analysis 必须提供一个")
+        return self
+
+
+class Character(StrictModel):
+    id: str
+    name: str
+    role: str
+    description: str
+    appearance: list[str]
+    personality: list[str]
+    costume: list[str]
+    arc: str
+
+
+class StoryEvent(StrictModel):
+    id: str
+    title: str
+    description: str
+    event_type: str
+    start_time: float
+    end_time: float
+    order_index: int
+    music_section_id: str | None = None
+    emotion: str = ""
+
+
+class MusicMapping(StrictModel):
+    section_id: str
+    story_event_id: str
+    intensity: float = Field(ge=0, le=1)
+    visual_idea: str
+
+
+class Story(StrictModel):
+    id: str
+    analysis_id: str
+    version: int = 1
+    title: str
+    theme: str
+    logline: str
+    synopsis: str
+    narrative_mode: str
+    narrative_style: str
+    characters: list[Character]
+    events: list[StoryEvent]
+    conflicts: list[str]
+    turning_points: list[str]
+    climax: dict[str, Any]
+    ending: dict[str, Any]
+    music_mapping: list[MusicMapping]
+    status: str = "draft"
+    is_locked: bool = False
+
+
+class StoryPatch(StrictModel):
+    title: str | None = None
+    theme: str | None = None
+    logline: str | None = None
+    synopsis: str | None = None
+    characters: list[Character] | None = None
+    events: list[StoryEvent] | None = None
+    conflicts: list[str] | None = None
+    turning_points: list[str] | None = None
+    climax: dict[str, Any] | None = None
+    ending: dict[str, Any] | None = None
+    status: str | None = None
+    is_locked: bool | None = None
+    change_summary: str = "手动修改"
+
+
+class ArtStyle(StrictModel):
+    primary: str = "cinematic_anime"
+    secondary: str = "cinematic"
+    description: str = ""
+
+
+class VisualGenerateRequest(StrictModel):
+    story_id: str | None = None
+    story: Story | None = None
+    style: ArtStyle = Field(default_factory=ArtStyle)
+    consistency_level: Literal["low", "medium", "high"] = "high"
+
+    @model_validator(mode="after")
+    def needs_story(self):
+        if not self.story_id and not self.story:
+            raise ValueError("story_id 或 story 必须提供一个")
+        return self
+
+
+class VisualBible(StrictModel):
+    id: str
+    story_id: str
+    version: int = 1
+    art_style: ArtStyle
+    color_palette: list[dict[str, str]]
+    lighting_rules: list[str]
+    camera_rules: list[str]
+    texture_rules: list[str]
+    character_bibles: list[dict[str, Any]]
+    location_bibles: list[dict[str, Any]]
+    prop_bibles: list[dict[str, Any]]
+    global_prompt: str
+    negative_prompt: str
+    consistency_level: str = "high"
+    status: str = "draft"
+    is_locked: bool = False
+
+
+class VisualPatch(StrictModel):
+    art_style: ArtStyle | None = None
+    color_palette: list[dict[str, str]] | None = None
+    lighting_rules: list[str] | None = None
+    camera_rules: list[str] | None = None
+    texture_rules: list[str] | None = None
+    character_bibles: list[dict[str, Any]] | None = None
+    location_bibles: list[dict[str, Any]] | None = None
+    prop_bibles: list[dict[str, Any]] | None = None
+    global_prompt: str | None = None
+    status: str | None = None
+    is_locked: bool | None = None
+    change_summary: str = "手动修改"
+
+
+class StoryboardGenerateRequest(StrictModel):
+    story_id: str | None = None
+    visual_bible_id: str | None = None
+    story: Story | None = None
+    visual_bible: VisualBible | None = None
+    analysis: MusicAnalysis | None = None
+    target_shot_count: int = Field(default=36, ge=4, le=80)
+    shot_density: Literal["slow", "balanced", "dynamic"] = "balanced"
+    music_driven: bool = True
+
+    @model_validator(mode="after")
+    def needs_context(self):
+        if self.story is None or self.visual_bible is None or self.analysis is None:
+            raise ValueError("story、visual_bible、analysis 上下文必须完整")
+        return self
+
+
+class Shot(StrictModel):
+    id: str
+    storyboard_id: str
+    shot_code: str
+    title: str
+    description: str
+    story_event_id: str
+    music_section_id: str | None = None
+    start_time: float = Field(ge=0)
+    end_time: float = Field(gt=0)
+    shot_type: str = "narrative"
+    shot_size: str
+    camera_angle: str
+    camera_motion: str
+    characters: list[str] = Field(default_factory=list)
+    locations: list[str] = Field(default_factory=list)
+    action: str
+    emotion: str
+    visual_description: str
+    image_prompt: str
+    video_prompt: str
+    generation_strategy: str = "image_to_video"
+    continuity_constraints: list[str] = Field(default_factory=list)
+    order_index: int
+    status: str = "draft"
+    is_locked: bool = False
+
+
+class Storyboard(StrictModel):
+    id: str
+    story_id: str
+    visual_bible_id: str
+    version: int = 1
+    title: str
+    shots: list[Shot]
+    status: str = "draft"
+    is_locked: bool = False
+    settings: dict[str, Any] = Field(default_factory=dict)
+
+
+class GenerateImageRequest(StrictModel):
+    project_id: str
+    project_dir: str
+    shot_id: str
+    shot_code: str
+    prompt: str
+    negative_prompt: str = ""
+    parameters: dict[str, Any] = Field(default_factory=dict)
+    model_id: str = "local-procedural-v1"
+
+
+class GenerateVideoRequest(StrictModel):
+    project_id: str
+    project_dir: str
+    shot_id: str
+    shot_code: str
+    prompt: str
+    source_image: str
+    duration: float = Field(default=4, gt=0, le=30)
+    fps: int = Field(default=24, ge=12, le=60)
+    width: int = Field(default=960, ge=320, le=3840)
+    height: int = Field(default=540, ge=180, le=2160)
+    model_id: str = "local-procedural-v1"
+
+
+class RenderClip(StrictModel):
+    shot_id: str | None = None
+    image_path: str | None = None
+    video_path: str | None = None
+    text: str = ""
+    start: float = Field(ge=0)
+    end: float = Field(gt=0)
+
+
+class RenderRequest(StrictModel):
+    project_id: str
+    project_dir: str
+    audio_path: str
+    clips: list[RenderClip]
+    width: int = Field(default=1280, ge=320, le=3840)
+    height: int = Field(default=720, ge=180, le=2160)
+    fps: int = Field(default=24, ge=12, le=60)
+    output_name: str = "mv-1080p.mp4"
+
+
+class TaskView(StrictModel):
+    id: str
+    project_id: str | None = None
+    task_type: str
+    status: str
+    progress: float
+    stage: str = ""
+    message: str = ""
+    result: Any | None = None
+    error: dict[str, Any] | None = None
+    retry_count: int = 0
+    created_at: str
+    started_at: str | None = None
+    finished_at: str | None = None

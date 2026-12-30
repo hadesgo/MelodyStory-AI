@@ -1,0 +1,177 @@
+# AGENTS.md
+
+本文件为在 MelodyStory AI 仓库中工作的编码代理提供执行规范，适用于整个仓库。若未来子目录增加更具体的 AGENTS.md，以更靠近修改文件的规则为准；用户当前指令始终优先于本文件。
+
+## 开始工作前
+
+1. 先读本文件、README.md 与要修改模块附近的代码，再运行 git status --short，不要覆盖用户未提交改动。
+2. 产品目标见 docs/PRD.md，架构约束见 docs/ARCHITECTURE.md，数据设计见 docs/DATA_MODEL.md，通信见 docs/API.md，阶段目标见 docs/DEVELOPMENT_PLAN.md。这些文档描述 V1.0 目标；README.md 的“当前能力与边界”描述本仓库实际状态，不要把目标写成已完成。
+3. 跨层功能要同时检查 TypeScript 契约、Rust command / 持久化、Python Pydantic、浏览器 mock 与测试。
+4. 优先交付可端到端验收的垂直切片。不要只加按钮或没有调用方的适配器接口并宣称功能完成。
+
+## 不可违反的架构边界
+
+    React page / hook
+      → src/services/desktop/api.ts
+      → src/services/desktop/client.ts
+      → Tauri invoke
+      → src-tauri/src/commands/mod.rs
+      → services/{project,workflow,service}.rs + database
+      → loopback HTTP（随机凭证）
+      → Python FastAPI
+      → 模型 / 媒体适配器
+
+- React 不直接调用 Python，不直接访问 SQLite 或普通文件系统。页面和 Hook 中不得出现模型 endpoint、模型 SDK 或 API Key。文件选择经 Tauri dialog，素材地址经 asset_path 白名单解析。
+- Rust 是业务数据权威入口。项目、审核、锁定、版本、任务状态、资产登记与时间轴由 Rust 写入项目数据库。
+- Python 不打开 project.db。Python 的任务缓存只是服务运行状态；持久结果由 Rust 消费并事务写回。Python 只可写 Rust 传入的授权项目目录下受控生成/渲染路径。
+- 模型专有参数不进入业务核心。新模型通过 ModelAdapter 与通用请求转换接入，不要让故事、分镜、时间轴或数据库依赖某供应商 SDK。
+- 不引入 Tailwind、Qt、Redux 或另一套状态框架。技术基线是 React 19 + TypeScript + Vite + Sass + Zustand + TanStack Query + React Router + Zod。
+- 不静默降级。真实适配器不可用时明确报错；只有显式选择 local-procedural-v1 才使用离线程序化生成。
+
+## 工具链与命令
+
+Node 26（固定为 26.15.1，见 .nvmrc）/ npm 11；Python 3.13 / uv；Rust stable MSVC；FFmpeg/FFprobe。
+
+- Python 依赖只写 services/ai-service/pyproject.toml，变更后运行 uv lock 并提交 uv.lock。禁止用 pip install 或手改 .venv 绕过声明。
+- 前端依赖写对应 package.json 并提交根 package-lock.json；内部 workspace 依赖使用匹配的版本号（例如 0.1.0），不要使用 npm 不支持的 workspace:* 协议。Rust 依赖提交 src-tauri/Cargo.lock。
+- 不在日志、快照、命令输出、文档或源码中写入真实凭证。
+
+在 services/ai-service 目录：
+
+    uv sync
+    uv run --offline pytest
+    uv run python --version
+
+在仓库根目录：
+
+    npm run typecheck
+    npm test
+    npm run build
+    cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --all
+    cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml --offline
+    cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --offline
+    npm run tauri -- dev
+
+受限环境若全局 uv 缓存不可写，把 UV_CACHE_DIR 指向工作区内可写目录，不要修改系统权限。首次解析依赖需要网络，锁定后尽量离线复测。
+
+## 目录职责
+
+| 路径 | 职责 | 不应放入 |
+|---|---|---|
+| apps/desktop/src/pages | 项目列表与页面组合 | SQL、HTTP、模型调用 |
+| apps/desktop/src/components | 跨页面展示、ConceptArt、MediaSurface、通用状态 | 业务 mutation |
+| apps/desktop/src/stores/ui-store.ts | 主题、选中镜头、面板与任务坞状态 | 服务端项目实体缓存 |
+| apps/desktop/src/hooks | TanStack Query 查询与轮询 | Zustand 重复缓存 |
+| apps/desktop/src/services/desktop/api.ts | 类型化业务 API | JSX、组件状态 |
+| apps/desktop/src/services/desktop/mock-engine.ts | 仅浏览器预览的命令模拟 | 被真实 Tauri 路径调用 |
+| packages/shared-types | Zod 契约与推断类型 | 页面逻辑 |
+| packages/timeline-engine | 纯时间轴编辑算法 | React、DOM、Tauri |
+| src-tauri/src/commands | 参数接收、调用 service、统一信封 | 大段 SQL 或创作算法 |
+| src-tauri/src/database | 连接、schema、迁移 | 业务工作流 |
+| src-tauri/src/services | 项目注册、服务进程、工作流、结果落库、备份 | 随意改变前端契约 |
+| services/ai-service/app | Pydantic、音乐/创作、适配器、任务、渲染 | 项目数据库、桌面文件管理 |
+
+## 通信与命名
+
+1. Tauri commands 使用 rename_all = snake_case，前端参数是 project_id、shot_id 等 snake_case。
+2. 每个 command 返回 ApiResponse：success/request_id/data/error。新增命令同时更新 commands/mod.rs、lib.rs 的 generate_handler!、api.ts、浏览器 mock、README 命令列表与测试。
+3. 持有 State 引用的 async Tauri 命令必须返回 Result<ApiResponse<Value>, String>；当前 Tauri 宏有此约束。
+4. Python 路由位于 /api/v1，除 /health 外依赖 X-Session-Token。ServiceClient 只把统一信封中的 data 交给上层。
+5. Python JSON 为 snake_case。Rust ProjectSettings 为 camelCase，存入 settings_json 后返回前端保持 camelCase；Zod projectSettingsSchema 必须一致。
+6. Python 请求继承 StrictModel（extra=forbid）。Rust 发送 body 时不要附带多余字段，否则得到 INVALID_SCHEMA。
+7. 错误码使用 docs/API.md 的稳定集合；不要用泛化 INTERNAL_ERROR 掩盖用户可修复问题。
+
+## 数据不变量
+
+- 业务实体用 UUID；时间用 UTC ISO 8601；复杂结果存 JSON，媒体只存项目相对路径。
+- 每个工程有独立 SQLite。registry.json 仅是机器本地的 project_id 到路径映射，不能成为项目内容唯一副本。
+- 新项目建立完整目录。写文件前校验解析后的路径仍在项目根内，拒绝绝对生成路径、父目录穿越和符号链接越界。
+- 锁定优先。故事、视觉规范、镜头等锁定实体，普通修改返回 CoreError::Locked 或 TASK_CONFLICT；只允许显式提交 is_locked=false 解锁。自动任务与未来增量更新不得覆盖锁定内容或已确认素材。
+- 重要修改追加 project_versions 快照，审核写 reviews。不要覆盖历史生成记录，也不要让新结果覆盖旧素材文件。
+- 生成任务先写 generation_tasks 为 queued，再调用 Python；终态是 completed/failed/cancelled。不要把长任务放在阻塞 command 请求中。
+- Rust 任务表是桌面恢复的权威。Python 重启时把中断任务标记失败并保留重试；Rust 轮询失败时不得删除输入或旧输出。
+- 生成资产登记前确认文件存在，计算大小与 SHA-256；shot_assets 记录 keyframe/video 与主素材。
+- 项目删除是归档式重命名；恢复 ZIP 必须通过 enclosed_name 校验并核对 project.json 与数据库。
+
+## 数据库迁移
+
+- schema 入口是 apps/desktop/src-tauri/src/database/schema.rs，当前 PRAGMA user_version = 1。
+- 已发布迁移 SQL 不应重写。新结构增加下一版本迁移：version < 2 时在事务中执行 DDL，再设置 user_version = 2。
+- 为旧预览数据兼容时保留幂等 ADD COLUMN 检查；不要把新列硬编码进旧 v1 再依赖运行时检查掩盖版本语义。
+- 修改结构后同步 DATA_MODEL.md、Rust SQL、备份恢复测试与 README。
+- 连接启用外键、WAL、busy_timeout。结果落库用事务。不要跨 await 持有 rusqlite::Connection，它也不是 Send。
+
+## Python 服务约定
+
+- 配置集中在 app/config.py，不散落 os.getenv；示例在 .env.example。
+- 请求/结果 schema 在 app/schemas.py。模型输出先校验再返回，不把任意文本直接写入项目数据库。
+- 长任务通过 TaskManager.submit(project_id, task_type, work)，work(progress) 返回 JSON 可序列化 dict；progress 为 0–100。
+- TaskManager._save 使用原子替换，新字段需兼容旧 tasks.json。不要把 Pydantic 对象直接作为 result，先 model_dump(mode="json")。
+- FFmpeg 解码需设置超时并映射稳定错误码。分析算法变更同时验证短音频、变 BPM、无歌词与损坏文件。
+- 引用必须一致：故事事件引用分析段落，Visual Bible 引用故事角色 ID，镜头引用事件/角色/场景，时间不重叠并覆盖歌曲。
+- 渲染只写 project_dir/renders，生成只写 assets/generated/...；所有传入路径先证明位于项目根内。
+- 新增适配器实现 get_capabilities 与统一提交/状态/取消/结果语义。不支持的能力明确报错，不能伪造成功。
+
+## 前端约定
+
+- 页面通过 useOutletContext 获取项目详情，不重复发多个 GET。服务端状态用 TanStack Query；useProject 在 queued/running 任务存在时轮询，终态停止。
+- Zustand 只保存 UI 偏好；持久化字段用 partialize 白名单。
+- 页面不直接 invoke。用 api.* 或专用 desktop service；在 API 边界执行 Zod parse。
+- 真实素材通过 MediaSurface / resolveAssetUrl 解析；mock:// 由 ConceptArt 渲染，不在业务组件散落特殊分支。
+- SCSS 位于 styles/_tokens、_base、_landing、_shell、_pages、_responsive。复用语义变量与组件，避免行内布局。
+- 目标窗口最小 1120×720；窄视口隐藏 Inspector 并折叠侧栏。布局变更检查约 1480×920 与 776×864，观察溢出、遮挡和长中文。
+- 浏览器 mock 使用模块级 sharedState：多个异步任务定时器必须修改同一个对象；每次从 localStorage 重新 parse 会让后完成的任务覆盖其他任务。
+- 修改 mock 持久化结构时提升 STORAGE_KEY 版本。新真实 command 要有同形 mock，但真实运行时 isDesktopRuntime 为真时只走 invoke。
+
+## 功能修改检查清单
+
+新增创作阶段或 API：
+
+1. Python：schema、业务函数、任务提交、GET/PATCH、失败处理、测试。
+2. Rust：command 入参、工作流组 body、spawn_remote、apply_task_result 事务落库、详情读取、重试 endpoint 映射。
+3. 前端：Zod、API、mock、查询刷新、空/失败/进行中状态、页面。
+4. 确认备份自动包含新文件或表，恢复后可读。
+5. 更新 README 能力矩阵与本文件的相关陷阱。
+
+新增 Tauri command：
+
+1. models.rs 增加输入类型。Tauri input struct 的 camelCase 与 command 参数 snake_case 是两个契约，不要混淆。
+2. commands/mod.rs 做薄包装，错误经 respond 返回统一信封。
+3. lib.rs 注册 handler；检查 capabilities/default.json 是否需权限。
+4. api.ts 封装并 Zod，mock 实现同形行为。
+5. 增加 service 或交互测试，不只测序列化。
+
+## 测试要求
+
+| 改动 | 至少运行 |
+|---|---|
+| 仅 SCSS/文案/展示 | npm run typecheck、npm run build，并看目标页面 |
+| TS 业务/状态/API | 上项 + npm test；新算法补纯逻辑单测 |
+| Python 音乐/创作/任务/渲染 | uv run --offline pytest；补失败与边界断言 |
+| Rust 持久化/业务 | cargo fmt、cargo check --offline、cargo test --offline |
+| 跨层流程 | 三层各自测试，再做真实浏览器或桌面冒烟，验证任务终态与持久结果 |
+
+- 断言行为与数据不变量，不复刻实现细节。
+- 音频测试用合成 WAV，不提交大体积或版权媒体。
+- FFmpeg 测试验证文件存在、非空并尽量检查元数据/时长，不只 mock subprocess。
+- 锁定、版本、失败不破坏已有资产、路径越界、重启恢复是高风险，优先覆盖。
+- 测试依赖真实 FFmpeg；运行环境缺失时应报告未执行，不能静默 skip 后宣称通过。
+- Python 测试的 Starlette TestClient 弃用警告来自上游，新增警告要区分来源，不随意屏蔽真实错误。
+
+## 已知债务与易错点
+
+- services/workflow.rs 较大，含大量 SQL 与编排。继续加功能时优先拆仓库与结果映射模块，不要复制 SQL。
+- task_from_row 的列索引顺序必须与 TASK_COLUMNS 一致，改列需逐项验证并补读取测试。
+- Python POST 只返回 remote task_id，Rust 轮询后 apply_task_result；不要假设 POST 同步返回最终结果。
+- 真实分析器目前不识别调性，D minor 只存在于浏览器示例；不能把模板值当分析结果。
+- local-procedural-v1 是 Pillow/FFmpeg 程序化适配器，不是生成式 AI。界面和文档必须保留区分。
+- Python 媒体逻辑仍在 services/ai-service/app；独立 services/media-service 尚未拆分。拆分时保留协议与测试。
+- Tauri bundle.active=false；Python 运行时打包、签名、更新器和安装包尚未实现。未真实构建安装包验证前不要标记发布完成。
+- 浏览器 mock 仅用于视觉与交互演示；真实桌面回归需 npm run tauri -- dev，后续可加 Tauri driver E2E。
+- 当前无真实云端、ComfyUI、LLM 适配器、凭证保险库、模型下载、自动依赖影响分析、指针拖动时间轴、虚拟滚动或 4K 验证。
+
+## 交付说明
+
+最终说明应包含：用户可见结果与范围；关键文件及原因；契约、数据库或配置变更；实际运行的测试与结果；未验证风险；真实限制或后续依赖。
+
+只有实际通过对应验证的能力才能写“已实现/已验证”。不要把目标、mock、示例数据或未运行构建说成真实结果。

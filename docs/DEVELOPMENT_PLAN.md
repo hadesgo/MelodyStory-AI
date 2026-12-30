@@ -6,7 +6,7 @@
 **文档类型：** 开发实施计划  
 **目标平台：** Windows 11  
 **核心技术栈：** Tauri 2 + React 19 + TypeScript + Sass + Rust + Python FastAPI  
-**项目管理：** pnpm workspace  
+**项目管理：** npm workspaces  
 **数据库：** SQLite  
 **媒体处理：** FFmpeg  
 **本地生成：** ComfyUI + 可插拔模型适配器
@@ -206,12 +206,11 @@
 
 **P0：必须完成**
 
-- 安装 Node.js LTS。
-- 安装 pnpm。
+- 安装 Node.js 26（使用其自带的 npm）。
 - 安装 Rust stable。
 - 安装 Python 3.11 或经过依赖验证的兼容版本。
 - 安装 FFmpeg。
-- 建立 pnpm workspace。
+- 建立 npm workspaces。
 - 初始化 Tauri 2。
 - 初始化 React 19 + TypeScript + Vite。
 - 建立 Sass 样式系统。
@@ -233,8 +232,8 @@
 必须能够执行：
 
 ```bash
-pnpm install
-pnpm dev
+npm install
+npm run dev
 ```
 
 启动桌面应用。
@@ -707,7 +706,7 @@ Timeline
 
 ## P0：第一阶段必须完成
 
-- [ ] pnpm workspace。
+- [ ] npm workspaces。
 - [ ] Tauri 2 + React 19。
 - [ ] Sass 样式体系。
 - [ ] Rust 核心服务。

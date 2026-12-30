@@ -1,0 +1,114 @@
+from __future__ import annotations
+
+import json
+import shutil
+import time
+import uuid
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.config import Settings
+from app.main import create_app
+
+
+HEADERS = {"X-Session-Token": "test-session", "X-Request-Id": "pytest-request"}
+
+
+def wait_for_task(client: TestClient, task_id: str, timeout: float = 45):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        response = client.get(f"/api/v1/tasks/{task_id}", headers=HEADERS)
+        assert response.status_code == 200
+        task = response.json()["data"]
+        if task["status"] in {"completed", "failed", "cancelled"}:
+            return task
+        time.sleep(0.05)
+    raise AssertionError(f"task {task_id} did not finish")
+
+
+def test_protocol_auth_and_validation(tmp_path):
+    app = create_app(Settings("test-session", tmp_path / "state", "ffmpeg", "ffprobe", 1))
+    with TestClient(app) as client:
+        assert client.get("/api/v1/health").json()["status"] == "healthy"
+        denied = client.get("/api/v1/models")
+        assert denied.status_code == 401
+        assert denied.json()["error"]["code"] == "INVALID_REQUEST"
+        invalid = client.post("/api/v1/projects/p/stories/generate", headers=HEADERS, json={})
+        assert invalid.status_code == 422
+        assert invalid.json()["error"]["code"] == "INVALID_SCHEMA"
+        models = client.get("/api/v1/models", headers=HEADERS).json()["data"]
+        assert {model["model_type"] if "model_type" in model else model["capabilities"]["model_type"] for model in models} == {"image", "video"}
+
+
+def test_complete_music_to_render_workflow(tmp_path, audio_fixture, lrc_fixture):
+    project_audio = tmp_path / "source" / "audio" / audio_fixture.name
+    project_audio.parent.mkdir(parents=True)
+    shutil.copyfile(audio_fixture, project_audio)
+    app = create_app(Settings("test-session", tmp_path / "state", "ffmpeg", "ffprobe", 1))
+    with TestClient(app) as client:
+        analysis_start = client.post("/api/v1/projects/project-1/music/analyze", headers=HEADERS, json={"project_id": "project-1", "audio_asset_id": "audio-1", "audio_path": str(project_audio), "lyrics_text": lrc_fixture}).json()
+        assert analysis_start["success"] and analysis_start["data"]["status"] == "queued"
+        analysis_task = wait_for_task(client, analysis_start["data"]["task_id"])
+        assert analysis_task["status"] == "completed", analysis_task
+        analysis = analysis_task["result"]
+        assert analysis["lyrics"] and 117 <= analysis["bpm"] <= 123
+
+        story_task = wait_for_task(client, client.post("/api/v1/projects/project-1/stories/generate", headers=HEADERS, json={"analysis_id": analysis["id"], "narrative_mode": "imagery_expansion", "candidate_count": 2}).json()["data"]["task_id"])
+        assert story_task["status"] == "completed", story_task
+        story = story_task["result"]
+        assert len(story["characters"]) >= 1 and len(story["events"]) == len(analysis["sections"])
+        assert story["music_mapping"] and story["climax"]["event_id"]
+
+        visual_task = wait_for_task(client, client.post("/api/v1/projects/project-1/visual-bibles/generate", headers=HEADERS, json={"story_id": story["id"], "style": {"primary": "cinematic_anime", "secondary": "cinematic"}}).json()["data"]["task_id"])
+        assert visual_task["status"] == "completed", visual_task
+        bible = visual_task["result"]
+        assert len(bible["character_bibles"]) == len(story["characters"])
+        assert len(bible["color_palette"]) == 4 and len(bible["location_bibles"]) >= 2
+
+        board_payload = {"story": story, "visual_bible": bible, "analysis": analysis, "target_shot_count": 8, "shot_density": "balanced", "music_driven": True}
+        board_task = wait_for_task(client, client.post("/api/v1/projects/project-1/storyboards/generate", headers=HEADERS, json=board_payload).json()["data"]["task_id"])
+        assert board_task["status"] == "completed", board_task
+        board = board_task["result"]
+        shots = board["shots"]
+        assert len(shots) == 8
+        assert shots[0]["start_time"] == 0 and shots[-1]["end_time"] == pytest.approx(analysis["duration"], abs=0.02)
+        assert all(left["end_time"] <= right["start_time"] + 0.001 for left, right in zip(shots, shots[1:]))
+        assert all(shot["image_prompt"] and shot["video_prompt"] and shot["story_event_id"] for shot in shots)
+
+        image_results = []
+        for shot in shots[:2]:
+            request = {"project_id": "project-1", "project_dir": str(tmp_path), "shot_id": shot["id"], "shot_code": shot["shot_code"], "prompt": shot["image_prompt"], "parameters": {"width": 640, "height": 360, "seed": 42}}
+            image_task = wait_for_task(client, client.post(f"/api/v1/shots/{shot['id']}/images/generate", headers=HEADERS, json=request).json()["data"]["task_id"])
+            assert image_task["status"] == "completed", image_task
+            image_results.append(image_task["result"])
+            assert (tmp_path / image_task["result"]["relative_path"]).is_file()
+
+        video_request = {"project_id": "project-1", "project_dir": str(tmp_path), "shot_id": shots[0]["id"], "shot_code": shots[0]["shot_code"], "prompt": shots[0]["video_prompt"], "source_image": image_results[0]["relative_path"], "duration": 0.6, "fps": 12, "width": 320, "height": 180}
+        video_task = wait_for_task(client, client.post(f"/api/v1/shots/{shots[0]['id']}/videos/generate", headers=HEADERS, json=video_request).json()["data"]["task_id"], timeout=60)
+        assert video_task["status"] == "completed", video_task
+        assert (tmp_path / video_task["result"]["relative_path"]).is_file()
+
+        render_request = {"project_id": "project-1", "project_dir": str(tmp_path), "audio_path": str(project_audio), "clips": [{"shot_id": shots[0]["id"], "image_path": image_results[0]["relative_path"], "text": "雨落在旧站台", "start": 0, "end": 12}, {"shot_id": shots[1]["id"], "image_path": image_results[1]["relative_path"], "text": "我看见黎明", "start": 12, "end": 24}], "width": 640, "height": 360, "fps": 12, "output_name": "pytest-render.mp4"}
+        render_task = wait_for_task(client, client.post("/api/v1/projects/project-1/render", headers=HEADERS, json=render_request).json()["data"]["task_id"], timeout=90)
+        assert render_task["status"] == "completed", render_task.get("error")
+        output = tmp_path / render_task["result"]["relative_path"]
+        assert output.is_file() and output.stat().st_size > 10_000
+        assert str(uuid.UUID(render_task["result"]["id"])) == render_task["result"]["id"]
+        assert render_task["result"]["subtitle_path"] == "renders/pytest-render.srt"
+        assert "雨落在旧站台" in (tmp_path / "renders/pytest-render.srt").read_text("utf-8")
+
+        tasks = client.get("/api/v1/tasks?project_id=project-1", headers=HEADERS).json()["data"]
+        assert {"image_generation", "video_generation", "final_render"}.issubset({task["task_type"] for task in tasks})
+
+
+def test_task_failure_is_structured_and_retryable(tmp_path):
+    app = create_app(Settings("test-session", tmp_path / "state", "ffmpeg", "ffprobe", 1))
+    with TestClient(app) as client:
+        response = client.post("/api/v1/projects/p/music/analyze", headers=HEADERS, json={"project_id": "p", "audio_asset_id": "missing", "audio_path": str(tmp_path / "nope.wav")}).json()
+        failed = wait_for_task(client, response["data"]["task_id"])
+        assert failed["status"] == "failed" and failed["error"]["code"] == "FILE_NOT_FOUND"
+        retried = client.post(f"/api/v1/tasks/{failed['id']}/retry", headers=HEADERS).json()["data"]
+        assert retried["id"] != failed["id"] and retried["retry_count"] == 1
+        assert wait_for_task(client, retried["id"])["status"] == "failed"

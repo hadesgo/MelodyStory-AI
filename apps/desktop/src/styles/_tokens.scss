@@ -1,0 +1,65 @@
+:root {
+  color-scheme: dark;
+  --bg: #090e14;
+  --bg-deep: #060a0f;
+  --surface: #101720;
+  --surface-2: #141d28;
+  --surface-3: #1a2531;
+  --surface-soft: #0c131b;
+  --surface-glass: rgba(16, 23, 32, 0.84);
+  --line: rgba(190, 211, 225, 0.1);
+  --line-strong: rgba(190, 211, 225, 0.19);
+  --text: #eef1ef;
+  --text-soft: #b9c4c7;
+  --muted: #788792;
+  --faint: #52616c;
+  --accent: #e4a546;
+  --accent-hi: #f5c273;
+  --accent-ink: #1b140a;
+  --accent-soft: rgba(228, 165, 70, 0.12);
+  --accent-line: rgba(228, 165, 70, 0.34);
+  --teal: #5cc1b4;
+  --teal-soft: rgba(92, 193, 180, 0.12);
+  --coral: #df7256;
+  --coral-soft: rgba(223, 114, 86, 0.12);
+  --blue: #6da8d4;
+  --blue-soft: rgba(109, 168, 212, 0.12);
+  --shadow: 0 18px 50px rgba(0, 0, 0, 0.28);
+  --shadow-small: 0 8px 22px rgba(0, 0, 0, 0.18);
+  --radius: 13px;
+  --radius-sm: 8px;
+  --sidebar-width: 220px;
+  --inspector-width: 300px;
+  --font: "Aptos", "Microsoft YaHei UI", "PingFang SC", "Noto Sans SC", sans-serif;
+  --mono: "Cascadia Code", "SFMono-Regular", Consolas, monospace;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #eeeae2;
+  --bg-deep: #e6e0d6;
+  --surface: #f9f7f2;
+  --surface-2: #f2eee6;
+  --surface-3: #e9e4da;
+  --surface-soft: #f3f0e9;
+  --surface-glass: rgba(249, 247, 242, 0.9);
+  --line: rgba(38, 51, 57, 0.11);
+  --line-strong: rgba(38, 51, 57, 0.2);
+  --text: #172329;
+  --text-soft: #46555d;
+  --muted: #6c777b;
+  --faint: #8e9697;
+  --accent: #b97624;
+  --accent-hi: #d39139;
+  --accent-ink: #fffaf2;
+  --accent-soft: rgba(185, 118, 36, 0.1);
+  --accent-line: rgba(185, 118, 36, 0.3);
+  --teal: #218d83;
+  --teal-soft: rgba(33, 141, 131, 0.1);
+  --coral: #be5b41;
+  --coral-soft: rgba(190, 91, 65, 0.1);
+  --blue: #417fa8;
+  --blue-soft: rgba(65, 127, 168, 0.1);
+  --shadow: 0 18px 50px rgba(62, 52, 38, 0.12);
+  --shadow-small: 0 8px 22px rgba(62, 52, 38, 0.08);
+}

@@ -1,0 +1,118 @@
+@media (max-width: 1360px) {
+  .landing-main { padding-inline: 32px; }
+  .landing-hero { gap: 25px; }
+  .overview-columns { grid-template-columns: 1fr; }
+  .recent-frames { max-width: 560px; }
+  .resource-grid { grid-template-columns: 1fr 1fr; }
+}
+
+@media (max-width: 1240px) {
+  .page-with-inspector { grid-template-columns: minmax(0, 1fr); }
+  .page-with-inspector > .inspector { display: none; }
+  .pipeline { grid-template-columns: repeat(3, 1fr); }
+  .pipeline-chevron { display: none; }
+  .current-marker { position: static; order: -1; margin-bottom: 2px; }
+  .pipeline-step { min-height: 104px; }
+  .shot-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .bible-characters { grid-template-columns: repeat(2, 1fr); }
+  .generation-workbench { grid-template-columns: 1fr; }
+  .generation-history { max-height: 250px; overflow: auto; }
+  .history-list { grid-template-columns: repeat(2, 1fr); }
+  .models-layout { grid-template-columns: 1fr; }
+  .routing-panel { position: static; }
+}
+
+@media (max-width: 1080px) {
+  .landing-hero { grid-template-columns: 1fr; padding-top: 48px; }
+  .hero-copy { text-align: center; }
+  .hero-kicker, .hero-actions, .hero-proof { justify-content: center; }
+  .hero-copy > p { margin-inline: auto; }
+  .hero-visual { width: min(610px, 100%); margin: 0 auto; }
+  .project-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .overview-hero { grid-template-columns: 1fr; }
+  .overview-hero-art { display: none; }
+  .music-detail-grid { grid-template-columns: 1fr; }
+  .story-grid { grid-template-columns: 1fr; }
+  .story-side { position: static; }
+  .themes-grid, .style-grid { grid-template-columns: repeat(2, 1fr); }
+  .model-grid { grid-template-columns: 1fr; }
+  .resource-grid { grid-template-columns: 1fr 1fr; }
+}
+
+@media (max-width: 900px) {
+  :root { --sidebar-width: 58px; }
+  .sidebar-head { padding: 0 12px; justify-content: center; }
+  .sidebar-head .brand, .project-chip, .nav-item span, .nav-complete, .sidebar-foot, .nav-label { display: none; }
+  .side-nav { padding: 8px 7px; }
+  .nav-item { justify-content: center; padding: 0; }
+  .collapse-button { display: none; }
+  .page-content { padding: 20px 19px 30px; }
+  .topbar-actions .service-pill, .topbar-actions > .icon-button:nth-of-type(1), .topbar-actions > .icon-button:nth-of-type(2) { display: none; }
+  .task-table-head, .task-row { grid-template-columns: minmax(180px, 1fr) 90px 110px 32px; }
+  .task-table-head span:nth-child(2), .task-row > span:nth-child(2), .task-table-head span:nth-child(5), .task-row > span:nth-child(5) { display: none; }
+  .landing-header { padding-inline: 20px; }
+  .landing-main { padding-inline: 19px; }
+  .landing-hero { min-height: auto; padding-bottom: 35px; }
+  .landing-footer { gap: 15px; flex-direction: column; }
+  .page-header { align-items: flex-start; flex-direction: column; gap: 12px; }
+  .page-actions { justify-content: flex-start; }
+  .music-metrics { grid-template-columns: repeat(2, 1fr); }
+  .music-import { grid-template-columns: 1fr; padding: 24px; gap: 22px; }
+  .bible-hero { grid-template-columns: 1fr; }
+  .bible-art { display: none; }
+  .location-grid { grid-template-columns: 1fr; }
+  .story-hero { padding: 22px; }
+  .character-grid { grid-template-columns: 1fr; }
+  .action-card { grid-template-columns: 1fr; }
+  .action-visual { min-height: 150px; }
+  .settings-layout { grid-template-columns: 1fr; }
+  .settings-nav { position: static; display: flex; overflow-x: auto; }
+  .settings-nav button { white-space: nowrap; }
+  .generation-stats { grid-template-columns: 1fr; }
+  .timeline-toolbar > span { display: none; }
+  .transport { grid-template-columns: 1fr auto; }
+  .transport-right { display: none; }
+}
+
+@media (max-width: 680px) {
+  .workstation { grid-template-columns: 1fr !important; }
+  .sidebar { display: none; }
+  .mobile-menu { display: inline-flex; }
+  .topbar { padding-inline: 10px; }
+  .topbar-project, .crumb-divider { display: none; }
+  .project-grid, .projects-skeleton { grid-template-columns: 1fr; }
+  .pipeline { grid-template-columns: repeat(2, 1fr); }
+  .hero-visual { height: 290px; }
+  .frame-front { height: 225px; width: 82%; right: 4%; }
+  .frame-mid { height: 205px; width: 65%; }
+  .frame-back { height: 190px; }
+  .hero-copy h1 { font-size: 42px; }
+  .hero-proof { gap: 12px; flex-wrap: wrap; }
+  .hero-wave { display: none; }
+  .section-heading { align-items: flex-start; flex-direction: column; }
+  .recent-frame-grid { grid-template-columns: 1fr; }
+  .style-grid, .generate-options, .density-options { grid-template-columns: 1fr; }
+  .visual-generate-foot { flex-direction: column; gap: 15px; align-items: stretch; }
+  .bible-characters { grid-template-columns: 1fr; }
+  .shot-grid { grid-template-columns: 1fr; }
+  .board-toolbar { align-items: flex-start; gap: 8px; flex-direction: column; }
+  .generation-history .history-list { grid-template-columns: 1fr; }
+  .dialog-row { grid-template-columns: 1fr; }
+  .resource-grid { grid-template-columns: 1fr; }
+  .service-facts { grid-template-columns: 1fr; }
+  .theme-cards { grid-template-columns: 1fr; }
+  .timeline-body { grid-template-columns: 86px 1fr; }
+  .timeline-toolbar button { padding-inline: 4px; }
+  .task-current, .task-mini-progress, .task-count { display: none; }
+}
+
+@media (max-height: 720px) {
+  .landing-hero { min-height: 450px; padding-top: 36px; }
+  .inspector-head { padding-top: 15px; padding-bottom: 12px; }
+  .viewer-canvas { height: 245px; }
+  .timeline-body { max-height: 230px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { scroll-behavior: auto !important; animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
+}

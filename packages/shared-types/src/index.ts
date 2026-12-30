@@ -1,0 +1,81 @@
+import { z } from "zod";
+
+export const projectSettingsSchema = z.object({
+  aspectRatio: z.string().default("16:9"),
+  width: z.number().int().positive(),
+  height: z.number().int().positive(),
+  fps: z.number().int().positive(),
+  visualStyle: z.string().nullable().optional(),
+});
+
+export const projectSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  description: z.string(),
+  status: z.string(),
+  current_stage: z.string(),
+  settings: projectSettingsSchema,
+  schema_version: z.number(),
+  created_at: z.string(),
+  updated_at: z.string(),
+});
+
+export const taskStatusSchema = z.enum(["created", "queued", "running", "completed", "failed", "cancelled"]);
+export const taskSchema = z.object({
+  id: z.string(),
+  project_id: z.string(),
+  parent_task_id: z.string().nullable().optional(),
+  shot_id: z.string().nullable().optional(),
+  task_type: z.string(),
+  provider: z.string(),
+  model_id: z.string(),
+  prompt: z.string(),
+  status: taskStatusSchema,
+  progress: z.number(),
+  retry_count: z.number(),
+  error: z.object({ code: z.string().optional(), message: z.string() }).passthrough().nullable().optional(),
+  created_at: z.string(),
+  started_at: z.string().nullable().optional(),
+  finished_at: z.string().nullable().optional(),
+  result: z.unknown().optional(),
+}).passthrough();
+
+export const beatSchema = z.object({ timestamp: z.number(), beat_index: z.number(), bar_index: z.number(), strength: z.number(), event_type: z.string() });
+export const sectionSchema = z.object({ id: z.string(), section_type: z.string(), label: z.string().default(""), start_time: z.number(), end_time: z.number(), confidence: z.number(), order_index: z.number(), energy: z.number() });
+export const lyricSchema = z.object({ id: z.string(), line_index: z.number(), text: z.string(), start_time: z.number().nullable().optional(), end_time: z.number().nullable().optional(), section_id: z.string().nullable().optional(), emotion: z.string().default("neutral") });
+export const emotionPointSchema = z.object({ timestamp: z.number(), valence: z.number(), arousal: z.number(), intensity: z.number(), emotion_label: z.string(), source: z.string() });
+export const analysisSchema = z.object({ id: z.string(), audio_asset_id: z.string(), duration: z.number(), bpm: z.number(), key_signature: z.string(), time_signature: z.string(), confidence: z.number(), beats: z.array(beatSchema), sections: z.array(sectionSchema), lyrics: z.array(lyricSchema), emotion_curve: z.array(emotionPointSchema), metadata: z.record(z.string(), z.unknown()).default({}) });
+
+export const characterSchema = z.object({ id: z.string(), name: z.string(), role: z.string(), description: z.string(), appearance: z.array(z.string()), personality: z.array(z.string()), costume: z.array(z.string()), arc: z.string() });
+export const storyEventSchema = z.object({ id: z.string(), title: z.string(), description: z.string(), event_type: z.string(), start_time: z.number(), end_time: z.number(), order_index: z.number(), music_section_id: z.string().nullable().optional(), emotion: z.string().default("") });
+export const musicMappingSchema = z.object({ section_id: z.string(), story_event_id: z.string(), intensity: z.number(), visual_idea: z.string() });
+export const storySchema = z.object({ id: z.string(), analysis_id: z.string(), version: z.number(), title: z.string(), theme: z.string(), logline: z.string(), synopsis: z.string(), narrative_mode: z.string(), narrative_style: z.string(), characters: z.array(characterSchema), events: z.array(storyEventSchema), conflicts: z.array(z.string()), turning_points: z.array(z.string()), climax: z.record(z.string(), z.unknown()), ending: z.record(z.string(), z.unknown()), music_mapping: z.array(musicMappingSchema), status: z.string(), is_locked: z.boolean() });
+
+export const visualBibleSchema = z.object({ id: z.string(), story_id: z.string(), version: z.number(), art_style: z.object({ primary: z.string(), secondary: z.string(), description: z.string() }), color_palette: z.array(z.object({ hex: z.string(), name: z.string() })), lighting_rules: z.array(z.string()), camera_rules: z.array(z.string()), texture_rules: z.array(z.string()), character_bibles: z.array(z.record(z.string(), z.unknown())), location_bibles: z.array(z.record(z.string(), z.unknown())), prop_bibles: z.array(z.record(z.string(), z.unknown())), global_prompt: z.string(), negative_prompt: z.string().default(""), consistency_level: z.string(), status: z.string(), is_locked: z.boolean() });
+
+export const shotSchema = z.object({ id: z.string(), storyboard_id: z.string(), shot_code: z.string(), title: z.string(), description: z.string(), story_event_id: z.string(), music_section_id: z.string().nullable().optional(), start_time: z.number(), end_time: z.number(), shot_type: z.string(), shot_size: z.string(), camera_angle: z.string(), camera_motion: z.string(), characters: z.array(z.string()), locations: z.array(z.string()), action: z.string(), emotion: z.string(), visual_description: z.string(), image_prompt: z.string(), video_prompt: z.string(), generation_strategy: z.string(), continuity_constraints: z.array(z.string()).default([]), order_index: z.number(), status: z.string(), is_locked: z.boolean() });
+export const storyboardSchema = z.object({ id: z.string(), story_id: z.string(), visual_bible_id: z.string(), version: z.number(), title: z.string(), shots: z.array(shotSchema), status: z.string(), is_locked: z.boolean(), settings: z.record(z.string(), z.unknown()).default({}) });
+
+export const assetSchema = z.object({ id: z.string(), asset_type: z.string(), relative_path: z.string(), mime_type: z.string(), file_size: z.number(), checksum: z.string().optional(), width: z.number().nullable().optional(), height: z.number().nullable().optional(), duration: z.number().nullable().optional(), metadata: z.record(z.string(), z.unknown()).optional(), created_at: z.string().optional() }).passthrough();
+
+export const timelineClipSchema = z.object({ id: z.string(), track_id: z.string(), asset_id: z.string().nullable().optional(), shot_id: z.string().nullable().optional(), kind: z.string().optional(), relative_path: z.string().nullable().optional(), text: z.string().default(""), start_time: z.number(), end_time: z.number(), locked: z.boolean().default(false) }).passthrough();
+export const timelineTrackSchema = z.object({ id: z.string(), name: z.string(), track_type: z.string(), muted: z.boolean().default(false), locked: z.boolean().default(false), clips: z.array(timelineClipSchema) });
+export const timelineSchema = z.object({ id: z.string(), project_id: z.string(), version: z.number(), name: z.string(), duration: z.number(), fps: z.number(), width: z.number(), height: z.number(), status: z.string(), tracks: z.array(timelineTrackSchema) });
+
+export const projectDetailSchema = z.object({ project: projectSchema, analysis: analysisSchema.nullable().default(null), story: storySchema.nullable().default(null), visual_bible: visualBibleSchema.nullable().default(null), storyboard: storyboardSchema.nullable().default(null), shots: z.array(shotSchema).default([]), timeline: timelineSchema.nullable().default(null), assets: z.array(assetSchema).default([]), tasks: z.array(taskSchema).default([]), lyrics_text: z.string().nullable().optional() });
+
+export type Project = z.infer<typeof projectSchema>;
+export type ProjectDetail = z.infer<typeof projectDetailSchema>;
+export type MusicAnalysis = z.infer<typeof analysisSchema>;
+export type Story = z.infer<typeof storySchema>;
+export type VisualBible = z.infer<typeof visualBibleSchema>;
+export type Shot = z.infer<typeof shotSchema>;
+export type Storyboard = z.infer<typeof storyboardSchema>;
+export type Asset = z.infer<typeof assetSchema>;
+export type Timeline = z.infer<typeof timelineSchema>;
+export type TimelineTrack = z.infer<typeof timelineTrackSchema>;
+export type TimelineClip = z.infer<typeof timelineClipSchema>;
+export type Task = z.infer<typeof taskSchema>;
+
+export type WorkspaceSection = "overview" | "music" | "story" | "visual" | "storyboard" | "generation" | "edit" | "models" | "settings";
+export interface ApiEnvelope<T> { success: boolean; request_id: string; data: T | null; error: { code: string; message: string; details?: Record<string, unknown> } | null }

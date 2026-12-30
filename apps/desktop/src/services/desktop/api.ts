@@ -1,0 +1,88 @@
+import {
+  assetSchema,
+  projectDetailSchema,
+  projectSchema,
+  taskSchema,
+  timelineSchema,
+  type MusicAnalysis,
+  type Project,
+  type ProjectDetail,
+  type Shot,
+  type Story,
+  type Task,
+  type Timeline,
+  type VisualBible,
+} from "@melodystory/shared-types";
+import { z } from "zod";
+
+import { desktopInvoke } from "./client";
+
+const projectListSchema = z.array(projectSchema);
+const taskListSchema = z.array(taskSchema);
+const assetListSchema = z.array(assetSchema);
+
+export interface ProjectCreateInput {
+  name: string;
+  description?: string;
+  projectPath?: string;
+  settings: { aspectRatio: "16:9" | "9:16" | "1:1" | "custom"; width: number; height: number; fps: number; visualStyle?: string };
+}
+
+export const api = {
+  projects: {
+    async list(): Promise<Project[]> { return projectListSchema.parse(await desktopInvoke("project_list")); },
+    async open(projectId: string): Promise<ProjectDetail> { return projectDetailSchema.parse(await desktopInvoke("project_open", { project_id: projectId })); },
+    async create(input: ProjectCreateInput): Promise<Project> { return projectSchema.parse(await desktopInvoke("project_create", { input })); },
+    async update(projectId: string, input: { name?: string; description?: string; currentStage?: string; status?: string; settings?: Record<string, unknown> }): Promise<Project> { return projectSchema.parse(await desktopInvoke("project_update", { project_id: projectId, input })); },
+    async remove(projectId: string): Promise<void> { await desktopInvoke("project_delete", { project_id: projectId }); },
+    async backup(projectId: string): Promise<{ backup_path: string }> { return desktopInvoke("project_backup", { project_id: projectId }); },
+    async restore(backupPath: string): Promise<{ project_id: string }> { return desktopInvoke("project_restore", { backup_path: backupPath }); },
+  },
+  music: {
+    async importAudio(projectId: string, sourcePath: string) { return desktopInvoke<{ id: string; relative_path: string; original_name: string }>("audio_import", { project_id: projectId, source_path: sourcePath }); },
+    async importLyrics(projectId: string, input: { sourcePath?: string; content?: string }) { return desktopInvoke<{ text: string; relative_path: string; line_count: number }>("lyrics_import", { project_id: projectId, source_path: input.sourcePath ?? null, content: input.content ?? null }); },
+    async getLyrics(projectId: string) { return desktopInvoke<{ text: string; exists: boolean }>("lyrics_get", { project_id: projectId }); },
+    async analyze(projectId: string): Promise<{ task_id: string; status: string }> { return desktopInvoke("analysis_start", { project_id: projectId }); },
+  },
+  story: {
+    async generate(projectId: string, request: { narrativeMode: string; storyStyle?: string; candidateCount?: number }): Promise<{ task_id: string; status: string }> { return desktopInvoke("story_generate", { project_id: projectId, request }); },
+    async update(projectId: string, storyId: string, patch: Record<string, unknown>, summary?: string): Promise<Story> { return desktopInvoke("story_update", { project_id: projectId, story_id: storyId, patch, summary: summary ?? null }); },
+    async approve(projectId: string, storyId: string, comment = ""): Promise<Story> { return desktopInvoke("story_approve", { project_id: projectId, story_id: storyId, comment }); },
+  },
+  visual: {
+    async generate(projectId: string, request: { stylePrimary?: string; styleSecondary?: string; consistencyLevel?: string }): Promise<{ task_id: string; status: string }> { return desktopInvoke("visual_generate", { project_id: projectId, request }); },
+    async update(projectId: string, bibleId: string, patch: Record<string, unknown>, summary?: string): Promise<VisualBible> { return desktopInvoke("visual_bible_update", { project_id: projectId, bible_id: bibleId, patch, summary: summary ?? null }); },
+    async approve(projectId: string, bibleId: string, comment = ""): Promise<VisualBible> { return desktopInvoke("visual_bible_approve", { project_id: projectId, bible_id: bibleId, comment }); },
+  },
+  storyboard: {
+    async generate(projectId: string, request: { targetShotCount?: number; shotDensity?: string; musicDriven?: boolean }): Promise<{ task_id: string; status: string }> { return desktopInvoke("storyboard_generate", { project_id: projectId, request }); },
+    async approve(projectId: string, storyboardId: string, comment = ""): Promise<void> { await desktopInvoke("storyboard_approve", { project_id: projectId, storyboard_id: storyboardId, comment }); },
+  },
+  shots: {
+    async update(projectId: string, shotId: string, patch: Partial<Pick<Shot, "title" | "description" | "action" | "emotion" | "image_prompt" | "video_prompt" | "start_time" | "end_time" | "is_locked">>, summary?: string): Promise<Shot> { return desktopInvoke("shot_update", { project_id: projectId, shot_id: shotId, patch, summary: summary ?? null }); },
+    async generateImage(projectId: string, shotId: string, options: { prompt?: string; width?: number; height?: number; seed?: number } = {}) { return desktopInvoke<{ task_id: string; status: string }>("shot_image_generate", { project_id: projectId, shot_id: shotId, prompt: options.prompt ?? null, width: options.width ?? null, height: options.height ?? null, seed: options.seed ?? null }); },
+    async generateVideo(projectId: string, shotId: string, prompt?: string) { return desktopInvoke<{ task_id: string; status: string }>("shot_video_generate", { project_id: projectId, shot_id: shotId, prompt: prompt ?? null }); },
+  },
+  timeline: {
+    async build(projectId: string): Promise<Timeline> { return timelineSchema.parse(await desktopInvoke("timeline_auto_build", { project_id: projectId })); },
+    async get(projectId: string): Promise<Timeline> { return timelineSchema.parse(await desktopInvoke("timeline_get", { project_id: projectId })); },
+    async save(projectId: string, timeline: Timeline): Promise<Timeline> { return timelineSchema.parse(await desktopInvoke("timeline_save", { project_id: projectId, timeline })); },
+  },
+  export: {
+    async create(projectId: string, options: { width?: number; height?: number; fps?: number; outputName?: string } = {}) { return desktopInvoke<{ task_id: string; status: string }>("export_create", { project_id: projectId, options: { width: options.width ?? null, height: options.height ?? null, fps: options.fps ?? null, outputName: options.outputName ?? null } }); },
+  },
+  tasks: {
+    async list(projectId?: string): Promise<Task[]> { return taskListSchema.parse(await desktopInvoke("task_list", { project_id: projectId ?? null, status: null, task_type: null })); },
+    async get(projectId: string, taskId: string): Promise<Task> { return taskSchema.parse(await desktopInvoke("task_get", { project_id: projectId, task_id: taskId })); },
+    async cancel(projectId: string, taskId: string): Promise<Task> { return taskSchema.parse(await desktopInvoke("task_cancel", { project_id: projectId, task_id: taskId })); },
+    async retry(projectId: string, taskId: string): Promise<{ task_id: string; status: string }> { return desktopInvoke("task_retry", { project_id: projectId, task_id: taskId }); },
+  },
+  system: {
+    async status() { return desktopInvoke<{ status: string; health?: { version: string }; managed?: boolean; message?: string }>("service_status"); },
+    async models() { return desktopInvoke<Array<Record<string, unknown>>>("model_list"); },
+    async resources() { return desktopInvoke<{ cpu: { logical_cores: number; architecture: string }; memory: { total: number; available: number }; gpu: Array<{ name: string; vram_total: number; vram_free: number; utilization: number }>; ffmpeg: boolean }>("system_resources"); },
+  },
+  assets: assetListSchema,
+};
+
+export type AnalysisResult = MusicAnalysis;
