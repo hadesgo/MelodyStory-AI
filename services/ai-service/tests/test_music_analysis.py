@@ -36,3 +36,48 @@ def test_plain_lyrics_receive_deterministic_timing():
     lines = parse_lyrics("first line\nsecond line\nthird line", 30, sections)
     assert [round(line.start_time, 2) for line in lines] == [0, 10, 20]
     assert lines[-1].end_time == 30
+
+
+def test_srt_lyrics_keep_explicit_timing_bom_crlf_and_multiline_text():
+    from app.media import parse_lyrics
+    from app.schemas import SongSection
+
+    sections = [
+        SongSection(id="verse", section_type="verse", start_time=0, end_time=4, confidence=1, order_index=0),
+        SongSection(id="chorus", section_type="chorus", start_time=4, end_time=30, confidence=1, order_index=1),
+    ]
+    srt = (
+        "\ufeff1\r\n00:00:01,250 --> 00:00:03,750\r\n雨落在旧站台\r\n玻璃上有光\r\n\r\n"
+        "2\r\n00:00:04.000 --> 00:00:07.500 align:start position:10%\r\n<i>拥抱</i> &amp; goodbye\r\n"
+    )
+
+    lines = parse_lyrics(srt, 30, sections)
+
+    assert [line.text for line in lines] == ["雨落在旧站台 玻璃上有光", "拥抱 & goodbye"]
+    assert [(line.start_time, line.end_time) for line in lines] == [(1.25, 3.75), (4.0, 7.5)]
+    assert [line.section_id for line in lines] == ["verse", "chorus"]
+    assert [line.metadata["source"] for line in lines] == ["srt_timing", "srt_timing"]
+
+
+def test_srt_lyrics_clip_to_audio_duration_and_reject_broken_timecodes():
+    from app.errors import ServiceError
+    from app.media import parse_lyrics
+
+    lines = parse_lyrics(
+        "1\n00:00:09,500 --> 00:00:12,000\nlast line\n\n2\n00:00:13,000 --> 00:00:15,000\noutside\n",
+        10,
+        [],
+    )
+    assert [(line.start_time, line.end_time) for line in lines] == [(9.5, 10.0)]
+
+    with pytest.raises(ServiceError) as error:
+        parse_lyrics("1\n00:00:05,000 --> 00:00:04,000\ninvalid\n", 10, [])
+    assert error.value.code == "FILE_INVALID"
+
+    with pytest.raises(ServiceError) as malformed:
+        parse_lyrics(
+            "1\n00:00:01,000 --> 00:00:02,000\nvalid\n\n2\n00:03,000 --> 00:04,000\nmissing hours\n",
+            10,
+            [],
+        )
+    assert malformed.value.code == "FILE_INVALID"

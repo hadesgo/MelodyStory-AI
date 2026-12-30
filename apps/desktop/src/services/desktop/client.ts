@@ -25,7 +25,7 @@ export async function chooseNativeFile(kind: "audio" | "lyrics" | "backup"): Pro
   if (!isDesktopRuntime) {
     return kind === "audio" ? "D:/Music/城市回声.wav" : kind === "lyrics" ? "D:/Music/城市回声.lrc" : null;
   }
-  const filters = kind === "audio" ? [{ name: "音频", extensions: ["wav", "mp3", "flac", "m4a", "ogg", "opus"] }] : kind === "lyrics" ? [{ name: "歌词", extensions: ["lrc", "txt"] }] : [{ name: "MelodyStory 项目", extensions: ["melodystory"] }];
+  const filters = kind === "audio" ? [{ name: "音频", extensions: ["wav", "mp3", "flac", "m4a", "ogg", "opus"] }] : kind === "lyrics" ? [{ name: "歌词", extensions: ["lrc", "srt", "txt"] }] : [{ name: "MelodyStory 项目", extensions: ["melodystory"] }];
   const selected = await open({ multiple: false, directory: false, filters });
   return typeof selected === "string" ? selected : null;
 }

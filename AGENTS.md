@@ -168,7 +168,8 @@ Node 26（固定为 26.15.1，见 .nvmrc）/ npm 11；Python 3.13 / uv；Rust st
 - Python 媒体逻辑仍在 services/ai-service/app；独立 services/media-service 尚未拆分。拆分时保留协议与测试。
 - Tauri bundle.active=false；Python 运行时打包、签名、更新器和安装包尚未实现。未真实构建安装包验证前不要标记发布完成。
 - 浏览器 mock 仅用于视觉与交互演示；真实桌面回归需 npm run tauri -- dev，后续可加 Tauri driver E2E。
-- 当前无真实云端、ComfyUI、LLM 适配器、凭证保险库、模型下载、自动依赖影响分析、指针拖动时间轴、虚拟滚动或 4K 验证。
+- 当前无真实云端、ComfyUI、LLM 适配器、凭证保险库、模型下载、自动依赖影响分析、逐条字幕编辑、虚拟滚动或 4K 验证。
+- 时间轴裁剪与分割必须同步 `source_start` / `source_end`，并由 Rust 导出请求传给 Python；只改 `start_time` / `end_time` 会让左裁或后半段仍从素材 0 秒播放。单画面轨的手动移动与裁剪以相邻片段为硬边界，避免产生渲染器拒绝的重叠。
 
 ## 交付说明
 

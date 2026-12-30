@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import math
 import re
@@ -22,6 +23,61 @@ from .protocol import new_id
 
 
 _LRC_TIME = re.compile(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]")
+_LRC_METADATA = re.compile(r"^\[[a-zA-Z]{1,16}:.*\]$")
+_SRT_TIME = re.compile(
+    r"^(\d{1,3}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*"
+    r"(\d{1,3}):(\d{2}):(\d{2})[,.](\d{1,3})(?:\s+.*)?$"
+)
+_SRT_SIGNAL = re.compile(r"(?m)^\s*\d{1,3}:\d{2}(?::\d{2})?[,.]\d{1,3}\s*-->")
+
+
+def _subtitle_milliseconds(hours: str, minutes: str, seconds: str, fraction: str) -> int:
+    return (
+        int(hours) * 3_600_000
+        + int(minutes) * 60_000
+        + int(seconds) * 1_000
+        + int((fraction + "000")[:3])
+    )
+
+
+def _parse_srt(text: str) -> list[tuple[float, float, str]]:
+    """Parse SRT cues while preserving each cue's explicit end time."""
+    lines = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    cues: list[tuple[float, float, str]] = []
+    index = 0
+    while index < len(lines):
+        timing = _SRT_TIME.match(lines[index].strip())
+        if not timing:
+            index += 1
+            continue
+        groups = timing.groups()
+        if int(groups[1]) >= 60 or int(groups[2]) >= 60 or int(groups[5]) >= 60 or int(groups[6]) >= 60:
+            raise ServiceError("FILE_INVALID", "SRT 时间码中的分钟或秒数超出范围", 422)
+        start_ms = _subtitle_milliseconds(*groups[:4])
+        end_ms = _subtitle_milliseconds(*groups[4:])
+        if end_ms <= start_ms:
+            raise ServiceError("FILE_INVALID", "SRT 字幕的结束时间必须晚于开始时间", 422)
+        index += 1
+        body: list[str] = []
+        while index < len(lines):
+            line = lines[index].strip()
+            if not line:
+                index += 1
+                break
+            if _SRT_TIME.match(line):
+                if body and body[-1].isdigit():
+                    body.pop()
+                break
+            if line.isdigit() and index + 1 < len(lines) and _SRT_TIME.match(lines[index + 1].strip()):
+                break
+            body.append(line)
+            index += 1
+        content = html.unescape(re.sub(r"<[^>]+>", "", " ".join(body))).strip()
+        if content:
+            cues.append((start_ms / 1000, end_ms / 1000, content))
+    if len(cues) != len(_SRT_SIGNAL.findall(text)):
+        raise ServiceError("FILE_INVALID", "SRT 文件包含无效或空白字幕时间码", 422)
+    return cues
 
 
 async def _run_process(*args: str, timeout: int = 180) -> tuple[bytes, bytes]:
@@ -186,43 +242,60 @@ _EMOTION_LEXICON: dict[str, tuple[float, list[str]]] = {
 def parse_lyrics(text: str | None, duration: float, sections: list[SongSection]) -> list[LyricLine]:
     if not text or not text.strip():
         return []
-    raw_lines = [line.strip() for line in text.replace("\r", "").split("\n") if line.strip()]
-    timed: list[tuple[float, str]] = []
-    metadata: dict[int, str] = {}
-    for line in raw_lines:
-        matches = _LRC_TIME.findall(line)
-        content = _LRC_TIME.sub("", line).strip()
-        if matches and content:
-            for minute, second, fraction in matches:
-                millis = int((fraction + "000")[:3]) if fraction else 0
-                timed.append((int(minute) * 60 + int(second) + millis / 1000, content))
-        elif line.startswith("[") and line.endswith("]") and not re.search(r"\d", line):
-            continue
-        elif content:
-            timed.append((-1.0, content))
+    normalized = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    if _SRT_SIGNAL.search(normalized):
+        cues = _parse_srt(normalized)
+        timed: list[tuple[float, float | None, str, str]] = [
+            (min(duration, max(0.0, start)), min(duration, max(0.0, end)), content, "srt_timing")
+            for start, end, content in cues
+        ]
+        timed = [entry for entry in timed if entry[1] > entry[0]]
+        if not timed:
+            raise ServiceError("FILE_INVALID", "SRT 字幕没有落在音频时长内", 422)
+        plain_indexes: list[int] = []
+    else:
+        raw_lines = [line.strip() for line in normalized.split("\n") if line.strip()]
+        timed = []
+        for line in raw_lines:
+            matches = _LRC_TIME.findall(line)
+            content = _LRC_TIME.sub("", line).strip()
+            if matches and content:
+                for minute, second, fraction in matches:
+                    millis = int((fraction + "000")[:3]) if fraction else 0
+                    timed.append((int(minute) * 60 + int(second) + millis / 1000, None, content, "lrc_timing"))
+            elif _LRC_METADATA.match(line):
+                continue
+            elif content:
+                timed.append((-1.0, None, content, "estimated_timing"))
+        timed.sort(key=lambda item: item[0])
+        plain_indexes = [index for index, entry in enumerate(timed) if entry[0] < 0]
     if not timed:
         return []
-    timed.sort(key=lambda item: item[0])
-    plain_indexes = [i for i, (stamp, _) in enumerate(timed) if stamp < 0]
     if len(plain_indexes) == len(timed):
         step = duration / max(1, len(timed))
-        timed = [(index * step, content) for index, (_, content) in enumerate(timed)]
+        timed = [(index * step, None, entry[2], entry[3]) for index, entry in enumerate(timed)]
     elif plain_indexes:
         cursor = 0.0
         assigned = []
-        for stamp, content in timed:
+        for stamp, end, content, source in timed:
             if stamp < 0:
-                assigned.append((cursor, content))
+                assigned.append((cursor, end, content, source))
                 cursor += duration / max(1, len(timed))
             else:
-                assigned.append((stamp, content))
+                assigned.append((stamp, end, content, source))
                 cursor = stamp
-        timed = sorted((min(stamp, max(0, duration - 0.1)), content) for stamp, content in assigned)
+        timed = sorted(
+            (min(stamp, max(0, duration - 0.1)), end, content, source)
+            for stamp, end, content, source in assigned
+        )
     result: list[LyricLine] = []
     lower_text = text.lower()
-    for index, (start, content) in enumerate(timed):
-        end = timed[index + 1][0] if index + 1 < len(timed) else duration
-        end = min(duration, max(start + 0.2, end))
+    for index, (start, explicit_end, content, source) in enumerate(timed):
+        if explicit_end is not None:
+            end = explicit_end
+        else:
+            following = timed[index + 1][0] if index + 1 < len(timed) else duration
+            end = min(duration, max(start + 0.2, following))
         section = next((s for s in sections if s.start_time <= start < s.end_time), sections[-1] if sections else None)
         scores = []
         for label, (valence, words) in _EMOTION_LEXICON.items():
@@ -234,7 +307,7 @@ def parse_lyrics(text: str | None, duration: float, sections: list[SongSection])
             LyricLine(
                 id=new_id(), line_index=index, text=content, start_time=round(start, 3), end_time=round(end, 3),
                 section_id=section.id if section else None, emotion=dominant[2],
-                metadata={"valence": dominant[3], "source": "lrc_timing" if not plain_indexes else "estimated_timing"},
+                metadata={"valence": dominant[3], "source": source},
             )
         )
     return result

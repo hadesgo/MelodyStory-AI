@@ -42,7 +42,7 @@ async def render_movie(request: RenderRequest, ffmpeg: str, progress) -> dict:
     clips = sorted(request.clips, key=lambda clip: clip.start)
     if not clips:
         raise ServiceError("INVALID_REQUEST", "时间轴没有可渲染片段", 422)
-    timeline: list[tuple[str, str | None, float, str]] = []
+    timeline: list[tuple[str, str | None, float, str, float]] = []
     cursor = 0.0
     for clip in clips:
         if clip.end <= clip.start:
@@ -50,19 +50,19 @@ async def render_movie(request: RenderRequest, ffmpeg: str, progress) -> dict:
         if clip.start < cursor - 0.02:
             raise ServiceError("INVALID_REQUEST", "渲染片段不能重叠", 422)
         if clip.start > cursor + 0.02:
-            timeline.append(("color", None, clip.start - cursor, ""))
+            timeline.append(("color", None, clip.start - cursor, "", 0.0))
         if clip.image_path:
             media = _resolve_inside(root, clip.image_path)
             if not media.is_file():
                 raise ServiceError("FILE_NOT_FOUND", f"关键帧不存在：{clip.image_path}", 404)
-            timeline.append(("image", str(media), clip.end - clip.start, clip.text))
+            timeline.append(("image", str(media), clip.end - clip.start, clip.text, 0.0))
         elif clip.video_path:
             media = _resolve_inside(root, clip.video_path)
             if not media.is_file():
                 raise ServiceError("FILE_NOT_FOUND", f"视频素材不存在：{clip.video_path}", 404)
-            timeline.append(("video", str(media), clip.end - clip.start, clip.text))
+            timeline.append(("video", str(media), clip.end - clip.start, clip.text, clip.source_start))
         else:
-            timeline.append(("color", None, clip.end - clip.start, clip.text))
+            timeline.append(("color", None, clip.end - clip.start, clip.text, 0.0))
         cursor = clip.end
     total = cursor
     srt_path = renders / f"{output.stem}.srt"
@@ -70,11 +70,11 @@ async def render_movie(request: RenderRequest, ffmpeg: str, progress) -> dict:
     srt_content = "\n\n".join(f"{index}\n{_format_srt_time(start)} --> {_format_srt_time(end)}\n{text}" for index, (start, end, text) in enumerate(subtitle_entries, 1))
     srt_path.write_text(srt_content or "", "utf-8")
     command = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1", "-nostats"]
-    for kind, media, duration, _ in timeline:
+    for kind, media, duration, _, source_start in timeline:
         if kind == "image":
             command += ["-loop", "1", "-framerate", str(request.fps), "-t", f"{duration:.3f}", "-i", media]
         elif kind == "video":
-            command += ["-stream_loop", "-1", "-t", f"{duration:.3f}", "-i", media]
+            command += ["-ss", f"{source_start:.3f}", "-stream_loop", "-1", "-t", f"{duration:.3f}", "-i", media]
         else:
             command += ["-f", "lavfi", "-t", f"{duration:.3f}", "-i", f"color=c=0x071923:s={width}x{height}:r={request.fps}"]
     audio_index = len(timeline)
@@ -82,7 +82,7 @@ async def render_movie(request: RenderRequest, ffmpeg: str, progress) -> dict:
     if subtitle_entries:
         command += ["-i", str(srt_path)]
     filters = []
-    for index, (kind, _, _, _) in enumerate(timeline):
+    for index, (kind, _, _, _, _) in enumerate(timeline):
         filters.append(f"[{index}:v]scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},fps={request.fps},setsar=1,format=yuv420p[v{index}]")
     joined = "".join(f"[v{index}]" for index in range(len(timeline)))
     filters.append(f"{joined}concat=n={len(timeline)}:v=1:a=0[outv]")

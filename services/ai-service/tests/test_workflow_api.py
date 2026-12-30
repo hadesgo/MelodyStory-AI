@@ -90,7 +90,7 @@ def test_complete_music_to_render_workflow(tmp_path, audio_fixture, lrc_fixture)
         assert video_task["status"] == "completed", video_task
         assert (tmp_path / video_task["result"]["relative_path"]).is_file()
 
-        render_request = {"project_id": "project-1", "project_dir": str(tmp_path), "audio_path": str(project_audio), "clips": [{"shot_id": shots[0]["id"], "image_path": image_results[0]["relative_path"], "text": "雨落在旧站台", "start": 0, "end": 12}, {"shot_id": shots[1]["id"], "image_path": image_results[1]["relative_path"], "text": "我看见黎明", "start": 12, "end": 24}], "width": 640, "height": 360, "fps": 12, "output_name": "pytest-render.mp4"}
+        render_request = {"project_id": "project-1", "project_dir": str(tmp_path), "audio_path": str(project_audio), "clips": [{"shot_id": shots[0]["id"], "video_path": video_task["result"]["relative_path"], "text": "雨落在旧站台", "start": 0, "end": 0.3, "source_start": 0.2, "source_end": 0.5}, {"shot_id": shots[1]["id"], "image_path": image_results[1]["relative_path"], "text": "我看见黎明", "start": 0.3, "end": 24}], "width": 640, "height": 360, "fps": 12, "output_name": "pytest-render.mp4"}
         render_task = wait_for_task(client, client.post("/api/v1/projects/project-1/render", headers=HEADERS, json=render_request).json()["data"]["task_id"], timeout=90)
         assert render_task["status"] == "completed", render_task.get("error")
         output = tmp_path / render_task["result"]["relative_path"]

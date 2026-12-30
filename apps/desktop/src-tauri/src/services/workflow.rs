@@ -1572,6 +1572,13 @@ pub fn create_export(
         rendered.insert("start".into(), json!(start));
         rendered.insert("end".into(), json!(end));
         rendered.insert("text".into(), json!(value_string(clip, "text")));
+        rendered.insert(
+            "source_start".into(),
+            json!(clip["source_start"].as_f64().unwrap_or(0.0)),
+        );
+        if let Some(source_end) = clip["source_end"].as_f64() {
+            rendered.insert("source_end".into(), json!(source_end));
+        }
         if let Some(shot_id) = clip.get("shot_id").and_then(Value::as_str) {
             rendered.insert("shot_id".into(), json!(shot_id));
         }

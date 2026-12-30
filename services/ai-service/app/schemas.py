@@ -316,6 +316,8 @@ class RenderClip(StrictModel):
     text: str = ""
     start: float = Field(ge=0)
     end: float = Field(gt=0)
+    source_start: float = Field(default=0, ge=0)
+    source_end: float | None = Field(default=None, gt=0)
 
 
 class RenderRequest(StrictModel):
