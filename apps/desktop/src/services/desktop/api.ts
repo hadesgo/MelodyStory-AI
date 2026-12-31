@@ -1,4 +1,5 @@
 import {
+  analysisSchema,
   assetSchema,
   impactRegenerateResultSchema,
   impactReportSchema,
@@ -62,6 +63,7 @@ export const api = {
     async importLyrics(projectId: string, input: { sourcePath?: string; content?: string }) { return desktopInvoke<{ text: string; relative_path: string; line_count: number }>("lyrics_import", { project_id: projectId, source_path: input.sourcePath ?? null, content: input.content ?? null }); },
     async getLyrics(projectId: string) { return desktopInvoke<{ text: string; exists: boolean }>("lyrics_get", { project_id: projectId }); },
     async analyze(projectId: string): Promise<{ task_id: string; status: string }> { return desktopInvoke("analysis_start", { project_id: projectId }); },
+    async updateAnalysis(projectId: string, analysisId: string, patch: Partial<Pick<MusicAnalysis, "bpm" | "key_signature" | "sections" | "lyrics">>, reason = "手动校准分析结果"): Promise<MusicAnalysis> { return analysisSchema.parse(await desktopInvoke("analysis_update", { project_id: projectId, analysis_id: analysisId, patch, reason })); },
   },
   story: {
     async generate(projectId: string, request: { narrativeMode: string; storyStyle?: string; candidateCount?: number; storyOptions?: { endingType?: string; characterCount?: "auto" | number; allowDialogue?: boolean } }): Promise<{ task_id: string; status: string }> { return desktopInvoke("story_generate", { project_id: projectId, request }); },

@@ -39,6 +39,7 @@ pub fn run() {
             commands::audio_import,
             commands::lyrics_import,
             commands::lyrics_get,
+            commands::analysis_update,
             commands::asset_path,
             commands::reference_asset_import,
             commands::analysis_start,
@@ -337,6 +338,99 @@ mod tests {
         assert_eq!(pending[0].remote_task_id, None);
         assert_eq!(pending[1].id, "running-task");
         assert_eq!(pending[1].remote_task_id.as_deref(), Some("remote-render"));
+    }
+
+    #[test]
+    fn manual_analysis_calibration_updates_json_and_normalized_rows_atomically() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let state = test_state(directory.path());
+        let project = services::create_project(
+            &state,
+            ProjectCreateInput {
+                name: "分析校准".into(),
+                description: None,
+                project_path: None,
+                settings: ProjectSettings::default(),
+            },
+        )
+        .expect("create project");
+        let analysis = serde_json::json!({
+            "id": "analysis-calibrate", "audio_asset_id": "audio-1", "duration": 24.0, "bpm": 120.0,
+            "key_signature": "unknown", "time_signature": "4/4", "confidence": 0.8,
+            "beats": [], "sections": [{"id":"section-1","section_type":"verse","label":"主歌","start_time":0.0,"end_time":24.0,"confidence":0.7,"order_index":0,"energy":0.5}],
+            "lyrics": [{"id":"line-1","line_index":0,"text":"旧歌词","start_time":0.0,"end_time":4.0,"section_id":"section-1","emotion":"neutral"}],
+            "emotion_curve": [], "metadata": {"analyzer":"test"}
+        });
+        let connection = services::project_connection(&state, &project.id).expect("connection");
+        connection
+            .execute(
+                "INSERT INTO audio_analyses(id,project_id,version,bpm,duration,key_signature,time_signature,analysis_json,status,created_at) VALUES('analysis-calibrate',?1,1,120,24,'unknown','4/4',?2,'ready','2026-12-31T00:00:00Z')",
+                rusqlite::params![project.id, analysis.to_string()],
+            )
+            .expect("insert analysis");
+        drop(connection);
+
+        let calibrated = workflow::update_analysis(
+            &state,
+            &project.id,
+            "analysis-calibrate",
+            &serde_json::json!({
+                "bpm": 86.5,
+                "key_signature": "D minor",
+                "sections": [
+                    {"id":"section-1","section_type":"verse","label":"主歌","start_time":0.0,"end_time":12.0,"confidence":0.7,"order_index":0,"energy":0.5},
+                    {"id":"section-2","section_type":"chorus","label":"副歌","start_time":12.0,"end_time":24.0,"confidence":0.9,"order_index":1,"energy":0.9}
+                ],
+                "lyrics": [{"id":"line-1","line_index":0,"text":"校准后的歌词","start_time":1.0,"end_time":5.0,"section_id":"section-1","emotion":"明亮"}]
+            }),
+            "人工校准",
+        )
+        .expect("calibrate analysis");
+        assert_eq!(calibrated["bpm"], 86.5);
+        assert_eq!(calibrated["key_signature"], "D minor");
+        assert_eq!(
+            calibrated["metadata"]["manual_calibration"]["reason"],
+            "人工校准"
+        );
+        let connection = services::project_connection(&state, &project.id).expect("connection");
+        let version: i64 = connection
+            .query_row(
+                "SELECT version FROM audio_analyses WHERE id='analysis-calibrate'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("version");
+        assert_eq!(version, 2);
+        let section_count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM song_sections WHERE analysis_id='analysis-calibrate'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("sections");
+        let lyric: String = connection
+            .query_row(
+                "SELECT text FROM lyrics WHERE analysis_id='analysis-calibrate'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("lyric");
+        assert_eq!(section_count, 2);
+        assert_eq!(lyric, "校准后的歌词");
+        drop(connection);
+
+        let invalid = workflow::update_analysis(
+            &state,
+            &project.id,
+            "analysis-calibrate",
+            &serde_json::json!({"sections": [
+                {"id":"section-1","section_type":"verse","label":"主歌","start_time":0.0,"end_time":14.0,"confidence":0.7,"order_index":0,"energy":0.5},
+                {"id":"section-2","section_type":"chorus","label":"副歌","start_time":13.0,"end_time":24.0,"confidence":0.9,"order_index":1,"energy":0.9}
+            ]}),
+            "错误校准",
+        )
+        .expect_err("overlap must be rejected");
+        assert!(invalid.to_string().contains("连续且不能重叠"));
     }
 
     #[test]

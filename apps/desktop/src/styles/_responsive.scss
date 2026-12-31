@@ -105,6 +105,9 @@
   .board-toolbar { align-items: flex-start; gap: 8px; flex-direction: column; }
   .generation-history .history-list { grid-template-columns: 1fr; }
   .dialog-row { grid-template-columns: 1fr; }
+  .calibration-basics { grid-template-columns: 1fr; }
+  .calibration-section-row, .calibration-lyric-row { grid-template-columns: 1fr 1fr; }
+  .calibration-section-row > div, .calibration-lyric-row > button { grid-column: 1 / -1; }
   .resource-grid { grid-template-columns: 1fr; }
   .impact-summary dl { grid-template-columns: repeat(2, 1fr); }
   .impact-summary dl > div:nth-child(2) { border-right: 0; }

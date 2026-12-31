@@ -131,4 +131,18 @@ describe("browser dependency impact preview", () => {
     const opened = await mockInvoke<ProjectDetail>("project_open", { project_id: "project-echo-station" });
     expect(opened.data?.story).toMatchObject({ narrative_mode: "narrative_adaptation", narrative_style: "poetic", ending: { type: "twist" } });
   });
+
+  it("calibrates analysis values and rejects invalid musical ranges in browser preview", async () => {
+    const opened = await mockInvoke<ProjectDetail>("project_open", { project_id: "project-echo-station" });
+    const analysis = opened.data!.analysis!;
+    const invalid = await mockInvoke<unknown>("analysis_update", { project_id: "project-echo-station", analysis_id: analysis.id, patch: { bpm: 10 } });
+    expect(invalid.success).toBe(false);
+    expect(invalid.error?.code).toBe("INVALID_REQUEST");
+    const lyrics = analysis.lyrics.map((line, index) => index === 0 ? { ...line, text: "校准后的首行歌词", start_time: 1 } : line);
+    const updated = await mockInvoke<unknown>("analysis_update", { project_id: "project-echo-station", analysis_id: analysis.id, patch: { bpm: 96.5, key_signature: "D minor", lyrics }, reason: "预览校准" });
+    expect(updated.success).toBe(true);
+    const reopened = await mockInvoke<ProjectDetail>("project_open", { project_id: "project-echo-station" });
+    expect(reopened.data?.analysis).toMatchObject({ bpm: 96.5, key_signature: "D minor", metadata: { manual_calibration: { reason: "预览校准" } } });
+    expect(reopened.data?.analysis?.lyrics[0]).toMatchObject({ text: "校准后的首行歌词", start_time: 1 });
+  });
 });

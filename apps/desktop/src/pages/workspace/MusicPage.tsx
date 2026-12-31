@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useOutletContext } from "react-router-dom";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Activity, AudioLines, CheckCircle2, ChevronRight, CircleDot, FileAudio, FileText, HeartPulse, Info, Music2, Pause, Play, RefreshCw, SkipBack, SkipForward, Sparkles, Upload, WandSparkles } from "lucide-react";
+import type { MusicAnalysis } from "@melodystory/shared-types";
+import { Activity, AudioLines, CheckCircle2, ChevronRight, CircleDot, FileAudio, FileText, HeartPulse, Info, Music2, Pause, Play, RefreshCw, Save, SkipBack, SkipForward, Sparkles, Upload, WandSparkles, X } from "lucide-react";
 
 import { chooseNativeFile } from "../../services/desktop/client";
 import { api } from "../../services/desktop/api";
@@ -17,6 +18,7 @@ export function MusicPage() {
   const analysis = detail.analysis;
   const queryClient = useQueryClient();
   const [audioPath, setAudioPath] = useState(""); const [lyricsPath, setLyricsPath] = useState(""); const [playing, setPlaying] = useState(false); const [playhead, setPlayhead] = useState(0); const [activeSection, setActiveSection] = useState<string | null>(null); const [showAllLyrics, setShowAllLyrics] = useState(false); const [message, setMessage] = useState<string | null>(null); const audioRef = useRef<HTMLAudioElement>(null);
+  const [calibrating, setCalibrating] = useState(false);
   const refresh = () => queryClient.invalidateQueries({ queryKey: queryKeys.project(projectId) });
   const importAudio = useMutation({ mutationFn: (path: string) => api.music.importAudio(projectId, path), onSuccess: (result) => { setMessage(`已复制音频素材：${result.original_name}`); void refresh(); }, onError: (error) => setMessage(error.message) });
   const importLyrics = useMutation({ mutationFn: (path: string) => api.music.importLyrics(projectId, { sourcePath: path }), onSuccess: () => { setMessage("歌词已导入并等待音乐分析对齐"); void refresh(); }, onError: (error) => setMessage(error.message) });
@@ -36,7 +38,7 @@ export function MusicPage() {
 
   const selectedSection = analysis.sections.find((section) => section.id === activeSection);
   return <div className="page-with-inspector"><div className="page-content">
-    <PageHeader eyebrow="MUSIC ANALYSIS · SIGNAL VIEW" title="听懂旋律，再开始讲述" description={`${audioAsset?.metadata?.title as string ?? detail.project.name} · ${audioAsset?.relative_path.split("/").pop() ?? "音频"} · 分析结果`} actions={<><StatusPill status="completed" label="分析已完成" /><button className="btn btn-secondary" onClick={() => analyze.mutate()}><RefreshCw size={14} />重新分析</button></>} />
+    <PageHeader eyebrow="MUSIC ANALYSIS · SIGNAL VIEW" title="听懂旋律，再开始讲述" description={`${audioAsset?.metadata?.title as string ?? detail.project.name} · ${audioAsset?.relative_path.split("/").pop() ?? "音频"} · 分析结果`} actions={<><StatusPill status="completed" label="分析已完成" /><button className="btn btn-secondary" onClick={() => setCalibrating(true)}><Activity size={14} />校准分析</button><button className="btn btn-secondary" onClick={() => analyze.mutate()}><RefreshCw size={14} />重新分析</button></>} />
     <audio ref={audioRef} src={audioUrl ?? undefined} preload="metadata" onTimeUpdate={(event) => setPlayhead(event.currentTarget.currentTime)} onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onEnded={() => setPlaying(false)} hidden /><div className="music-metrics"><Metric label="速度" value={<>{analysis.bpm}<small> BPM</small></>} note="4/4 拍 · 稳定律动" tone="amber" /><Metric label="调性" value={analysis.key_signature} note={analysis.key_signature === "unknown" ? "真实分析器未识别调性" : "来自音频分析结果"} tone="blue" /><Metric label="时长" value={formatTime(analysis.duration)} note={`${analysis.beats.length} 个拍点`} /><Metric label="分析置信度" value={`${Math.round(analysis.confidence * 100)}%`} note="由信号分析计算" tone="teal" /></div>
     <section className="panel waveform-panel"><div className="panel-head"><div><span className="eyebrow">WAVEFORM & STRUCTURE</span><h2>节拍与音乐结构</h2></div><div className="track-controls"><button onClick={() => seekTo(playhead - 5)}><SkipBack size={15} /></button><button className="play-main" onClick={() => void togglePlayback()} disabled={!playableAudio}>{playing ? <Pause size={17} /> : <Play size={17} fill="currentColor" />}</button><button onClick={() => seekTo(playhead + 5)}><SkipForward size={15} /></button><span className="play-time">{formatTime(playhead)} <small>/ {formatTime(analysis.duration)}</small></span></div></div>
       <div className="waveform-stage"><div className="section-bands">{analysis.sections.map((section, index) => <button key={section.id} style={{ width: `${(section.end_time - section.start_time) / analysis.duration * 100}%`, "--section-color": sectionColors[index % sectionColors.length] } as React.CSSProperties} className={activeSection === section.id ? "active" : ""} onClick={() => { setActiveSection(section.id); seekTo(section.start_time + 0.02); }}><span>{section.label}</span><small>{formatTime(section.start_time)}</small></button>)}</div><div className="wave-bars">{bars.map((height, index) => { const time = index / bars.length * analysis.duration; const sectionIndex = analysis.sections.findIndex((section) => section.start_time <= time && time < section.end_time); const passed = time <= playhead; return <i key={index} style={{ height: `${height}%`, background: passed ? sectionColors[Math.max(0, sectionIndex) % sectionColors.length] : undefined }} />; })}</div><div className="playhead" style={{ left: `${playhead / analysis.duration * 100}%` }}><span>{formatTime(playhead, true)}</span></div><div className="beat-ticks">{analysis.beats.filter((_, index) => index % 8 === 0).map((beat) => <i key={beat.beat_index} style={{ left: `${beat.timestamp / analysis.duration * 100}%` }} className={beat.strength > 0.8 ? "strong" : ""} />)}</div><div className="wave-ruler">{[0, 0.25, 0.5, 0.75, 1].map((ratio) => <span key={ratio} style={{ left: `${ratio * 100}%` }}>{formatTime(analysis.duration * ratio)}</span>)}</div></div>
@@ -50,5 +52,80 @@ export function MusicPage() {
     <div className="inspector-section"><h3 className="inspector-label">歌曲段落 <small>{analysis.sections.length}</small></h3><div className="section-list">{analysis.sections.map((section, index) => <button key={section.id} className={activeSection === section.id ? "active" : ""} onClick={() => { setActiveSection(section.id); seekTo(section.start_time); }}><i style={{ background: sectionColors[index % sectionColors.length] }} /><span><strong>{section.label}<small>{section.section_type}</small></strong><em>{formatTime(section.start_time)} — {formatTime(section.end_time)}</em></span><div><ProgressBar value={section.energy * 100} /></div><small>{Math.round(section.confidence * 100)}%</small></button>)}</div></div>
     {selectedSection && <div className="inspector-tip"><Music2 size={15} /><p><strong>{selectedSection.label}</strong> 的能量强度为 {Math.round(selectedSection.energy * 100)}%。故事映射会优先把这一段的情绪峰值放在对应事件的转折位置。</p></div>}
     <div className="inspector-section"><h3 className="inspector-label">分析元数据</h3><dl className="property-list"><div><dt>采样率</dt><dd>{(analysis.metadata.sample_rate as number | undefined)?.toLocaleString() ?? "—"} Hz</dd></div><div><dt>声道</dt><dd>{analysis.metadata.channels as number ?? "—"} · {String(analysis.metadata.format ?? "—").toUpperCase()}</dd></div><div><dt>分析器</dt><dd>MelodyStory Signal v1</dd></div><div><dt>结果审核</dt><dd><CircleDot size={12} />可手动校准</dd></div></dl></div>
-  </Inspector></div>;
+  </Inspector>{calibrating && <AnalysisCalibrationDialog analysis={analysis} onClose={() => setCalibrating(false)} onSave={async (patch, reason) => { await api.music.updateAnalysis(projectId, analysis.id, patch, reason || "在音乐分析工作区手动校准"); await refresh(); setCalibrating(false); setMessage("分析校准已保存为新版本，段落与歌词时间轴已同步更新"); }} />}</div>;
+}
+
+type CalibrationPatch = Partial<Pick<MusicAnalysis, "bpm" | "key_signature" | "sections" | "lyrics">>;
+type EditableLyric = MusicAnalysis["lyrics"][number] & { startText: string; endText: string };
+
+function AnalysisCalibrationDialog({ analysis, onClose, onSave }: { analysis: MusicAnalysis; onClose: () => void; onSave: (patch: CalibrationPatch, reason: string) => Promise<void> }) {
+  const [bpm, setBpm] = useState(String(analysis.bpm));
+  const [keySignature, setKeySignature] = useState(analysis.key_signature === "unknown" ? "" : analysis.key_signature);
+  const [sections, setSections] = useState<MusicAnalysis["sections"]>(() => analysis.sections.map((section) => ({ ...section })));
+  const [lyrics, setLyrics] = useState<EditableLyric[]>(() => analysis.lyrics.map((line) => ({ ...line, startText: line.start_time == null ? "" : String(line.start_time), endText: line.end_time == null ? "" : String(line.end_time) })));
+  const [reason, setReason] = useState("人工复核音乐结构、速度和歌词时间");
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  function updateSection(index: number, patch: Partial<MusicAnalysis["sections"][number]>) {
+    setSections((current) => current.map((section, itemIndex) => itemIndex === index ? { ...section, ...patch } : section));
+  }
+  function splitSection(index: number) {
+    setSections((current) => {
+      const section = current[index]!;
+      const midpoint = Number(((section.start_time + section.end_time) / 2).toFixed(3));
+      if (midpoint <= section.start_time || midpoint >= section.end_time) return current;
+      const next = [...current];
+      next[index] = { ...section, end_time: midpoint };
+      next.splice(index + 1, 0, { ...section, id: crypto.randomUUID(), label: `${section.label} · 后半`, start_time: midpoint });
+      return next.map((item, order_index) => ({ ...item, order_index }));
+    });
+  }
+  function mergeNextSection(index: number) {
+    const kept = sections[index];
+    const removed = sections[index + 1];
+    if (!kept || !removed) return;
+    setSections((current) => {
+      if (index >= current.length - 1) return current;
+      const next = [...current];
+      next[index] = { ...next[index]!, end_time: next[index + 1]!.end_time };
+      next.splice(index + 1, 1);
+      return next.map((item, order_index) => ({ ...item, order_index }));
+    });
+    setLyrics((current) => current.map((line) => line.section_id === removed.id ? { ...line, section_id: kept.id } : line));
+  }
+  function updateLyric(index: number, patch: Partial<EditableLyric>) {
+    setLyrics((current) => current.map((line, itemIndex) => itemIndex === index ? { ...line, ...patch } : line));
+  }
+  function addLyric() {
+    setLyrics((current) => [...current, { id: crypto.randomUUID(), line_index: current.length, text: "", start_time: null, end_time: null, section_id: null, emotion: "neutral", startText: "", endText: "" }]);
+  }
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    const parsedBpm = Number(bpm);
+    if (!Number.isFinite(parsedBpm) || parsedBpm < 20 || parsedBpm > 300) { setError("BPM 必须在 20 到 300 之间"); return; }
+    if (!keySignature.trim()) { setError("请填写调性；未识别时可以填写 unknown"); return; }
+    if (sections.some((section) => !Number.isFinite(section.start_time) || !Number.isFinite(section.end_time) || !section.label.trim())) { setError("每个段落都需要名称和有效起止时间"); return; }
+    const parsedLyrics: MusicAnalysis["lyrics"] = [];
+    for (const [index, line] of lyrics.entries()) {
+      if (!line.text.trim()) { setError(`第 ${index + 1} 行歌词不能为空，可以删除不需要的行`); return; }
+      const start = line.startText.trim() === "" ? null : Number(line.startText);
+      const end = line.endText.trim() === "" ? null : Number(line.endText);
+      if ((start !== null && !Number.isFinite(start)) || (end !== null && !Number.isFinite(end))) { setError(`第 ${index + 1} 行歌词时间不是有效数字`); return; }
+      const { startText: _start, endText: _end, ...base } = line;
+      parsedLyrics.push({ ...base, line_index: index, text: line.text.trim(), start_time: start, end_time: end });
+    }
+    setPending(true); setError(null);
+    try { await onSave({ bpm: parsedBpm, key_signature: keySignature.trim(), sections, lyrics: parsedLyrics }, reason.trim()); }
+    catch (saveError) { setError(saveError instanceof Error ? saveError.message : "分析校准保存失败"); setPending(false); }
+  }
+
+  return <div className="modal-backdrop"><form className="modal-card analysis-edit-dialog" onSubmit={submit}>
+    <button type="button" className="modal-close" onClick={onClose} title="关闭分析校准"><X size={18} /></button>
+    <span className="eyebrow">MANUAL CALIBRATION</span><h2>校准音乐分析</h2><p>手动修改会创建新的分析版本，并同步更新数据库中的段落与歌词。段落必须从 0 秒开始、连续且覆盖完整歌曲。</p>
+    <div className="calibration-basics"><label className="field"><span>BPM</span><input type="number" min={20} max={300} step={0.1} value={bpm} onChange={(event) => setBpm(event.target.value)} /></label><label className="field"><span>调性</span><input value={keySignature} maxLength={32} placeholder="例如 D minor 或 unknown" onChange={(event) => setKeySignature(event.target.value)} /></label><label className="field"><span>校准原因</span><input value={reason} maxLength={120} onChange={(event) => setReason(event.target.value)} /></label></div>
+    <section className="calibration-block"><div className="calibration-head"><div><strong>歌曲段落</strong><small>{sections.length} 段 · 总时长 {formatTime(analysis.duration)}</small></div><button type="button" className="text-button" onClick={() => splitSection(sections.length - 1)}>拆分末段</button></div><div className="calibration-list">{sections.map((section, index) => <div className="calibration-section-row" key={section.id}><input aria-label={`段落 ${index + 1} 名称`} value={section.label} onChange={(event) => updateSection(index, { label: event.target.value })} /><select aria-label={`段落 ${index + 1} 类型`} value={section.section_type} onChange={(event) => updateSection(index, { section_type: event.target.value })}>{["intro", "verse", "pre_chorus", "chorus", "bridge", "outro", "full"].map((type) => <option key={type} value={type}>{type}</option>)}</select><input aria-label={`段落 ${index + 1} 开始时间`} type="number" min={0} max={analysis.duration} step={0.05} value={section.start_time} onChange={(event) => updateSection(index, { start_time: Number(event.target.value) })} /><input aria-label={`段落 ${index + 1} 结束时间`} type="number" min={0} max={analysis.duration} step={0.05} value={section.end_time} onChange={(event) => updateSection(index, { end_time: Number(event.target.value) })} /><div><button type="button" className="text-button" onClick={() => splitSection(index)}>拆分</button><button type="button" className="text-button" onClick={() => mergeNextSection(index)} disabled={index === sections.length - 1}>合并下一段</button></div></div>)}</div></section>
+    <section className="calibration-block"><div className="calibration-head"><div><strong>歌词时间轴</strong><small>{lyrics.length} 行</small></div><button type="button" className="text-button" onClick={addLyric}>添加歌词行</button></div><div className="calibration-list lyric-calibration-list">{lyrics.map((line, index) => <div className="calibration-lyric-row" key={line.id}><input aria-label={`第 ${index + 1} 行开始时间`} type="number" min={0} max={analysis.duration} step={0.05} value={line.startText} placeholder="开始秒" onChange={(event) => updateLyric(index, { startText: event.target.value })} /><input aria-label={`第 ${index + 1} 行结束时间`} type="number" min={0} max={analysis.duration} step={0.05} value={line.endText} placeholder="结束秒" onChange={(event) => updateLyric(index, { endText: event.target.value })} /><input aria-label={`第 ${index + 1} 行歌词`} value={line.text} maxLength={2000} onChange={(event) => updateLyric(index, { text: event.target.value })} /><button type="button" className="text-button" onClick={() => setLyrics((current) => current.filter((_, itemIndex) => itemIndex !== index))}>删除</button></div>)}</div></section>
+    {error && <div className="form-error">{error}</div>}<div className="modal-actions"><button type="button" className="btn btn-ghost" onClick={onClose}>取消</button><button className="btn btn-primary" disabled={pending}><Save size={14} />{pending ? "正在保存…" : "保存校准版本"}</button></div>
+  </form></div>;
 }

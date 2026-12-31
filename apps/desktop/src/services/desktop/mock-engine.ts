@@ -269,6 +269,29 @@ export async function mockInvoke<T>(command: string, rawArgs: Record<string, unk
         if (!detail) return failure("PROJECT_NOT_FOUND", "项目不存在"); if (!detail.assets.some((asset) => asset.asset_type === "audio")) return failure("INVALID_REQUEST", "请先导入音频和歌词");
         return ok(enqueue(state, projectId, "music_analysis", null, (current) => { current.analysis = buildAnalysis(current.assets.find((asset) => asset.asset_type === "audio")!.id); current.project.current_stage = "story"; return { result: current.analysis }; }));
       }
+      case "analysis_update": {
+        if (!detail?.analysis) return failure("FILE_NOT_FOUND", "尚未生成音乐分析");
+        if (String(args.analysis_id ?? "") !== detail.analysis.id) return failure("FILE_NOT_FOUND", "分析结果不存在");
+        const patch = (args.patch ?? {}) as { bpm?: number; key_signature?: string; sections?: MusicAnalysis["sections"]; lyrics?: MusicAnalysis["lyrics"] };
+        const next = clone(detail.analysis);
+        if (patch.bpm !== undefined) { if (!Number.isFinite(patch.bpm) || patch.bpm < 20 || patch.bpm > 300) return failure("INVALID_REQUEST", "BPM 必须在 20 到 300 之间"); next.bpm = patch.bpm; }
+        if (patch.key_signature !== undefined) { const key = patch.key_signature.trim(); if (!key || key.length > 32) return failure("INVALID_REQUEST", "调性必须是最多 32 个字符的文本"); next.key_signature = key; }
+        if (patch.sections !== undefined) {
+          if (!Array.isArray(patch.sections) || !patch.sections.length) return failure("INVALID_REQUEST", "至少需要保留一个歌曲段落");
+          let previousEnd = 0;
+          for (let index = 0; index < patch.sections.length; index += 1) { const section = patch.sections[index]!; if (!section.id || section.start_time < 0 || section.end_time <= section.start_time || section.end_time > next.duration + 0.02) return failure("INVALID_REQUEST", "段落时间无效或超出歌曲时长"); if (index === 0 && Math.abs(section.start_time) > 0.02) return failure("INVALID_REQUEST", "第一个段落必须从 0 秒开始"); if (index > 0 && Math.abs(section.start_time - previousEnd) > 0.02) return failure("INVALID_REQUEST", "歌曲段落必须连续且不能重叠"); previousEnd = section.end_time; }
+          if (Math.abs(previousEnd - next.duration) > 0.05) return failure("INVALID_REQUEST", "歌曲段落必须覆盖完整音频时长");
+          next.sections = patch.sections.map((section, order_index) => ({ ...section, order_index }));
+        }
+        if (patch.lyrics !== undefined) {
+          if (!Array.isArray(patch.lyrics)) return failure("INVALID_REQUEST", "lyrics 必须是数组");
+          const sectionIds = new Set(next.sections.map((section) => section.id));
+          for (const line of patch.lyrics) { if (!line.id || !line.text.trim() || line.text.length > 2000) return failure("INVALID_REQUEST", "歌词 ID 和文本不能为空，且单行不超过 2000 字"); if (line.start_time != null && line.end_time != null && (line.start_time < 0 || line.end_time <= line.start_time || line.end_time > next.duration + 0.02)) return failure("INVALID_REQUEST", "歌词时间无效或超出歌曲时长"); if (line.section_id && !sectionIds.has(line.section_id)) return failure("INVALID_REQUEST", "歌词引用了不存在的歌曲段落"); }
+          next.lyrics = patch.lyrics.map((line, line_index) => ({ ...line, line_index, text: line.text.trim() }));
+        }
+        next.metadata = { ...next.metadata, manual_calibration: { reason: String(args.reason ?? "手动校准分析结果"), updated_at: now(), version: Number(next.metadata.manual_calibration && typeof next.metadata.manual_calibration === "object" && "version" in next.metadata.manual_calibration ? Number(next.metadata.manual_calibration.version) + 1 : 2) } };
+        detail.analysis = next; detail.project.updated_at = now(); saveState(state); return ok(next);
+      }
       case "story_generate": { if (!detail?.analysis) return failure("INVALID_REQUEST", "缺少音乐分析"); const request = (args.request ?? {}) as { narrativeMode?: string; storyStyle?: string; candidateCount?: number; storyOptions?: { endingType?: string } }; if ((request.candidateCount ?? 1) !== 1) return failure("INVALID_REQUEST", "当前故事生成器仅支持单候选；多候选对比尚未接入"); return ok(enqueue(state, projectId, "story_generation", null, (current) => { const next = clone(buildSeed().story!); next.id = `story-${crypto.randomUUID().slice(0, 8)}`; next.analysis_id = current.analysis!.id; next.narrative_mode = request.narrativeMode ?? "imagery_expansion"; next.narrative_style = request.storyStyle ?? "cinematic"; next.ending = { ...next.ending, type: request.storyOptions?.endingType ?? "flexible" }; next.status = "draft"; next.is_locked = false; next.version = 1; current.story = next; current.project.current_stage = "story"; return { result: next }; })); }
       case "story_update": { const current = detail?.story; if (!detail || !current) return failure("INVALID_REQUEST", "缺少故事"); const patch = args.patch as Record<string, unknown>; if (current.is_locked && Object.keys(patch).some((key) => key !== "is_locked")) return failure("TASK_CONFLICT", "故事已锁定，请先解锁"); recordMockVersion(state, projectId, "story", current.id, current.version, current, String(args.summary ?? "手动修改故事")); Object.assign(current, patch); current.version += 1; current.status = current.is_locked ? "approved" : "draft"; saveState(state); return ok(current); }
       case "story_approve": { if (!detail?.story) return failure("INVALID_REQUEST", "缺少故事"); recordMockVersion(state, projectId, "story", detail.story.id, detail.story.version, detail.story, String(args.comment ?? "确认并锁定故事")); detail.story.status = "approved"; detail.story.is_locked = true; detail.story.version += 1; saveState(state); return ok(detail.story); }

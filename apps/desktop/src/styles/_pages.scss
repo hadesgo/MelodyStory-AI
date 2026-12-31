@@ -240,6 +240,18 @@
 .mapping-list p { font-size: 8.5px; line-height: 1.5; }
 .story-edit-dialog form, .story-edit-dialog { display: grid; gap: 13px; }
 .prompt-dialog > textarea { margin: 4px 0 12px; }
+.analysis-edit-dialog { width: min(900px, 100%); display: grid; gap: 14px; }
+.calibration-basics { display: grid; grid-template-columns: .7fr .9fr 1.4fr; gap: 10px; }
+.calibration-block { border: 1px solid var(--line); border-radius: 11px; padding: 12px; background: var(--surface-soft); }
+.calibration-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 9px; }
+.calibration-head > div { display: grid; gap: 2px; }
+.calibration-head strong { color: var(--text-soft); font-size: 10px; }
+.calibration-head small { color: var(--faint); font-size: 8px; }
+.calibration-list { display: grid; gap: 6px; max-height: 220px; overflow: auto; padding-right: 3px; }
+.calibration-section-row { display: grid; grid-template-columns: minmax(90px, 1fr) 100px 88px 88px auto; gap: 6px; align-items: center; }
+.calibration-lyric-row { display: grid; grid-template-columns: 88px 88px minmax(150px, 1fr) auto; gap: 6px; align-items: center; }
+.calibration-list input, .calibration-list select { width: 100%; min-width: 0; padding: 7px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--text-soft); font: 9px var(--font); }
+.calibration-section-row > div { display: flex; gap: 5px; white-space: nowrap; }
 
 /* Visual Bible */
 .visual-generate { max-width: 920px; }

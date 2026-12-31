@@ -134,6 +134,23 @@ pub fn lyrics_get(state: State<'_, AppState>, project_id: String) -> ApiResponse
 }
 
 #[tauri::command(rename_all = "snake_case")]
+pub fn analysis_update(
+    state: State<'_, AppState>,
+    project_id: String,
+    analysis_id: String,
+    patch: Value,
+    reason: Option<String>,
+) -> ApiResponse<Value> {
+    envelope(workflow::update_analysis(
+        &state,
+        &project_id,
+        &analysis_id,
+        &patch,
+        reason.as_deref().unwrap_or("手动校准分析结果"),
+    ))
+}
+
+#[tauri::command(rename_all = "snake_case")]
 pub fn asset_path(
     state: State<'_, AppState>,
     project_id: String,

@@ -883,6 +883,225 @@ fn apply_analysis(
     Ok(())
 }
 
+pub fn update_analysis(
+    state: &AppState,
+    project_id: &str,
+    analysis_id: &str,
+    patch: &Value,
+    reason: &str,
+) -> CoreResult<Value> {
+    let mut connection = project_connection(state, project_id)?;
+    let (version, duration, raw): (i64, f64, String) = connection
+        .query_row(
+            "SELECT version,duration,analysis_json FROM audio_analyses WHERE id=?1 AND project_id=?2",
+            params![analysis_id, project_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?
+        .ok_or(CoreError::NotFound)?;
+    let mut analysis: Value = serde_json::from_str(&raw)?;
+    let changes = patch
+        .as_object()
+        .ok_or_else(|| CoreError::Invalid("分析校准内容必须是对象".into()))?;
+    if let Some(key) = changes.keys().find(|key| {
+        !matches!(
+            key.as_str(),
+            "bpm" | "key_signature" | "sections" | "lyrics"
+        )
+    }) {
+        return Err(CoreError::Invalid(format!("不支持修改分析字段 {key}")));
+    }
+
+    if let Some(value) = changes.get("bpm") {
+        let bpm = value
+            .as_f64()
+            .filter(|value| value.is_finite() && (20.0..=300.0).contains(value))
+            .ok_or_else(|| CoreError::Invalid("BPM 必须在 20 到 300 之间".into()))?;
+        analysis["bpm"] = json!(bpm);
+    }
+    if let Some(value) = changes.get("key_signature") {
+        let key = value
+            .as_str()
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && value.chars().count() <= 32)
+            .ok_or_else(|| CoreError::Invalid("调性必须是最多 32 个字符的文本".into()))?;
+        analysis["key_signature"] = json!(key);
+    }
+
+    if let Some(value) = changes.get("sections") {
+        let sections = value
+            .as_array()
+            .ok_or_else(|| CoreError::Invalid("sections 必须是数组".into()))?;
+        if sections.is_empty() {
+            return Err(CoreError::Invalid("至少需要保留一个歌曲段落".into()));
+        }
+        let mut ids = HashSet::new();
+        let mut normalized = Vec::with_capacity(sections.len());
+        let mut previous_end = 0.0;
+        for (index, section) in sections.iter().enumerate() {
+            let object = section
+                .as_object()
+                .ok_or_else(|| CoreError::Invalid("段落结构无效".into()))?;
+            let id = value_string(section, "id");
+            if id.is_empty() || !ids.insert(id.clone()) {
+                return Err(CoreError::Invalid("段落 ID 不能为空或重复".into()));
+            }
+            let start = section["start_time"]
+                .as_f64()
+                .filter(|value| value.is_finite() && *value >= 0.0)
+                .ok_or_else(|| CoreError::Invalid("段落开始时间无效".into()))?;
+            let end = section["end_time"]
+                .as_f64()
+                .filter(|value| value.is_finite() && *value > start && *value <= duration + 0.02)
+                .ok_or_else(|| CoreError::Invalid("段落结束时间无效或超出歌曲时长".into()))?;
+            if index == 0 && start.abs() > 0.02 {
+                return Err(CoreError::Invalid("第一个段落必须从 0 秒开始".into()));
+            }
+            if index > 0 && (start - previous_end).abs() > 0.02 {
+                return Err(CoreError::Invalid("歌曲段落必须连续且不能重叠".into()));
+            }
+            let section_type = value_string(section, "section_type");
+            if section_type.is_empty() {
+                return Err(CoreError::Invalid("段落类型不能为空".into()));
+            }
+            let confidence = section["confidence"]
+                .as_f64()
+                .filter(|value| (0.0..=1.0).contains(value))
+                .ok_or_else(|| CoreError::Invalid("段落置信度必须在 0 到 1 之间".into()))?;
+            let energy = section["energy"]
+                .as_f64()
+                .filter(|value| (0.0..=1.0).contains(value))
+                .ok_or_else(|| CoreError::Invalid("段落能量必须在 0 到 1 之间".into()))?;
+            let mut next = object.clone();
+            next.insert("id".into(), json!(id));
+            next.insert("start_time".into(), json!(start));
+            next.insert("end_time".into(), json!(end));
+            next.insert("order_index".into(), json!(index));
+            next.insert("confidence".into(), json!(confidence));
+            next.insert("energy".into(), json!(energy));
+            previous_end = end;
+            normalized.push(Value::Object(next));
+        }
+        if (previous_end - duration).abs() > 0.05 {
+            return Err(CoreError::Invalid("歌曲段落必须覆盖完整音频时长".into()));
+        }
+        analysis["sections"] = Value::Array(normalized);
+    }
+
+    if let Some(value) = changes.get("lyrics") {
+        let lyrics = value
+            .as_array()
+            .ok_or_else(|| CoreError::Invalid("lyrics 必须是数组".into()))?;
+        let section_ids: HashSet<String> = analysis["sections"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|section| value_string(section, "id"))
+            .collect();
+        let mut normalized = Vec::with_capacity(lyrics.len());
+        for (index, line) in lyrics.iter().enumerate() {
+            let object = line
+                .as_object()
+                .ok_or_else(|| CoreError::Invalid("歌词行结构无效".into()))?;
+            let id = value_string(line, "id");
+            let text = value_string(line, "text");
+            if id.is_empty() || text.is_empty() || text.chars().count() > 2000 {
+                return Err(CoreError::Invalid(
+                    "歌词 ID 和文本不能为空，且单行不超过 2000 字".into(),
+                ));
+            }
+            let start = line.get("start_time").and_then(Value::as_f64);
+            let end = line.get("end_time").and_then(Value::as_f64);
+            if let (Some(start), Some(end)) = (start, end) {
+                if start < 0.0 || end <= start || end > duration + 0.02 {
+                    return Err(CoreError::Invalid("歌词时间无效或超出歌曲时长".into()));
+                }
+            }
+            if let Some(section_id) = line.get("section_id").and_then(Value::as_str) {
+                if !section_ids.contains(section_id) {
+                    return Err(CoreError::Invalid("歌词引用了不存在的歌曲段落".into()));
+                }
+            }
+            let mut next = object.clone();
+            next.insert("id".into(), json!(id));
+            next.insert("line_index".into(), json!(index));
+            next.insert("text".into(), json!(text));
+            normalized.push(Value::Object(next));
+        }
+        analysis["lyrics"] = Value::Array(normalized);
+    }
+
+    let now = utc_now();
+    if !analysis["metadata"].is_object() {
+        analysis["metadata"] = json!({});
+    }
+    analysis["metadata"]["manual_calibration"] = json!({
+        "reason": if reason.trim().is_empty() { "手动校准分析结果" } else { reason.trim() },
+        "updated_at": now,
+        "version": version + 1
+    });
+    let new_version = version + 1;
+    let tx = connection.transaction()?;
+    tx.execute(
+        "UPDATE audio_analyses SET version=?2,bpm=?3,key_signature=?4,analysis_json=?5 WHERE id=?1 AND project_id=?6",
+        params![
+            analysis_id,
+            new_version,
+            analysis["bpm"].as_f64().unwrap_or(0.0),
+            value_string(&analysis, "key_signature"),
+            analysis.to_string(),
+            project_id
+        ],
+    )?;
+    tx.execute(
+        "DELETE FROM song_sections WHERE analysis_id=?1",
+        params![analysis_id],
+    )?;
+    for (index, section) in analysis["sections"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        tx.execute(
+            "INSERT INTO song_sections(id,analysis_id,section_type,start_time,end_time,confidence,order_index,metadata_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                value_string(section, "id"),
+                analysis_id,
+                value_string(section, "section_type"),
+                section["start_time"].as_f64().unwrap_or(0.0),
+                section["end_time"].as_f64().unwrap_or(0.0),
+                section["confidence"].as_f64().unwrap_or(0.0),
+                index as i64,
+                json!({"label": value_string(section, "label"), "energy": section["energy"]}).to_string()
+            ],
+        )?;
+    }
+    tx.execute(
+        "DELETE FROM lyrics WHERE analysis_id=?1",
+        params![analysis_id],
+    )?;
+    for line in analysis["lyrics"].as_array().into_iter().flatten() {
+        tx.execute(
+            "INSERT INTO lyrics(id,project_id,analysis_id,line_index,text,start_time,end_time,section_id,emotion,metadata_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![
+                value_string(line, "id"),
+                project_id,
+                analysis_id,
+                line["line_index"].as_i64().unwrap_or(0),
+                value_string(line, "text"),
+                line["start_time"].as_f64(),
+                line["end_time"].as_f64(),
+                line["section_id"].as_str(),
+                value_string(line, "emotion"),
+                line.get("metadata").cloned().unwrap_or_else(|| json!({})).to_string()
+            ],
+        )?;
+    }
+    tx.commit()?;
+    Ok(analysis)
+}
+
 fn apply_story(
     connection: &mut Connection,
     project_id: &str,
