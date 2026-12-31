@@ -4,6 +4,7 @@ import {
   impactReportSchema,
   projectDetailSchema,
   projectSchema,
+  referenceAssetImportSchema,
   taskSchema,
   taskLogSchema,
   timelineSchema,
@@ -13,6 +14,7 @@ import {
   type ImpactReport,
   type ImpactSourceType,
   type Project,
+  type ReferenceAssetImport,
   type ProjectDetail,
   type Shot,
   type Story,
@@ -62,6 +64,7 @@ export const api = {
     async generate(projectId: string, request: { stylePrimary?: string; styleSecondary?: string; consistencyLevel?: string }): Promise<{ task_id: string; status: string }> { return desktopInvoke("visual_generate", { project_id: projectId, request }); },
     async update(projectId: string, bibleId: string, patch: Record<string, unknown>, summary?: string): Promise<VisualBible> { return desktopInvoke("visual_bible_update", { project_id: projectId, bible_id: bibleId, patch, summary: summary ?? null }); },
     async approve(projectId: string, bibleId: string, comment = ""): Promise<VisualBible> { return desktopInvoke("visual_bible_approve", { project_id: projectId, bible_id: bibleId, comment }); },
+    async importReference(projectId: string, entityType: "character" | "location", entityId: string, sourcePath: string): Promise<ReferenceAssetImport> { return referenceAssetImportSchema.parse(await desktopInvoke("reference_asset_import", { project_id: projectId, entity_type: entityType, entity_id: entityId, source_path: sourcePath })); },
   },
   storyboard: {
     async generate(projectId: string, request: { targetShotCount?: number; shotDensity?: string; musicDriven?: boolean }): Promise<{ task_id: string; status: string }> { return desktopInvoke("storyboard_generate", { project_id: projectId, request }); },

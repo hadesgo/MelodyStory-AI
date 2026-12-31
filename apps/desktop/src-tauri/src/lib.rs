@@ -33,6 +33,7 @@ pub fn run() {
             commands::lyrics_import,
             commands::lyrics_get,
             commands::asset_path,
+            commands::reference_asset_import,
             commands::analysis_start,
             commands::story_generate,
             commands::story_update,
@@ -268,6 +269,194 @@ mod tests {
         assert_eq!(entries[0]["metadata"]["progress"], 20.0);
         assert_eq!(entries[1]["level"], "warning");
         assert!(workflow::get_task_logs(&reopened, &project.id, "missing").is_err());
+    }
+
+    #[test]
+    fn reference_images_are_copied_versioned_backed_up_and_respect_visual_lock() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let state = test_state(directory.path());
+        let project = services::create_project(
+            &state,
+            ProjectCreateInput {
+                name: "参考资产".into(),
+                description: None,
+                project_path: None,
+                settings: ProjectSettings::default(),
+            },
+        )
+        .expect("create project");
+        let root = services::project_path(&state, &project.id).expect("project path");
+        assert!(root.join("assets/references/characters").is_dir());
+        let connection = services::project_connection(&state, &project.id).expect("connection");
+        let bible = serde_json::json!({
+            "id": "bible-ref", "story_id": "story-ref", "version": 1, "art_style": {"primary": "cinematic"},
+            "character_bibles": [{"id": "character-1", "name": "林夏"}],
+            "location_bibles": [{"id": "location-1", "name": "旧站"}],
+            "is_locked": false, "status": "draft"
+        });
+        let stamp = "2026-12-31T00:00:00.000Z";
+        connection
+            .execute(
+                "INSERT INTO characters(id,project_id,name) VALUES('character-1',?1,'林夏')",
+                rusqlite::params![project.id],
+            )
+            .expect("insert character");
+        connection
+            .execute(
+                "INSERT INTO locations(id,project_id,name) VALUES('location-1',?1,'旧站')",
+                rusqlite::params![project.id],
+            )
+            .expect("insert location");
+        connection
+            .execute(
+                "INSERT INTO visual_bibles(id,project_id,version,art_style,color_palette_json,camera_style_json,lighting_style_json,global_prompt,bible_json,status,is_locked,created_at,updated_at) VALUES('bible-ref',?1,1,'cinematic','[]','[]','[]','',?2,'draft',0,?3,?3)",
+                rusqlite::params![project.id, bible.to_string(), stamp],
+            )
+            .expect("insert visual bible");
+        drop(connection);
+
+        let incoming = directory.path().join("incoming");
+        std::fs::create_dir_all(&incoming).expect("incoming directory");
+        let disguised = incoming.join("not-an-image.png");
+        std::fs::write(&disguised, b"plain text").expect("invalid image source");
+        let invalid_image = workflow::import_reference_asset(
+            &state,
+            &project.id,
+            "character",
+            "character-1",
+            disguised.to_str().expect("path"),
+        )
+        .expect_err("invalid image signature");
+        assert!(matches!(invalid_image, crate::error::CoreError::File(_)));
+        let character_source = incoming.join("linxia.png");
+        std::fs::write(&character_source, b"\x89PNG\r\n\x1a\nportrait-bytes")
+            .expect("character source");
+        let imported = workflow::import_reference_asset(
+            &state,
+            &project.id,
+            "character",
+            "character-1",
+            character_source.to_str().expect("path"),
+        )
+        .expect("import character reference");
+        assert_eq!(imported["visual_bible_version"], 2);
+        assert!(imported["relative_path"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("assets/references/characters/character-1_"));
+        assert_eq!(
+            std::fs::read(root.join(imported["relative_path"].as_str().unwrap()))
+                .expect("copied image"),
+            b"\x89PNG\r\n\x1a\nportrait-bytes"
+        );
+        let detail = workflow::get_project_detail(&state, &project.id).expect("detail");
+        assert_eq!(detail["visual_bible"]["version"], 2);
+        assert_eq!(
+            detail["visual_bible"]["character_bibles"][0]["reference_asset_id"],
+            imported["id"]
+        );
+        assert!(detail["assets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|asset| asset["id"] == imported["id"]
+                && asset["metadata"]["role"] == "character_reference"));
+
+        let invalid = workflow::import_reference_asset(
+            &state,
+            &project.id,
+            "character",
+            "../unknown",
+            character_source.to_str().expect("path"),
+        )
+        .expect_err("unknown entity");
+        assert!(matches!(invalid, crate::error::CoreError::NotFound));
+
+        let connection = services::project_connection(&state, &project.id).expect("connection");
+        connection
+            .execute(
+                "UPDATE visual_bibles SET is_locked=1 WHERE id='bible-ref'",
+                [],
+            )
+            .expect("lock bible");
+        drop(connection);
+        let location_source = incoming.join("station.webp");
+        std::fs::write(&location_source, b"RIFF\0\0\0\0WEBPlocation-bytes")
+            .expect("location source");
+        let locked = workflow::import_reference_asset(
+            &state,
+            &project.id,
+            "location",
+            "location-1",
+            location_source.to_str().expect("path"),
+        )
+        .expect_err("locked bible");
+        assert!(matches!(locked, crate::error::CoreError::Locked));
+
+        let connection = services::project_connection(&state, &project.id).expect("connection");
+        connection
+            .execute(
+                "UPDATE visual_bibles SET is_locked=0 WHERE id='bible-ref'",
+                [],
+            )
+            .expect("unlock bible");
+        drop(connection);
+        let location = workflow::import_reference_asset(
+            &state,
+            &project.id,
+            "location",
+            "location-1",
+            location_source.to_str().expect("path"),
+        )
+        .expect("import location reference");
+        assert_eq!(location["visual_bible_version"], 3);
+        assert!(location["relative_path"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("assets/references/locations/location-1_"));
+
+        let backup = workflow::backup_project(&state, &project.id).expect("backup");
+        let backup_file =
+            std::fs::File::open(backup["backup_path"].as_str().unwrap()).expect("zip");
+        let mut archive = zip::ZipArchive::new(backup_file).expect("archive");
+        let names: Vec<String> = (0..archive.len())
+            .filter_map(|index| {
+                archive
+                    .by_index(index)
+                    .ok()
+                    .and_then(|entry| entry.name().map(|name| name.to_string()).ok())
+            })
+            .collect();
+        assert!(names.contains(&imported["relative_path"].as_str().unwrap().to_string()));
+        assert!(names.contains(&location["relative_path"].as_str().unwrap().to_string()));
+
+        let mut connection =
+            crate::database::open_project_database(&root.join("database/project.db"))
+                .expect("database for regeneration");
+        let regenerated = serde_json::json!({
+            "id": "bible-ref-2", "story_id": "story-ref", "version": 1,
+            "art_style": {"primary": "cinematic"}, "color_palette": [], "camera_rules": [], "lighting_rules": [], "global_prompt": "",
+            "character_bibles": [{"id": "character-1", "name": "林夏"}],
+            "location_bibles": [{"id": "location-1", "name": "旧站"}]
+        });
+        workflow::apply_visual_bible(
+            &mut connection,
+            &project.id,
+            &regenerated,
+            "2027-01-01T00:00:00.000Z",
+        )
+        .expect("apply regenerated visual bible");
+        drop(connection);
+        let regenerated_detail = workflow::get_project_detail(&state, &project.id).expect("detail");
+        assert_eq!(regenerated_detail["visual_bible"]["version"], 4);
+        assert_eq!(
+            regenerated_detail["visual_bible"]["character_bibles"][0]["reference_asset_id"],
+            imported["id"]
+        );
+        assert_eq!(
+            regenerated_detail["visual_bible"]["location_bibles"][0]["reference_asset_id"],
+            location["id"]
+        );
     }
 
     #[test]

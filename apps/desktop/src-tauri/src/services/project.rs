@@ -34,6 +34,8 @@ const DIRECTORIES: &[&str] = &[
     "assets/generated/images",
     "assets/generated/videos",
     "assets/generated/audio",
+    "assets/references/characters",
+    "assets/references/locations",
     "timeline",
     "renders",
     "logs",

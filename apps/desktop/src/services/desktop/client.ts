@@ -21,11 +21,11 @@ export async function desktopInvoke<T>(command: string, args: Record<string, unk
   return envelope.data;
 }
 
-export async function chooseNativeFile(kind: "audio" | "lyrics" | "backup"): Promise<string | null> {
+export async function chooseNativeFile(kind: "audio" | "lyrics" | "reference" | "backup"): Promise<string | null> {
   if (!isDesktopRuntime) {
-    return kind === "audio" ? "D:/Music/城市回声.wav" : kind === "lyrics" ? "D:/Music/城市回声.lrc" : null;
+    return kind === "audio" ? "D:/Music/城市回声.wav" : kind === "lyrics" ? "D:/Music/城市回声.lrc" : kind === "reference" ? "D:/Art/角色参考图.png" : null;
   }
-  const filters = kind === "audio" ? [{ name: "音频", extensions: ["wav", "mp3", "flac", "m4a", "ogg", "opus"] }] : kind === "lyrics" ? [{ name: "歌词", extensions: ["lrc", "srt", "txt"] }] : [{ name: "MelodyStory 项目", extensions: ["melodystory"] }];
+  const filters = kind === "audio" ? [{ name: "音频", extensions: ["wav", "mp3", "flac", "m4a", "ogg", "opus"] }] : kind === "lyrics" ? [{ name: "歌词", extensions: ["lrc", "srt", "txt"] }] : kind === "reference" ? [{ name: "参考图片", extensions: ["png", "jpg", "jpeg", "webp"] }] : [{ name: "MelodyStory 项目", extensions: ["melodystory"] }];
   const selected = await open({ multiple: false, directory: false, filters });
   return typeof selected === "string" ? selected : null;
 }

@@ -285,6 +285,9 @@
 .portrait { position: relative; height: 132px; overflow: hidden; }
 .portrait::after { content: ""; position: absolute; inset: 0; background: linear-gradient(to top, rgba(4,9,14,.88), transparent 65%); }
 .portrait .concept-art { filter: saturate(.75); }
+.portrait .media-surface img { object-position: center 28%; }
+.reference-mock { position: relative; }
+.reference-mock > span { position: absolute; z-index: 2; top: 8px; right: 8px; padding: 3px 6px; border: 1px solid rgba(92,193,180,.38); border-radius: 4px; background: rgba(5,22,25,.78); color: var(--teal); font: 6.5px var(--mono); letter-spacing: .06em; backdrop-filter: blur(6px); }
 .portrait-monogram { position: absolute; z-index: 2; left: 13px; bottom: 11px; width: 37px; height: 37px; display: grid; place-items: center; border-radius: 10px; border: 1px solid rgba(255,255,255,.24); background: rgba(7,15,22,.58); color: #f8eddb; font-size: 17px; backdrop-filter: blur(7px); }
 .portrait > span { position: absolute; z-index: 2; right: 11px; bottom: 12px; color: rgba(242,235,220,.64); font: 7px var(--mono); letter-spacing: .08em; }
 .bible-character-body { padding: 13px 14px; }
@@ -296,6 +299,13 @@
 .locked-traits { display: flex; align-items: center; gap: 4px; margin-top: 9px; padding-top: 8px; border-top: 1px dashed var(--line); }
 .locked-traits small { color: var(--faint); margin-right: 3px; font-size: 7.5px; }
 .locked-traits span { padding: 2px 5px; border: 1px solid var(--line); border-radius: 4px; color: var(--muted); font-size: 7px; }
+.reference-control { display: flex; align-items: center; justify-content: space-between; gap: 7px; margin-top: 9px; padding-top: 8px; border-top: 1px dashed var(--line); }
+.reference-control > span { display: inline-flex; align-items: center; gap: 4px; color: var(--faint); font-size: 7.5px; }
+.reference-control > span.ready { color: var(--teal); }
+.reference-control button { display: inline-flex; align-items: center; gap: 4px; padding: 4px 7px; border: 1px solid var(--line-strong); border-radius: 5px; background: var(--surface-2); color: var(--text-soft); font-size: 7.5px; }
+.reference-control button:hover:not(:disabled) { border-color: var(--accent-line); color: var(--accent); background: var(--accent-soft); }
+.reference-control button:disabled { opacity: .45; cursor: not-allowed; }
+.reference-control.compact { justify-content: flex-end; padding-top: 0; border-top: 0; margin-top: 7px; }
 .location-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 11px; }
 .location-card { display: grid; grid-template-columns: .82fr 1.18fr; overflow: hidden; min-height: 145px; }
 .location-visual { position: relative; }

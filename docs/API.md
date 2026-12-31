@@ -182,6 +182,7 @@ interface ProjectSettings {
 | lyrics_import | 导入歌词 |
 | lyrics_update | 修改歌词 |
 | lyrics_get | 获取歌词 |
+| reference_asset_import | 导入并登记角色或场景主参考图，追加 Visual Bible 版本 |
 
 ## 4.3 创作数据接口
 

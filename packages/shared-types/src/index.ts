@@ -65,6 +65,7 @@ export const shotSchema = z.object({ id: z.string(), storyboard_id: z.string(), 
 export const storyboardSchema = z.object({ id: z.string(), story_id: z.string(), visual_bible_id: z.string(), version: z.number(), title: z.string(), shots: z.array(shotSchema), status: z.string(), is_locked: z.boolean(), settings: z.record(z.string(), z.unknown()).default({}) });
 
 export const assetSchema = z.object({ id: z.string(), asset_type: z.string(), relative_path: z.string(), mime_type: z.string(), file_size: z.number(), checksum: z.string().optional(), width: z.number().nullable().optional(), height: z.number().nullable().optional(), duration: z.number().nullable().optional(), metadata: z.record(z.string(), z.unknown()).optional(), created_at: z.string().optional() }).passthrough();
+export const referenceAssetImportSchema = assetSchema.extend({ visual_bible_version: z.number().int().positive() });
 
 export const timelineClipSchema = z.object({ id: z.string(), track_id: z.string(), asset_id: z.string().nullable().optional(), shot_id: z.string().nullable().optional(), kind: z.string().optional(), relative_path: z.string().nullable().optional(), text: z.string().default(""), start_time: z.number(), end_time: z.number(), source_start: z.number().nonnegative().optional(), source_end: z.number().nonnegative().optional(), locked: z.boolean().default(false) }).passthrough();
 export const timelineTrackSchema = z.object({ id: z.string(), name: z.string(), track_type: z.string(), muted: z.boolean().default(false), locked: z.boolean().default(false), clips: z.array(timelineClipSchema) });
@@ -106,6 +107,7 @@ export type VisualBible = z.infer<typeof visualBibleSchema>;
 export type Shot = z.infer<typeof shotSchema>;
 export type Storyboard = z.infer<typeof storyboardSchema>;
 export type Asset = z.infer<typeof assetSchema>;
+export type ReferenceAssetImport = z.infer<typeof referenceAssetImportSchema>;
 export type Timeline = z.infer<typeof timelineSchema>;
 export type TimelineTrack = z.infer<typeof timelineTrackSchema>;
 export type TimelineClip = z.infer<typeof timelineClipSchema>;

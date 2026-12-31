@@ -212,6 +212,202 @@ pub fn resolve_asset_path(
     Ok(target.to_string_lossy().to_string())
 }
 
+fn reference_entity(entity_type: &str) -> CoreResult<(&'static str, &'static str, &'static str)> {
+    match entity_type {
+        "character" => Ok(("characters", "character_bibles", "character_reference")),
+        "location" => Ok(("locations", "location_bibles", "location_reference")),
+        other => Err(CoreError::Invalid(format!(
+            "参考资产对象类型仅支持 character 或 location，收到 {other}"
+        ))),
+    }
+}
+
+/// Import a user-selected image into the project and attach it to one Visual Bible
+/// entity. Replacing a reference always creates a new asset and Bible version.
+pub fn import_reference_asset(
+    state: &AppState,
+    project_id: &str,
+    entity_type: &str,
+    entity_id: &str,
+    source_path: &str,
+) -> CoreResult<Value> {
+    let (table, bible_key, role) = reference_entity(entity_type)?;
+    let source = PathBuf::from(source_path);
+    if !source.is_file() {
+        return Err(CoreError::File("找不到参考图片文件".into()));
+    }
+    let extension = source
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_lowercase();
+    let mime = match extension.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        _ => {
+            return Err(CoreError::File("参考图片仅支持 PNG、JPG 或 WebP".into()));
+        }
+    };
+    let source_size = fs::metadata(&source)?.len();
+    if source_size == 0 || source_size > 20 * 1024 * 1024 {
+        return Err(CoreError::File(
+            "参考图片必须大于 0 字节且不超过 20 MB".into(),
+        ));
+    }
+    let mut header = [0_u8; 12];
+    let header_length = File::open(&source)?.read(&mut header)?;
+    let signature_matches = match extension.as_str() {
+        "png" => header_length >= 8 && header[..8] == [137, 80, 78, 71, 13, 10, 26, 10],
+        "jpg" | "jpeg" => header_length >= 3 && header[..3] == [255, 216, 255],
+        "webp" => header_length >= 12 && &header[..4] == b"RIFF" && &header[8..12] == b"WEBP",
+        _ => false,
+    };
+    if !signature_matches {
+        return Err(CoreError::File(
+            "参考图片内容与 PNG / JPG / WebP 扩展名不匹配".into(),
+        ));
+    }
+    let root = project_path(state, project_id)?;
+    let connection = project_connection(state, project_id)?;
+    let (bible_id, version, raw_bible, locked): (String, i64, String, bool) = connection
+        .query_row(
+            "SELECT id,version,bible_json,is_locked FROM visual_bibles WHERE project_id=?1 ORDER BY version DESC LIMIT 1",
+            params![project_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get::<_, i64>(3)? != 0)),
+        )
+        .optional()?
+        .ok_or_else(|| CoreError::Invalid("请先生成视觉规范".into()))?;
+    if locked {
+        return Err(CoreError::Locked);
+    }
+    let mut bible: Value = serde_json::from_str(&raw_bible)?;
+    let entries = bible[bible_key]
+        .as_array_mut()
+        .ok_or_else(|| CoreError::Storage("视觉规范结构无效".into()))?;
+    if !entries
+        .iter()
+        .any(|entry| entry["id"].as_str() == Some(entity_id))
+    {
+        return Err(CoreError::NotFound);
+    }
+
+    let safe_entity = entity_id
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || "-_".contains(character) {
+                character
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect::<String>();
+    let destination_dir = root.join("assets/references").join(table);
+    fs::create_dir_all(&destination_dir)?;
+    let relative = format!(
+        "assets/references/{table}/{safe_entity}_{}.{extension}",
+        &Uuid::new_v4().simple().to_string()[..8]
+    );
+    let destination = root.join(&relative);
+    fs::copy(&source, &destination)?;
+    let canonical_root = root.canonicalize()?;
+    let canonical_destination = destination.canonicalize()?;
+    if !canonical_destination.starts_with(&canonical_root) {
+        let _ = fs::remove_file(&destination);
+        return Err(CoreError::File("参考图片目标路径越界".into()));
+    }
+
+    let asset_id = Uuid::new_v4().to_string();
+    let now = utc_now();
+    let original_name = source
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("reference")
+        .to_string();
+    let metadata = json!({
+        "role": role,
+        "entity_type": entity_type,
+        "entity_id": entity_id,
+        "original_name": original_name
+    });
+    let persistence = (|| -> CoreResult<i64> {
+        let checksum = sha256_file(&destination)?;
+        let tx = connection.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO assets(id,project_id,asset_type,relative_path,mime_type,file_size,checksum,metadata_json,created_at) VALUES(?1,?2,'image',?3,?4,?5,?6,?7,?8)",
+            params![asset_id, project_id, relative, mime, source_size as i64, checksum, metadata.to_string(), now],
+        )?;
+        let updated = if table == "characters" {
+            tx.execute(
+                "UPDATE characters SET reference_asset_id=?1,status='reference_ready' WHERE id=?2 AND project_id=?3",
+                params![asset_id, entity_id, project_id],
+            )?
+        } else {
+            tx.execute(
+                "UPDATE locations SET reference_asset_id=?1 WHERE id=?2 AND project_id=?3",
+                params![asset_id, entity_id, project_id],
+            )?
+        };
+        if updated != 1 {
+            return Err(CoreError::NotFound);
+        }
+        for entry in bible[bible_key].as_array_mut().into_iter().flatten() {
+            if entry["id"].as_str() == Some(entity_id) {
+                entry["reference_asset_id"] = json!(asset_id);
+            }
+        }
+        let next_version = version + 1;
+        bible["version"] = json!(next_version);
+        bible["status"] = json!("draft");
+        tx.execute(
+            "UPDATE visual_bibles SET version=?2,bible_json=?3,status='draft',updated_at=?4 WHERE id=?1",
+            params![bible_id, next_version, bible.to_string(), now],
+        )?;
+        record_version(
+            &tx,
+            project_id,
+            "visual_bible",
+            &bible_id,
+            version,
+            &serde_json::from_str(&raw_bible)?,
+            &format!(
+                "导入{}参考图：{original_name}",
+                if entity_type == "character" {
+                    "角色"
+                } else {
+                    "场景"
+                }
+            ),
+        )?;
+        tx.execute(
+            "UPDATE projects SET updated_at=?2 WHERE id=?1",
+            params![project_id, now],
+        )?;
+        tx.commit()?;
+        Ok(next_version)
+    })();
+    let next_version = match persistence {
+        Ok(version) => version,
+        Err(error) => {
+            let _ = fs::remove_file(&destination);
+            return Err(error);
+        }
+    };
+    Ok(json!({
+        "id": asset_id,
+        "project_id": project_id,
+        "asset_type": "image",
+        "relative_path": relative,
+        "mime_type": mime,
+        "file_size": source_size,
+        "checksum": sha256_file(&destination)?,
+        "metadata": metadata,
+        "created_at": now,
+        "visual_bible_version": next_version
+    }))
+}
+
 fn insert_local_task(
     connection: &Connection,
     project_id: &str,
@@ -603,7 +799,7 @@ fn apply_story(
     Ok(())
 }
 
-fn apply_visual_bible(
+pub(crate) fn apply_visual_bible(
     connection: &mut Connection,
     project_id: &str,
     result: &Value,
@@ -618,12 +814,38 @@ fn apply_visual_bible(
         params![project_id],
         |row| row.get(0),
     )?;
-    let tx = connection.transaction()?;
-    tx.execute("INSERT INTO visual_bibles(id,project_id,version,art_style,color_palette_json,camera_style_json,lighting_style_json,global_prompt,bible_json,status,is_locked,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'draft',0,?10,?10)", params![id, project_id, version, result["art_style"]["primary"].as_str().unwrap_or("cinematic"), result["color_palette"].to_string(), value_array(result.get("camera_rules")).to_string(), value_array(result.get("lighting_rules")).to_string(), value_string(result,"global_prompt"), result.to_string(), now])?;
-    for location in result["location_bibles"].as_array().into_iter().flatten() {
-        tx.execute("INSERT OR REPLACE INTO locations(id,project_id,name,description,environment_json,lighting_json,location_json,is_locked) VALUES(?1,?2,?3,?4,?5,?6,?7,0)", params![value_string(location,"id"), project_id, value_string(location,"name"), value_string(location,"description"), value_array(location.get("motifs")).to_string(), json!({"rule":value_string(location,"lighting")}).to_string(), location.to_string()])?;
+    let mut enriched = result.clone();
+    for (key, table) in [
+        ("character_bibles", "characters"),
+        ("location_bibles", "locations"),
+    ] {
+        for entry in enriched[key].as_array_mut().into_iter().flatten() {
+            let entity_id = value_string(entry, "id");
+            if entity_id.is_empty() {
+                continue;
+            }
+            let reference_asset_id: Option<String> = connection
+                .query_row(
+                    &format!(
+                        "SELECT reference_asset_id FROM {table} WHERE id=?1 AND project_id=?2"
+                    ),
+                    params![entity_id, project_id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten();
+            if let Some(asset_id) = reference_asset_id {
+                entry["reference_asset_id"] = json!(asset_id);
+            }
+        }
     }
-    tx.execute("INSERT INTO project_versions(id,project_id,entity_type,entity_id,version,snapshot_json,change_summary,created_at) VALUES(?1,?2,'visual_bible',?3,?4,?5,'AI 生成视觉规范',?6)", params![Uuid::new_v4().to_string(), project_id, id, version, result.to_string(), now])?;
+    enriched["version"] = json!(version);
+    let tx = connection.transaction()?;
+    tx.execute("INSERT INTO visual_bibles(id,project_id,version,art_style,color_palette_json,camera_style_json,lighting_style_json,global_prompt,bible_json,status,is_locked,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'draft',0,?10,?10)", params![id, project_id, version, enriched["art_style"]["primary"].as_str().unwrap_or("cinematic"), enriched["color_palette"].to_string(), value_array(enriched.get("camera_rules")).to_string(), value_array(enriched.get("lighting_rules")).to_string(), value_string(&enriched,"global_prompt"), enriched.to_string(), now])?;
+    for location in enriched["location_bibles"].as_array().into_iter().flatten() {
+        tx.execute("INSERT OR REPLACE INTO locations(id,project_id,name,description,environment_json,lighting_json,location_json,reference_asset_id,is_locked) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,0)", params![value_string(location,"id"), project_id, value_string(location,"name"), value_string(location,"description"), value_array(location.get("motifs")).to_string(), json!({"rule":value_string(location,"lighting")}).to_string(), location.to_string(), location.get("reference_asset_id").and_then(Value::as_str)])?;
+    }
+    tx.execute("INSERT INTO project_versions(id,project_id,entity_type,entity_id,version,snapshot_json,change_summary,created_at) VALUES(?1,?2,'visual_bible',?3,?4,?5,'AI 生成视觉规范',?6)", params![Uuid::new_v4().to_string(), project_id, id, version, enriched.to_string(), now])?;
     tx.commit()?;
     Ok(())
 }

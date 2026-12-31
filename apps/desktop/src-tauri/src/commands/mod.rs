@@ -121,6 +121,23 @@ pub fn asset_path(
 }
 
 #[tauri::command(rename_all = "snake_case")]
+pub fn reference_asset_import(
+    state: State<'_, AppState>,
+    project_id: String,
+    entity_type: String,
+    entity_id: String,
+    source_path: String,
+) -> ApiResponse<Value> {
+    envelope(workflow::import_reference_asset(
+        &state,
+        &project_id,
+        &entity_type,
+        &entity_id,
+        &source_path,
+    ))
+}
+
+#[tauri::command(rename_all = "snake_case")]
 pub fn analysis_start(
     state: State<'_, AppState>,
     project_id: String,

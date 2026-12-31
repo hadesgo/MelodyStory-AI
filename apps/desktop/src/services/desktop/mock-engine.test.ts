@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { taskLogSchema, type ProjectDetail } from "@melodystory/shared-types";
+import { referenceAssetImportSchema, taskLogSchema, type ProjectDetail } from "@melodystory/shared-types";
 
 import { computeMockImpactReport, mockInvoke } from "./mock-engine";
 
@@ -56,5 +56,27 @@ describe("browser dependency impact preview", () => {
     expect(logs.length).toBeGreaterThanOrEqual(2);
     expect(logs[0]).toMatchObject({ task_id: "task-demo-analysis", level: "info", message: "任务已创建并持久化" });
     expect(logs.at(-1)?.message).toBe("任务完成，结果已写入项目");
+  });
+
+  it("versions and registers a reference image only after the visual bible is unlocked", async () => {
+    const locked = await mockInvoke<unknown>("reference_asset_import", { project_id: "project-echo-station", entity_type: "character", entity_id: "character-linxia", source_path: "D:/Art/linxia.png" });
+    expect(locked.success).toBe(false);
+    expect(locked.error?.code).toBe("TASK_CONFLICT");
+    const unlocked = await mockInvoke<unknown>("visual_bible_update", { project_id: "project-echo-station", bible_id: "bible-echo-001", patch: { is_locked: false }, summary: "解锁参考资产编辑" });
+    expect(unlocked.success).toBe(true);
+    const imported = await mockInvoke<unknown>("reference_asset_import", { project_id: "project-echo-station", entity_type: "character", entity_id: "character-linxia", source_path: "D:/Art/linxia.png" });
+    expect(imported.success).toBe(true);
+    const asset = referenceAssetImportSchema.parse(imported.data);
+    expect(asset.relative_path).toContain("mock://references/character/character-linxia.png");
+    expect(asset.metadata).toMatchObject({ role: "character_reference", entity_id: "character-linxia" });
+    const opened = await mockInvoke<ProjectDetail>("project_open", { project_id: "project-echo-station" });
+    expect(opened.data?.visual_bible?.version).toBe(asset.visual_bible_version);
+    expect(opened.data?.visual_bible?.character_bibles.find((item) => item.id === "character-linxia")?.reference_asset_id).toBe(asset.id);
+    const regenerated = await mockInvoke<{ task_id: string }>("visual_generate", { project_id: "project-echo-station", request: { stylePrimary: "cinematic_anime", styleSecondary: "cinematic", consistencyLevel: "high" } });
+    expect(regenerated.success).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    const afterRegeneration = await mockInvoke<ProjectDetail>("project_open", { project_id: "project-echo-station" });
+    expect(afterRegeneration.data?.visual_bible?.version).toBeGreaterThan(asset.visual_bible_version);
+    expect(afterRegeneration.data?.visual_bible?.character_bibles.find((item) => item.id === "character-linxia")?.reference_asset_id).toBe(asset.id);
   });
 });
