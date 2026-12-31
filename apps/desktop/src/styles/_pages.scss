@@ -282,7 +282,7 @@
 .content-edit-section select { height: 100%; min-height: 34px; }
 .palette-edit-row { grid-template-columns: 20px 110px minmax(100px, 1fr) auto; }
 .palette-edit-row > i { width: 20px; height: 20px; border: 1px solid var(--line-strong); border-radius: 5px; }
-.model-card-foot .inline-edit-row { display: flex; align-items: center; gap: 6px; }
+.model-card-foot .inline-edit-row { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 6px; }
 
 /* Visual Bible */
 .visual-generate { max-width: 920px; }

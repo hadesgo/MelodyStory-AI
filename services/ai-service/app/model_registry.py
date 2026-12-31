@@ -21,6 +21,13 @@ from .schemas import ModelRegisterRequest, ModelUpdateRequest
 _ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 
 
+class _RejectRedirects(urllib.request.HTTPRedirectHandler):
+    """Never forward provider credentials to a redirected origin."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
+        return None
+
+
 def _validated_endpoint(value: str) -> str:
     endpoint = value.strip().rstrip("/")
     parsed = urllib.parse.urlparse(endpoint)
@@ -95,7 +102,8 @@ class OpenAICompatibleTextAdapter(ModelAdapter):
             f"{self.record.endpoint}{path}", data=data, headers=headers, method=method
         )
         try:
-            with urllib.request.urlopen(request, timeout=20) as response:
+            opener = urllib.request.build_opener(_RejectRedirects())
+            with opener.open(request, timeout=20) as response:
                 raw = response.read(8_000_000)
             return json.loads(raw.decode("utf-8"))
         except urllib.error.HTTPError as exc:
@@ -314,6 +322,8 @@ class ModelRegistry:
             raise ServiceError("MODEL_UNAVAILABLE", "所选文本模型不存在或尚未注册", 404)
         if not record.enabled:
             raise ServiceError("MODEL_UNAVAILABLE", "所选文本模型已停用", 409)
+        if model_id not in self._loaded:
+            raise ServiceError("MODEL_UNAVAILABLE", "所选文本模型尚未加载，请先在模型管理中加载", 409)
         result = await self._adapter(record).submit({"messages": messages, "temperature": 0.45})
         text = result.get("text")
         if not isinstance(text, str) or not text.strip():

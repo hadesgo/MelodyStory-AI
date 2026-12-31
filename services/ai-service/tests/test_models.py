@@ -6,10 +6,13 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.config import Settings
+from app.errors import ServiceError
 from app.main import create_app
+from app.model_registry import OpenAICompatibleTextAdapter, RegisteredModel
 
 
 HEADERS = {"X-Session-Token": "model-session"}
@@ -111,6 +114,51 @@ def test_register_test_load_invoke_and_remove_openai_compatible_model(tmp_path, 
         thread.join(timeout=2)
 
 
+def test_model_adapter_rejects_redirects_without_forwarding_credentials():
+    seen: list[str | None] = []
+
+    class Target(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002
+            return None
+
+        def do_GET(self):
+            seen.append(self.headers.get("Authorization"))
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+    target = ThreadingHTTPServer(("127.0.0.1", 0), Target)
+    target_url = f"http://127.0.0.1:{target.server_port}/capture"
+
+    class Redirect(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002
+            return None
+
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header("Location", target_url)
+            self.end_headers()
+
+    redirect = ThreadingHTTPServer(("127.0.0.1", 0), Redirect)
+    for server in (target, redirect):
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        record = RegisteredModel(
+            id="redirect-model", name="redirect", provider="test", model_type="text", model_version="1",
+            deployment_type="local", endpoint=f"http://127.0.0.1:{redirect.server_port}/v1", model_name="test-chat",
+            credential_env="AUDIT_MODEL_KEY", enabled=True, created_at="2026-01-01T00:00:00Z", updated_at="2026-01-01T00:00:00Z",
+        )
+        with pytest.raises(ServiceError) as error:
+            asyncio.run(OpenAICompatibleTextAdapter(record).test_connection())
+        assert error.value.code == "MODEL_UNAVAILABLE"
+        assert seen == []
+    finally:
+        for server in (target, redirect):
+            server.shutdown()
+            server.server_close()
+
+
 def _story_plan(title: str) -> dict:
     return {
         "title": title,
@@ -140,6 +188,12 @@ class StoryModelHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
+
+    def do_GET(self):
+        if self.path == "/v1/models":
+            self._json(200, {"data": [{"id": "test-chat"}]})
+            return
+        self._json(404, {"error": "not found"})
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
@@ -181,6 +235,8 @@ def test_registered_text_model_generates_and_rewrites_only_the_selected_story_se
                 json={"name": "故事测试模型", "provider": "本地测试", "model_type": "text", "deployment_type": "local", "endpoint": f"http://127.0.0.1:{server.server_port}/v1", "model_name": "test-chat"},
             ).json()["data"]
             model_id = registered["id"]
+            loaded = client.post(f"/api/v1/models/{model_id}/load", headers=HEADERS).json()["data"]
+            assert loaded["loaded"] is True
             started = client.post(
                 "/api/v1/projects/project-model/stories/generate", headers=HEADERS,
                 json={"analysis": analysis, "narrative_mode": "narrative_adaptation", "model_id": model_id},
@@ -212,6 +268,23 @@ def test_registered_text_model_generates_and_rewrites_only_the_selected_story_se
             ).json()
             failed = _wait(client, missing["data"]["task_id"])
             assert failed["status"] == "failed" and failed["error"]["code"] == "MODEL_UNAVAILABLE"
+
+            client.post(f"/api/v1/models/{model_id}/unload", headers=HEADERS)
+            unloaded = client.post(
+                "/api/v1/projects/project-model/stories/generate", headers=HEADERS,
+                json={"analysis": analysis, "model_id": model_id},
+            ).json()
+            unloaded_task = _wait(client, unloaded["data"]["task_id"])
+            assert unloaded_task["status"] == "failed"
+            assert unloaded_task["error"]["code"] == "MODEL_UNAVAILABLE"
+
+            unsupported_instruction = client.post(
+                "/api/v1/projects/project-model/stories/rewrite", headers=HEADERS,
+                json={"story": rewritten, "analysis": analysis, "section": "synopsis", "instruction": "减少解释", "model_id": None},
+            ).json()
+            local_failure = _wait(client, unsupported_instruction["data"]["task_id"])
+            assert local_failure["status"] == "failed"
+            assert local_failure["error"]["code"] == "INVALID_REQUEST"
     finally:
         server.shutdown()
         server.server_close()

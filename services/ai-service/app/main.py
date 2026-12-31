@@ -26,7 +26,7 @@ from .creative import (
     rewrite_story_with_model,
 )
 from .errors import ServiceError
-from .media import analyze_audio
+from .media import analyze_audio, probe_audio
 from .model_registry import ModelRegistry
 from .protocol import fail, new_id, ok, utc_now
 from .renderer import render_movie
@@ -38,6 +38,7 @@ from .schemas import (
     MusicAnalysis,
     ModelRegisterRequest,
     ModelUpdateRequest,
+    ProbeAudioRequest,
     RenderRequest,
     Story,
     StoryGenerateRequest,
@@ -192,6 +193,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         task = await tasks.submit(project_id, "music_analysis", work)
         return ok({"task_id": task.id, "status": task.status}, request)
+
+    @app.post("/api/v1/media/probe", dependencies=[Depends(authorize)])
+    async def audio_probe(payload: ProbeAudioRequest, request: Request):
+        return ok(await probe_audio(payload.audio_path, settings), request)
 
     @app.get("/api/v1/music/analysis/{analysis_id}", dependencies=[Depends(authorize)])
     async def get_analysis(analysis_id: str, request: Request):

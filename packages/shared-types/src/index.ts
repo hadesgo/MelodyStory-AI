@@ -50,7 +50,7 @@ export const taskLogSchema = z.object({
 
 export const beatSchema = z.object({ timestamp: z.number(), beat_index: z.number(), bar_index: z.number(), strength: z.number(), event_type: z.string() });
 export const sectionSchema = z.object({ id: z.string(), section_type: z.string(), label: z.string().default(""), start_time: z.number(), end_time: z.number(), confidence: z.number(), order_index: z.number(), energy: z.number() });
-export const lyricSchema = z.object({ id: z.string(), line_index: z.number(), text: z.string(), start_time: z.number().nullable().optional(), end_time: z.number().nullable().optional(), section_id: z.string().nullable().optional(), emotion: z.string().default("neutral") });
+export const lyricSchema = z.object({ id: z.string(), line_index: z.number(), text: z.string(), start_time: z.number().nullable().optional(), end_time: z.number().nullable().optional(), section_id: z.string().nullable().optional(), emotion: z.string().default("neutral"), metadata: z.record(z.string(), z.unknown()).default({}) });
 export const emotionPointSchema = z.object({ timestamp: z.number(), valence: z.number(), arousal: z.number(), intensity: z.number(), emotion_label: z.string(), source: z.string() });
 export const lyricUnderstandingSchema = z.object({
   core_theme: z.string(),

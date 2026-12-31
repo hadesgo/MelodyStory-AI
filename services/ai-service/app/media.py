@@ -466,14 +466,65 @@ def understand_lyrics(
 def emotion_curve(samples: np.ndarray, sample_rate: int, duration: float, lyrics: list[LyricLine], sections: list[SongSection]) -> list[EmotionPoint]:
     frames = min(120, max(12, int(duration / 2)))
     hop = max(1, len(samples) // frames)
-    rms = np.array([np.sqrt(np.mean(samples[i * hop : (i + 1) * hop] ** 2)) for i in range(frames)])
-    arousal = _normalise(rms)
+    chunks = [samples[i * hop : (i + 1) * hop].astype(np.float64) for i in range(frames)]
+    rms = np.array([np.sqrt(np.mean(chunk**2)) if len(chunk) else 0.0 for chunk in chunks])
+    brightness_values: list[float] = []
+    flux_values: list[float] = []
+    timbre_values: list[float] = []
+    harmonic_bias: list[float] = []
+    chroma_clarity: list[float] = []
+    previous_shape: np.ndarray | None = None
+    for chunk in chunks:
+        analysis = chunk[: min(len(chunk), 32768)]
+        if len(analysis) < 32:
+            brightness_values.append(0.5)
+            flux_values.append(0.0)
+            timbre_values.append(0.0)
+            harmonic_bias.append(0.0)
+            chroma_clarity.append(0.0)
+            continue
+        windowed = analysis * np.hanning(len(analysis))
+        frequencies = np.fft.rfftfreq(len(windowed), 1 / sample_rate)
+        power = np.abs(np.fft.rfft(windowed)) ** 2
+        audible = (frequencies >= 55) & (frequencies <= 2400)
+        audible_power = power[audible]
+        audible_freqs = frequencies[audible]
+        total_power = float(np.sum(audible_power))
+        zero_crossings = float(np.count_nonzero(np.diff(np.signbit(analysis[: min(len(analysis), sample_rate * 2)])))) / max(1, len(analysis[: min(len(analysis), sample_rate * 2)]) - 1)
+        timbre_values.append(max(0.0, min(1.0, zero_crossings / 0.22)))
+        if total_power <= 1e-12:
+            brightness_values.append(0.5)
+            flux_values.append(0.0)
+            harmonic_bias.append(0.0)
+            chroma_clarity.append(0.0)
+            previous_shape = None
+            continue
+        centroid = float(np.sum(audible_freqs * audible_power) / total_power)
+        brightness_values.append(max(0.0, min(1.0, centroid / 2400.0)))
+        shape = audible_power / total_power
+        flux_values.append(float(np.mean(np.abs(shape - previous_shape))) if previous_shape is not None else 0.0)
+        previous_shape = shape
+        midi = 69 + 12 * np.log2(np.maximum(audible_freqs, 1.0) / 440.0)
+        pitch_class = np.mod(np.rint(midi).astype(np.int64), 12)
+        chroma = np.bincount(pitch_class, weights=audible_power, minlength=12)
+        chroma /= max(float(np.sum(chroma)), 1e-12)
+        major = max(float(np.mean(chroma[np.mod(root + np.array([0, 4, 7]), 12)])) for root in range(12))
+        minor = max(float(np.mean(chroma[np.mod(root + np.array([0, 3, 7]), 12)])) for root in range(12))
+        harmonic_bias.append((major - minor) / max(major + minor, 1e-12))
+        chroma_clarity.append(max(0.0, min(1.0, (float(np.max(chroma)) - 1 / 12) / (11 / 12))))
+    energy_curve = _normalise(rms)
+    flux_curve = _normalise(np.asarray(flux_values))
     points: list[EmotionPoint] = []
     for index in range(frames):
         timestamp = index * duration / frames
         lyric_valence = [float(line.metadata.get("valence", 0)) for line in lyrics if line.start_time is not None and abs(line.start_time - timestamp) < 2.5]
-        valence = float(np.mean(lyric_valence)) if lyric_valence else 0.08
-        energy = float(arousal[index])
+        brightness = brightness_values[index]
+        audio_valence = float(np.clip(harmonic_bias[index] * 0.72 + (brightness - 0.5) * 0.4 + (chroma_clarity[index] - 0.5) * 0.18, -1, 1))
+        if lyric_valence:
+            valence = float(np.clip(np.mean(lyric_valence) * 0.65 + audio_valence * 0.35, -1, 1))
+        else:
+            valence = audio_valence
+        energy = float(np.clip(energy_curve[index] * 0.54 + brightness * 0.18 + flux_curve[index] * 0.16 + timbre_values[index] * 0.12, 0, 1))
         intensity = min(1.0, energy * 0.72 + abs(valence) * 0.35)
         if valence >= 0.35:
             label = "明亮" if energy > 0.6 else "温暖"
@@ -481,7 +532,7 @@ def emotion_curve(samples: np.ndarray, sample_rate: int, duration: float, lyrics
             label = "澎湃" if energy > 0.65 else "忧伤"
         else:
             label = "激昂" if energy > 0.7 else "内省"
-        points.append(EmotionPoint(timestamp=round(timestamp, 3), valence=round(max(-1, min(1, valence)), 3), arousal=round(energy, 3), intensity=round(intensity, 3), emotion_label=label))
+        points.append(EmotionPoint(timestamp=round(timestamp, 3), valence=round(max(-1, min(1, valence)), 3), arousal=round(energy, 3), intensity=round(intensity, 3), emotion_label=label, source="audio+lyrics" if lyric_valence else "audio-features"))
     return points
 
 
@@ -499,14 +550,47 @@ def waveform_peaks(samples: np.ndarray, bins: int = 144) -> list[float]:
     return [round(float(value / peak), 3) for value in rms]
 
 
+async def probe_audio(audio_path: str, settings) -> dict:
+    path = Path(audio_path).expanduser().resolve()
+    if not path.is_file():
+        raise ServiceError("FILE_NOT_FOUND", f"音频文件不存在：{path}", 404)
+    probe, _ = await _run_process(
+        settings.ffprobe,
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration,format_name:stream=codec_name,sample_rate,channels,duration",
+        "-of",
+        "json",
+        str(path),
+        timeout=30,
+    )
+    try:
+        info = json.loads(probe.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ServiceError("FILE_INVALID", "无法解析音频元数据", 422) from exc
+    streams = info.get("streams", [])
+    audio_stream = next((stream for stream in streams if stream.get("sample_rate")), {})
+    format_info = info.get("format", {})
+    raw_duration = format_info.get("duration", audio_stream.get("duration", 0))
+    try:
+        duration = max(0.0, float(raw_duration))
+    except (TypeError, ValueError):
+        duration = 0.0
+    return {
+        "duration": round(duration, 3),
+        "sample_rate": int(audio_stream.get("sample_rate", 0) or 0),
+        "channels": int(audio_stream.get("channels", 0) or 0),
+        "format": str(format_info.get("format_name", path.suffix.lstrip("."))),
+        "codec": str(audio_stream.get("codec_name", "unknown")),
+    }
+
+
 async def analyze_audio(audio_path: str, audio_asset_id: str, lyrics_text: str | None, options: AnalyzeOptions, settings) -> MusicAnalysis:
     path = Path(audio_path).expanduser().resolve()
     if not path.is_file():
         raise ServiceError("FILE_NOT_FOUND", f"音频文件不存在：{path}", 404)
-    probe, _ = await _run_process(settings.ffprobe, "-v", "error", "-show_entries", "format=duration,format_name:stream=codec_name,sample_rate,channels", "-of", "json", str(path))
-    info = json.loads(probe.decode("utf-8"))
-    streams = info.get("streams", [])
-    audio_stream = next((stream for stream in streams if stream.get("sample_rate")), {})
+    audio_info = await probe_audio(audio_path, settings)
     raw, _ = await _run_process(settings.ffmpeg, "-v", "error", "-i", str(path), "-f", "f32le", "-ac", "1", "-ar", "22050", "pipe:1", timeout=240)
     samples = np.frombuffer(raw, dtype=np.float32)
     if len(samples) < 1024:
@@ -525,5 +609,5 @@ async def analyze_audio(audio_path: str, audio_asset_id: str, lyrics_text: str |
         beats=beats, sections=sections, lyrics=lyrics, emotion_curve=emotion,
         lyric_understanding=lyric_understanding,
         confidence=round(signal_confidence, 3),
-        metadata={"sample_rate": int(audio_stream.get("sample_rate", sample_rate)), "channels": audio_stream.get("channels", 1), "format": info.get("format", {}).get("format_name", path.suffix.lstrip(".")), "codec": audio_stream.get("codec_name", "unknown"), "analyzer": "melodystory-signal-v1", "waveform": waveform_peaks(samples)},
+        metadata={"sample_rate": audio_info["sample_rate"] or sample_rate, "channels": audio_info["channels"] or 1, "format": audio_info["format"] or path.suffix.lstrip("."), "codec": audio_info["codec"], "analyzer": "melodystory-signal-v2", "emotion_features": ["rms", "spectral_centroid", "spectral_flux", "timbre_zero_crossing", "chroma_major_minor", "lyrics_valence"], "waveform": waveform_peaks(samples)},
     )

@@ -1459,6 +1459,155 @@ mod tests {
     }
 
     #[test]
+    fn audio_import_persists_probe_metadata_before_analysis() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let state = test_state(directory.path());
+        let project = services::create_project(
+            &state,
+            ProjectCreateInput {
+                name: "音频元数据".into(),
+                description: None,
+                project_path: None,
+                settings: ProjectSettings::default(),
+            },
+        )
+        .expect("create project");
+        let input = directory.path().join("probe.wav");
+        std::fs::write(&input, b"probe-test-audio").expect("write input");
+        let probe = serde_json::json!({"duration": 42.5, "sample_rate": 48000, "channels": 2, "format": "wav", "codec": "pcm_s24le"});
+        let imported = workflow::import_audio_with_metadata(
+            &state,
+            &project.id,
+            &input.to_string_lossy(),
+            Some(&probe),
+        )
+        .expect("import with metadata");
+        assert_eq!(imported["duration"], 42.5);
+        assert_eq!(imported["sample_rate"], 48000);
+        let connection = services::project_connection(&state, &project.id).expect("connection");
+        let (duration, rate, channels, metadata, asset_duration): (f64, i64, i64, String, f64) = connection
+            .query_row(
+                "SELECT s.duration,s.sample_rate,s.channels,a.metadata_json,a.duration FROM audio_sources s JOIN assets a ON a.id=s.asset_id WHERE s.project_id=?1",
+                rusqlite::params![project.id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .expect("audio metadata");
+        assert_eq!(duration, 42.5);
+        assert_eq!(rate, 48000);
+        assert_eq!(channels, 2);
+        assert_eq!(asset_duration, 42.5);
+        let asset_metadata: serde_json::Value =
+            serde_json::from_str(&metadata).expect("asset metadata");
+        assert_eq!(asset_metadata["audio_probe"]["codec"], "pcm_s24le");
+    }
+
+    #[test]
+    fn backup_rejects_path_like_project_ids_and_excessive_entries() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let state = test_state(directory.path());
+        let error = workflow::backup_project(&state, "..\\..\\escape").expect_err("invalid id");
+        assert!(matches!(error, crate::error::CoreError::Invalid(_)));
+        assert!(workflow::backup_entry_allowance(0, 4 * 1024 * 1024 * 1024 + 1).is_err());
+        assert!(workflow::backup_entry_allowance(16 * 1024 * 1024 * 1024, 1).is_err());
+        assert_eq!(
+            workflow::backup_entry_allowance(0, 1024).expect("allowed"),
+            4 * 1024 * 1024 * 1024
+        );
+    }
+
+    #[test]
+    fn generated_results_normalize_relational_versions_into_json_and_task_results() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let state = test_state(directory.path());
+        let project = services::create_project(
+            &state,
+            ProjectCreateInput {
+                name: "版本规范化".into(),
+                description: None,
+                project_path: None,
+                settings: ProjectSettings::default(),
+            },
+        )
+        .expect("create project");
+        let root = services::project_path(&state, &project.id).expect("root");
+        let connection = services::project_connection(&state, &project.id).expect("connection");
+        connection.execute_batch(&format!(
+            "INSERT INTO stories(id,project_id,version,title,story_json,created_at,updated_at) VALUES('story-old','{}',1,'旧故事','{{}}','2026-01-01','2026-01-01');
+             INSERT INTO visual_bibles(id,project_id,version,art_style,bible_json,created_at,updated_at) VALUES('bible-old','{}',1,'cinematic','{{}}','2026-01-01','2026-01-01');
+             INSERT INTO storyboards(id,project_id,version,title,storyboard_json,created_at,updated_at) VALUES('board-old','{}',1,'旧分镜','{{}}','2026-01-01','2026-01-01');
+             INSERT INTO generation_tasks(id,project_id,task_type,status,created_at) VALUES('task-story','{}','story_generation','running','2026-01-01');
+             INSERT INTO generation_tasks(id,project_id,task_type,status,created_at) VALUES('task-bible','{}','visual_bible_generation','running','2026-01-01');
+             INSERT INTO generation_tasks(id,project_id,task_type,status,created_at) VALUES('task-board','{}','storyboard_generation','running','2026-01-01');",
+            project.id, project.id, project.id, project.id, project.id, project.id
+        )).expect("seed rows");
+        drop(connection);
+        let story = serde_json::json!({"id":"story-new","version":1,"title":"新故事","synopsis":"梗概","theme":"主题","narrative_mode":"imagery_expansion","characters":[],"events":[],"music_mapping":[]});
+        workflow::apply_task_result(
+            &project.id,
+            "task-story",
+            &root,
+            "story_generation",
+            &story,
+            None,
+        )
+        .expect("apply story");
+        let bible = serde_json::json!({"id":"bible-new","version":1,"art_style":{"primary":"cinematic"},"color_palette":[],"camera_rules":[],"lighting_rules":[],"global_prompt":"","character_bibles":[],"location_bibles":[]});
+        workflow::apply_task_result(
+            &project.id,
+            "task-bible",
+            &root,
+            "visual_bible_generation",
+            &bible,
+            None,
+        )
+        .expect("apply bible");
+        let board = serde_json::json!({"id":"board-new","version":1,"story_id":"story-new","visual_bible_id":"bible-new","title":"新分镜","settings":{},"shots":[]});
+        workflow::apply_task_result(
+            &project.id,
+            "task-board",
+            &root,
+            "storyboard_generation",
+            &board,
+            None,
+        )
+        .expect("apply board");
+        let connection = services::project_connection(&state, &project.id).expect("reconnect");
+        for (table, id, column) in [
+            ("stories", "story-new", "story_json"),
+            ("visual_bibles", "bible-new", "bible_json"),
+            ("storyboards", "board-new", "storyboard_json"),
+        ] {
+            let version: i64 = connection
+                .query_row(
+                    &format!("SELECT version FROM {table} WHERE id=?1"),
+                    rusqlite::params![id],
+                    |row| row.get(0),
+                )
+                .expect("relational version");
+            let raw: String = connection
+                .query_row(
+                    &format!("SELECT {column} FROM {table} WHERE id=?1"),
+                    rusqlite::params![id],
+                    |row| row.get(0),
+                )
+                .expect("snapshot json");
+            let value: serde_json::Value = serde_json::from_str(&raw).expect("json");
+            assert_eq!(version, 2);
+            assert_eq!(value["version"], 2);
+        }
+        let task_result: String = connection
+            .query_row(
+                "SELECT result_json FROM generation_tasks WHERE id='task-story'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("task result");
+        let task_result: serde_json::Value =
+            serde_json::from_str(&task_result).expect("result json");
+        assert_eq!(task_result["version"], 2);
+    }
+
+    #[test]
     fn task_result_and_completion_status_are_atomic_and_idempotent() {
         let directory = tempfile::tempdir().expect("temp directory");
         let state = test_state(directory.path());
@@ -1576,7 +1725,7 @@ mod tests {
             analysis_task["task_id"].as_str().expect("task id"),
         )
         .expect("stored task");
-        assert_eq!(stored_task["model_id"], "melodystory-signal-v1");
+        assert_eq!(stored_task["model_id"], "melodystory-signal-v2");
         assert_eq!(stored_task["prompt"], "分析歌曲结构、节拍、歌词与情绪");
         assert_eq!(stored_task["input_assets"][0]["role"], "audio");
         let stamp = "2026-01-01T00:00:00Z";

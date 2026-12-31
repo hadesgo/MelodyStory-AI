@@ -243,6 +243,12 @@ async def generate_story_with_model(analysis: MusicAnalysis, req: StoryGenerateR
 
 def rewrite_story_locally(story: Story, request: StoryRewriteRequest, analysis: MusicAnalysis | None) -> Story:
     """Create a new proposal for one story section while retaining stable IDs."""
+    if request.instruction.strip():
+        raise ServiceError(
+            "INVALID_REQUEST",
+            "本地规则引擎不支持自定义补充要求；请留空或选择已加载的注册文本模型",
+            422,
+        )
     updated = story.model_copy(deep=True)
     seed = sum(ord(character) for character in request.instruction) + story.version
     imagery = analysis.lyric_understanding.key_imagery if analysis and analysis.lyric_understanding else []

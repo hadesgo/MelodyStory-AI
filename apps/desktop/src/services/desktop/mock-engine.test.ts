@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { projectVersionSchema, referenceAssetImportSchema, taskLogSchema, versionRestoreResultSchema, type ProjectDetail, type ProjectVersion } from "@melodystory/shared-types";
+import { analysisSchema, projectVersionSchema, referenceAssetImportSchema, taskLogSchema, versionRestoreResultSchema, type ProjectDetail, type ProjectVersion } from "@melodystory/shared-types";
 
 import { computeMockImpactReport, mockInvoke } from "./mock-engine";
 
@@ -150,12 +150,24 @@ describe("browser dependency impact preview", () => {
     const unsupported = await mockInvoke<unknown>("story_rewrite", { project_id: "project-echo-station", story_id: story.id, section: "synopsis", instruction: "", model_id: "registered-model" });
     expect(unsupported.success).toBe(false);
     expect(unsupported.error?.code).toBe("MODEL_UNAVAILABLE");
-    const queued = await mockInvoke<{ task_id: string }>("story_rewrite", { project_id: "project-echo-station", story_id: story.id, section: "title", instruction: "突出雨的意象", model_id: null });
+    const unsupportedInstruction = await mockInvoke<unknown>("story_rewrite", { project_id: "project-echo-station", story_id: story.id, section: "synopsis", instruction: "减少解释", model_id: null });
+    expect(unsupportedInstruction.success).toBe(false);
+    expect(unsupportedInstruction.error?.code).toBe("INVALID_REQUEST");
+    const queued = await mockInvoke<{ task_id: string }>("story_rewrite", { project_id: "project-echo-station", story_id: story.id, section: "title", instruction: "", model_id: null });
     expect(queued.success).toBe(true);
     await new Promise((resolve) => setTimeout(resolve, 800));
     const rewritten = await mockInvoke<ProjectDetail>("project_open", { project_id: "project-echo-station" });
-    expect(rewritten.data?.story).toMatchObject({ id: story.id, title: "雨之后", status: "draft", is_locked: false, generation_meta: { section: "title", engine: "local-procedural-v1" } });
+    expect(rewritten.data?.story).toMatchObject({ id: story.id, status: "draft", is_locked: false, generation_meta: { section: "title", engine: "local-procedural-v1" } });
+    expect(rewritten.data?.story?.title).not.toBe(story.title);
     expect(rewritten.data?.story?.events.map((event) => event.id)).toEqual(eventIds);
+  });
+
+  it("preserves per-line lyric metadata through the Zod API boundary", async () => {
+    const opened = await mockInvoke<ProjectDetail>("project_open", { project_id: "project-echo-station" });
+    const raw = opened.data!.analysis!;
+    const withMetadata = { ...raw, lyrics: raw.lyrics.map((line, index) => ({ ...line, metadata: { source: index === 0 ? "lrc_timing" : "estimated_timing", valence: -0.35 } })) };
+    const parsed = analysisSchema.parse(withMetadata);
+    expect(parsed.lyrics[0]?.metadata).toEqual({ source: "lrc_timing", valence: -0.35 });
   });
 
   it("calibrates analysis values and rejects invalid musical ranges in browser preview", async () => {
@@ -205,6 +217,10 @@ describe("browser dependency impact preview", () => {
     expect(registered.data).toMatchObject({ registered: true, model_type: "text", credential_configured: true });
     const tested = await mockInvoke<{ connected: boolean }>("model_test", { model_id: id });
     expect(tested.data?.connected).toBe(true);
+    const loaded = await mockInvoke<Record<string, unknown>>("model_load", { model_id: id });
+    expect(loaded.data?.loaded).toBe(true);
+    const unloaded = await mockInvoke<Record<string, unknown>>("model_unload", { model_id: id });
+    expect(unloaded.data?.loaded).toBe(false);
     const updated = await mockInvoke<Record<string, unknown>>("model_update", { model_id: id, patch: { enabled: false, name: "停用模型" } });
     expect(updated.data).toMatchObject({ enabled: false, name: "停用模型", status: "disabled" });
     const listed = await mockInvoke<Array<Record<string, unknown>>>("model_list", {});

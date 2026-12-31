@@ -50,6 +50,23 @@ def test_protocol_auth_and_validation(tmp_path):
         assert len({model["id"] for model in models}) == 2
 
 
+def test_audio_probe_reports_metadata_before_analysis(tmp_path, audio_fixture):
+    app = create_app(Settings("test-session", tmp_path / "state", "ffmpeg", "ffprobe", 1))
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/v1/media/probe",
+            headers=HEADERS,
+            json={"audio_path": str(audio_fixture)},
+        )
+        assert response.status_code == 200
+        metadata = response.json()["data"]
+        assert metadata["duration"] == pytest.approx(24, abs=0.05)
+        assert metadata["sample_rate"] == 22050
+        assert metadata["channels"] == 1
+        assert metadata["format"].startswith("wav")
+        assert metadata["codec"] == "pcm_s16le"
+
+
 def test_complete_music_to_render_workflow(tmp_path, audio_fixture, lrc_fixture):
     project_audio = tmp_path / "source" / "audio" / audio_fixture.name
     project_audio.parent.mkdir(parents=True)

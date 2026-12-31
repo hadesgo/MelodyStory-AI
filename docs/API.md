@@ -362,6 +362,10 @@ interface ProjectSettings {
 
 用于用户手动校准歌曲结构和节拍信息。
 
+### POST /media/probe
+
+内部桌面控制接口，仅由 Rust 在音频导入时调用：传入桌面用户选择的 `audio_path`，返回 `duration`、`sample_rate`、`channels`、`format` 与 `codec`。Rust 在复制原文件前完成探测，并把结果写入 `assets.duration`、`assets.metadata_json.audio_probe` 与 `audio_sources`，使元数据在音乐分析前即可用。
+
 ## 5.3 故事创作接口
 
 ### POST /projects/{project_id}/stories/generate
@@ -383,7 +387,7 @@ interface ProjectSettings {
 }
 ```
 
-`candidate_count` 当前只接受 `1`。`model_id` 为 `null`/省略时明确使用本地可复现规则引擎 `local-procedural-v1`；传入已注册文本模型 ID 时，服务发送压缩后的音乐与歌词理解上下文，并要求模型返回受控 `StoryPlan`。服务负责分配人物、事件 ID 与音乐时间槽。模型缺失、停用、凭证缺失、请求失败、非 JSON 或结构越界会令任务失败，不会回退到本地结果。任务结果中的 `generation_meta` 记录 `engine`、`model_id` 与提示词/输出契约版本。
+`candidate_count` 当前只接受 `1`。`model_id` 为 `null`/省略时明确使用本地可复现规则引擎 `local-procedural-v1`；传入已注册文本模型 ID 时，模型必须已通过 `model_load` 连接并加载。服务发送完整歌词原文、音乐结构与歌词理解上下文，并要求模型返回受控 `StoryPlan`。服务负责分配人物、事件 ID 与音乐时间槽。模型缺失、未加载、停用、凭证缺失、HTTP 重定向、请求失败、非 JSON 或结构越界会令任务失败，不会回退到本地结果。任务结果中的 `generation_meta` 记录 `engine`、`model_id` 与提示词/输出契约版本。
 
 返回：
 
@@ -433,7 +437,7 @@ interface ProjectSettings {
 - 结局。
 - 音乐映射。
 
-本地引擎使用确定性变体；注册文本模型仍按 `StoryPlan` 输出，但服务只合并目标字段。人物与事件数量/ID、事件时间槽以及 `music_mapping` 的稳定引用不能被局部重写破坏；不满足约束返回 `INVALID_SCHEMA`。上游错误沿用 `MODEL_UNAVAILABLE`、`MODEL_TIMEOUT` 与 `TASK_CONFLICT`。
+本地引擎使用确定性变体且不接受非空 `instruction`，传入补充要求返回 `INVALID_REQUEST`，避免记录未实际执行的指令；注册文本模型会消费补充要求，仍按 `StoryPlan` 输出，但服务只合并目标字段。人物与事件数量/ID、事件时间槽以及 `music_mapping` 的稳定引用不能被局部重写破坏；不满足约束返回 `INVALID_SCHEMA`。上游错误沿用 `MODEL_UNAVAILABLE`、`MODEL_TIMEOUT` 与 `TASK_CONFLICT`。
 
 ## 5.4 Visual Bible 接口
 
@@ -569,6 +573,16 @@ interface ProjectSettings {
 ### POST /models/{model_id}/test
 
 测试模型连接和能力。
+
+### POST /models/{model_id}/load
+
+通过 `/models` 验证地址与凭证，并把外部文本模型标记为已加载。注册模型不会自动加载；故事生成和局部重写只接受已加载且启用的模型。每次 Python 服务重启后需要重新加载外部模型，避免在未验证连接状态时静默调用。
+
+### POST /models/{model_id}/unload
+
+卸载外部模型。后续新提交的后台任务会返回 `MODEL_UNAVAILABLE`；卸载前已经进入模型适配器的 HTTP 调用可能最多运行到适配器超时，并按其正常结果或错误结束。
+
+模型适配器不跟随 HTTP 重定向。注册、测试、加载和故事调用只要收到 `3xx` 就按 `MODEL_UNAVAILABLE` 失败，Bearer 凭证不会发送到重定向目标。
 
 ### GET /models/{model_id}/capabilities
 

@@ -24,6 +24,10 @@ class AnalyzeRequest(StrictModel):
     options: AnalyzeOptions = Field(default_factory=AnalyzeOptions)
 
 
+class ProbeAudioRequest(StrictModel):
+    audio_path: str = Field(min_length=1, max_length=32768)
+
+
 class BeatEvent(StrictModel):
     timestamp: float
     beat_index: int

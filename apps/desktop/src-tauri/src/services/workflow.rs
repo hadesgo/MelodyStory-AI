@@ -95,7 +95,29 @@ fn list_assets(connection: &Connection, project_id: &str) -> CoreResult<Vec<Valu
     Ok(rows.filter_map(Result::ok).collect())
 }
 
+#[cfg(test)]
 pub fn import_audio(state: &AppState, project_id: &str, source_path: &str) -> CoreResult<Value> {
+    import_audio_with_metadata(state, project_id, source_path, None)
+}
+
+pub async fn import_audio_with_probe(
+    state: &AppState,
+    project_id: &str,
+    source_path: &str,
+) -> CoreResult<Value> {
+    let probe = state
+        .service
+        .post("/media/probe", json!({"audio_path": source_path}))
+        .await?;
+    import_audio_with_metadata(state, project_id, source_path, Some(&probe))
+}
+
+pub(crate) fn import_audio_with_metadata(
+    state: &AppState,
+    project_id: &str,
+    source_path: &str,
+    probe: Option<&Value>,
+) -> CoreResult<Value> {
     let source = PathBuf::from(source_path);
     if !source.is_file() {
         return Err(CoreError::File("找不到音频文件".into()));
@@ -146,14 +168,27 @@ pub fn import_audio(state: &AppState, project_id: &str, source_path: &str) -> Co
     let source_id = Uuid::new_v4().to_string();
     let connection = project_connection(state, project_id)?;
     let now = utc_now();
-    connection.execute("INSERT INTO assets(id,project_id,asset_type,relative_path,mime_type,file_size,checksum,metadata_json,created_at) VALUES(?1,?2,'audio',?3,?4,?5,?6,?7,?8)", params![asset_id, project_id, relative, mime, metadata.len() as i64, checksum, json!({"original_name":original_name}).to_string(), now])?;
-    connection.execute("INSERT INTO audio_sources(id,project_id,asset_id,format,checksum,created_at) VALUES(?1,?2,?3,?4,?5,?6)", params![source_id, project_id, asset_id, extension, checksum, now])?;
+    let probed_duration = probe
+        .and_then(|value| value["duration"].as_f64())
+        .unwrap_or(0.0);
+    let probed_sample_rate = probe
+        .and_then(|value| value["sample_rate"].as_i64())
+        .unwrap_or(0);
+    let probed_channels = probe
+        .and_then(|value| value["channels"].as_i64())
+        .unwrap_or(0);
+    let asset_metadata = json!({
+        "original_name": original_name.clone(),
+        "audio_probe": probe.cloned().unwrap_or(Value::Null)
+    });
+    connection.execute("INSERT INTO assets(id,project_id,asset_type,relative_path,mime_type,file_size,checksum,duration,metadata_json,created_at) VALUES(?1,?2,'audio',?3,?4,?5,?6,?7,?8,?9)", params![asset_id, project_id, relative, mime, metadata.len() as i64, checksum, probed_duration, asset_metadata.to_string(), now])?;
+    connection.execute("INSERT INTO audio_sources(id,project_id,asset_id,duration,sample_rate,channels,format,checksum,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)", params![source_id, project_id, asset_id, probed_duration, probed_sample_rate, probed_channels, extension, checksum, now])?;
     connection.execute(
         "UPDATE projects SET current_stage='music',updated_at=?2 WHERE id=?1",
         params![project_id, now],
     )?;
     Ok(
-        json!({"id":asset_id,"asset_type":"audio","relative_path":relative,"mime_type":mime,"file_size":metadata.len(),"checksum":checksum,"audio_source_id":source_id,"original_name":original_name}),
+        json!({"id":asset_id,"asset_type":"audio","relative_path":relative,"mime_type":mime,"file_size":metadata.len(),"checksum":checksum,"audio_source_id":source_id,"original_name":original_name,"duration":probed_duration,"sample_rate":probed_sample_rate,"channels":probed_channels,"metadata":asset_metadata}),
     )
 }
 
@@ -420,7 +455,7 @@ struct NewTask<'a> {
 
 fn task_provenance(task_type: &str, parameters: &Value) -> (String, String, String) {
     let (provider, model_id, model_version) = match task_type {
-        "music_analysis" => ("MelodyStory", "melodystory-signal-v1", "1.0.0"),
+        "music_analysis" => ("MelodyStory", "melodystory-signal-v2", "2.0.0"),
         "story_generation" | "story_rewrite" => {
             if let Some(model_id) = parameters["model_id"]
                 .as_str()
@@ -810,25 +845,40 @@ pub(crate) fn apply_task_result(
     if current_status != "queued" && current_status != "running" && current_status != "created" {
         return Err(CoreError::TaskConflict(current_status));
     }
+    let mut normalized_result = result.clone();
+    let version_table = match task_type {
+        "story_generation" => Some("stories"),
+        "visual_bible_generation" => Some("visual_bibles"),
+        "storyboard_generation" => Some("storyboards"),
+        _ => None,
+    };
+    if let Some(table) = version_table {
+        let version: i64 = tx.query_row(
+            &format!("SELECT COALESCE(MAX(version),0)+1 FROM {table} WHERE project_id=?1"),
+            params![project_id],
+            |row| row.get(0),
+        )?;
+        normalized_result["version"] = json!(version);
+    }
     let outputs = match task_type {
         "music_analysis" => {
-            apply_analysis(&tx, project_id, result, &now)?;
+            apply_analysis(&tx, project_id, &normalized_result, &now)?;
             json!([])
         }
         "story_generation" => {
-            apply_story(&tx, project_id, result, &now)?;
+            apply_story(&tx, project_id, &normalized_result, &now)?;
             json!([])
         }
         "story_rewrite" => {
-            apply_story_rewrite(&tx, project_id, result, &now)?;
+            apply_story_rewrite(&tx, project_id, &normalized_result, &now)?;
             json!([])
         }
         "visual_bible_generation" => {
-            apply_visual_bible(&tx, project_id, result, &now)?;
+            apply_visual_bible(&tx, project_id, &normalized_result, &now)?;
             json!([])
         }
         "storyboard_generation" => {
-            apply_storyboard(&tx, project_id, result, &now)?;
+            apply_storyboard(&tx, project_id, &normalized_result, &now)?;
             json!([])
         }
         "image_generation" | "video_generation" => {
@@ -836,7 +886,7 @@ pub(crate) fn apply_task_result(
                 &tx,
                 project_id,
                 root,
-                result,
+                &normalized_result,
                 if task_type == "image_generation" {
                     "image"
                 } else {
@@ -854,7 +904,14 @@ pub(crate) fn apply_task_result(
         }
         "final_render" => {
             let asset = register_generated_asset(
-                &tx, project_id, root, result, "video", "render", None, &now,
+                &tx,
+                project_id,
+                root,
+                &normalized_result,
+                "video",
+                "render",
+                None,
+                &now,
             )?;
             tx.execute("UPDATE timelines SET status='rendered',updated_at=?2 WHERE id=(SELECT id FROM timelines WHERE project_id=?1 ORDER BY version DESC LIMIT 1)", params![project_id, now])?;
             json!([{ "id": asset["id"] }])
@@ -883,7 +940,7 @@ pub(crate) fn apply_task_result(
     }
     let updated = tx.execute(
         "UPDATE generation_tasks SET status='completed',progress=100,result_json=?2,output_assets_json=?3,error_json=NULL,finished_at=?4 WHERE id=?1 AND status IN ('created','queued','running')",
-        params![local_id, result.to_string(), outputs.to_string(), now],
+        params![local_id, normalized_result.to_string(), outputs.to_string(), now],
     )?;
     if updated != 1 {
         return Err(CoreError::TaskConflict("任务状态已变化".into()));
@@ -4233,7 +4290,27 @@ fn collect_backup_files(
     Ok(())
 }
 
+const MAX_BACKUP_ENTRIES: usize = 50_000;
+const MAX_BACKUP_ENTRY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_BACKUP_TOTAL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+pub(crate) fn backup_entry_allowance(extracted: u64, declared: u64) -> CoreResult<u64> {
+    if declared > MAX_BACKUP_ENTRY_BYTES {
+        return Err(CoreError::File("备份包含超过 4 GB 的单个文件".into()));
+    }
+    let remaining = MAX_BACKUP_TOTAL_BYTES
+        .checked_sub(extracted)
+        .ok_or_else(|| CoreError::File("备份解压总量超过 16 GB".into()))?;
+    let allowance = remaining.min(MAX_BACKUP_ENTRY_BYTES);
+    if allowance == 0 || declared > allowance {
+        return Err(CoreError::File("备份解压总量超过 16 GB".into()));
+    }
+    Ok(allowance)
+}
+
 pub fn backup_project(state: &AppState, project_id: &str) -> CoreResult<Value> {
+    Uuid::parse_str(project_id)
+        .map_err(|_| CoreError::Invalid("项目 ID 必须为 UUID 才能创建备份".into()))?;
     let root = project_path(state, project_id)?;
     let backup_dir = state.data_root.join("backups");
     let mut entries = Vec::new();
@@ -4352,9 +4429,13 @@ pub fn restore_project(state: &AppState, backup_path: &str) -> CoreResult<Value>
     let restore = (|| -> CoreResult<(String, String)> {
         let mut archive = ZipArchive::new(File::open(backup_path)?)
             .map_err(|error| CoreError::File(error.to_string()))?;
+        if archive.len() > MAX_BACKUP_ENTRIES {
+            return Err(CoreError::File("备份条目数量超过安全上限".into()));
+        }
         let mut extracted = HashSet::new();
+        let mut extracted_bytes = 0_u64;
         for index in 0..archive.len() {
-            let mut entry = archive
+            let entry = archive
                 .by_index(index)
                 .map_err(|error| CoreError::File(error.to_string()))?;
             let relative = entry
@@ -4367,13 +4448,23 @@ pub fn restore_project(state: &AppState, backup_path: &str) -> CoreResult<Value>
             }
             let destination = id.join(&relative);
             if entry.is_dir() {
+                if entry.size() != 0 {
+                    return Err(CoreError::File("备份目录条目包含非法数据".into()));
+                }
                 fs::create_dir_all(&destination)?;
             } else {
+                let allowance = backup_entry_allowance(extracted_bytes, entry.size())?;
                 if let Some(parent) = destination.parent() {
                     fs::create_dir_all(parent)?;
                 }
                 let mut output = File::create(destination)?;
-                copy(&mut entry, &mut output)?;
+                let copied = copy(&mut entry.take(allowance + 1), &mut output)?;
+                if copied > allowance {
+                    return Err(CoreError::File("备份解压总量超过 16 GB".into()));
+                }
+                extracted_bytes = extracted_bytes
+                    .checked_add(copied)
+                    .ok_or_else(|| CoreError::File("备份解压总量超过 16 GB".into()))?;
             }
         }
 
@@ -4382,6 +4473,8 @@ pub fn restore_project(state: &AppState, backup_path: &str) -> CoreResult<Value>
                 .map_err(|_| CoreError::File("备份缺少 manifest.json".into()))?,
         )?;
         let project_id = value_string(&manifest, "projectId");
+        Uuid::parse_str(&project_id)
+            .map_err(|_| CoreError::File("备份清单中的项目 ID 必须为 UUID".into()))?;
         if value_string(&manifest, "format") != "MelodyStoryBackup"
             || manifest["version"].as_i64() != Some(1)
             || project_id.is_empty()

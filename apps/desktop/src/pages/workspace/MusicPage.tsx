@@ -64,7 +64,7 @@ export function MusicPage() {
   </div><Inspector title="段落分析" subtitle={selectedSection ? `SECTION ${String(selectedSection.order_index + 1).padStart(2, "0")}` : "SONG STRUCTURE"}>
     <div className="inspector-section"><h3 className="inspector-label">歌曲段落 <small>{analysis.sections.length}</small></h3><div className="section-list">{analysis.sections.map((section, index) => <button key={section.id} className={activeSection === section.id ? "active" : ""} onClick={() => { setActiveSection(section.id); seekTo(section.start_time); }}><i style={{ background: sectionColors[index % sectionColors.length] }} /><span><strong>{section.label}<small>{section.section_type}</small></strong><em>{formatTime(section.start_time)} — {formatTime(section.end_time)}</em></span><div><ProgressBar value={section.energy * 100} /></div><small>{Math.round(section.confidence * 100)}%</small></button>)}</div></div>
     {selectedSection && <div className="inspector-tip"><Music2 size={15} /><p><strong>{selectedSection.label}</strong> 的能量强度为 {Math.round(selectedSection.energy * 100)}%。故事映射会优先把这一段的情绪峰值放在对应事件的转折位置。</p></div>}
-    <div className="inspector-section"><h3 className="inspector-label">分析元数据</h3><dl className="property-list"><div><dt>采样率</dt><dd>{(analysis.metadata.sample_rate as number | undefined)?.toLocaleString() ?? "—"} Hz</dd></div><div><dt>声道</dt><dd>{analysis.metadata.channels as number ?? "—"} · {String(analysis.metadata.format ?? "—").toUpperCase()}</dd></div><div><dt>分析器</dt><dd>MelodyStory Signal v1</dd></div><div><dt>结果审核</dt><dd><CircleDot size={12} />可手动校准</dd></div></dl></div>
+    <div className="inspector-section"><h3 className="inspector-label">分析元数据</h3><dl className="property-list"><div><dt>采样率</dt><dd>{(analysis.metadata.sample_rate as number | undefined)?.toLocaleString() ?? "—"} Hz</dd></div><div><dt>声道</dt><dd>{analysis.metadata.channels as number ?? "—"} · {String(analysis.metadata.format ?? "—").toUpperCase()}</dd></div><div><dt>分析器</dt><dd>MelodyStory Signal v2</dd></div><div><dt>结果审核</dt><dd><CircleDot size={12} />可手动校准</dd></div></dl></div>
   </Inspector>{calibrating && <AnalysisCalibrationDialog analysis={analysis} onClose={() => setCalibrating(false)} onSave={async (patch, reason) => { await api.music.updateAnalysis(projectId, analysis.id, patch, reason || "在音乐分析工作区手动校准"); await refresh(); setCalibrating(false); setMessage("分析校准已保存为新版本，段落与歌词时间轴已同步更新"); }} />}</div>;
 }
 
@@ -116,7 +116,7 @@ function AnalysisCalibrationDialog({ analysis, onClose, onSave }: { analysis: Mu
     setLyrics((current) => current.map((line, itemIndex) => itemIndex === index ? { ...line, ...patch } : line));
   }
   function addLyric() {
-    setLyrics((current) => [...current, { id: crypto.randomUUID(), line_index: current.length, text: "", start_time: null, end_time: null, section_id: null, emotion: "neutral", startText: "", endText: "" }]);
+    setLyrics((current) => [...current, { id: crypto.randomUUID(), line_index: current.length, text: "", start_time: null, end_time: null, section_id: null, emotion: "neutral", metadata: {}, startText: "", endText: "" }]);
   }
   function updateBeat(index: number, patch: Partial<MusicAnalysis["beats"][number]>) {
     setBeats((current) => current.map((beat, itemIndex) => itemIndex === index ? { ...beat, ...patch } : beat));

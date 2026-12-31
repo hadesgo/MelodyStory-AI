@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 
+import numpy as np
 import pytest
 
 from app.config import Settings
@@ -25,7 +26,8 @@ def test_signal_analysis_produces_editable_structured_result(audio_fixture, lrc_
     assert len(result.lyrics) == 7
     assert len(result.emotion_curve) >= 12
     assert all(-1 <= point.valence <= 1 for point in result.emotion_curve)
-    assert result.metadata["analyzer"] == "melodystory-signal-v1"
+    assert result.metadata["analyzer"] == "melodystory-signal-v2"
+    assert {"rms", "spectral_centroid", "chroma_major_minor", "lyrics_valence"}.issubset(result.metadata["emotion_features"])
     waveform = result.metadata["waveform"]
     assert len(waveform) == 144
     assert all(0 <= value <= 1 for value in waveform)
@@ -40,6 +42,24 @@ def test_signal_analysis_produces_editable_structured_result(audio_fixture, lrc_
     assert understanding.metaphors and understanding.story_conflict and understanding.ending_tendency
     assert understanding.emotional_shift and understanding.evidence
     assert 0 < understanding.confidence <= 0.92
+
+
+def test_emotion_curve_combines_harmonic_brightness_timbre_and_dynamics():
+    from app.media import emotion_curve
+
+    sample_rate = 22050
+    duration = 8
+    time_axis = np.arange(sample_rate * duration, dtype=np.float64) / sample_rate
+    pulse = 0.7 + 0.3 * np.sin(2 * np.pi * 2 * time_axis)
+    major = pulse * (np.sin(2 * np.pi * 261.63 * time_axis) + np.sin(2 * np.pi * 329.63 * time_axis) + np.sin(2 * np.pi * 392.0 * time_axis))
+    minor = pulse * (np.sin(2 * np.pi * 261.63 * time_axis) + np.sin(2 * np.pi * 311.13 * time_axis) + np.sin(2 * np.pi * 392.0 * time_axis))
+
+    major_curve = emotion_curve(major, sample_rate, duration, [], [])
+    minor_curve = emotion_curve(minor, sample_rate, duration, [], [])
+
+    assert all(point.source == "audio-features" for point in major_curve)
+    assert np.mean([point.valence for point in major_curve]) > np.mean([point.valence for point in minor_curve]) + 0.05
+    assert any(point.arousal != major_curve[0].arousal for point in major_curve[1:])
 
 
 def test_plain_lyrics_receive_deterministic_timing():

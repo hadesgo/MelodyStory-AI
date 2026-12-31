@@ -105,12 +105,14 @@ pub fn version_restore(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn audio_import(
+pub async fn audio_import(
     state: State<'_, AppState>,
     project_id: String,
     source_path: String,
-) -> ApiResponse<Value> {
-    envelope(workflow::import_audio(&state, &project_id, &source_path))
+) -> Result<ApiResponse<Value>, String> {
+    Ok(envelope(
+        workflow::import_audio_with_probe(&state, &project_id, &source_path).await,
+    ))
 }
 
 #[tauri::command(rename_all = "snake_case")]
