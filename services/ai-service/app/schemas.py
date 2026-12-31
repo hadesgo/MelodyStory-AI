@@ -82,6 +82,7 @@ class AnalysisPatch(StrictModel):
     bpm: float | None = Field(default=None, gt=0, le=300)
     key_signature: str | None = None
     sections: list[SongSection] | None = None
+    beats: list[BeatEvent] | None = None
     lyrics: list[LyricLine] | None = None
     reason: str | None = None
 
@@ -363,3 +364,26 @@ class TaskView(StrictModel):
     created_at: str
     started_at: str | None = None
     finished_at: str | None = None
+
+
+class ModelRegisterRequest(StrictModel):
+    name: str = Field(min_length=1, max_length=80)
+    provider: str = Field(min_length=1, max_length=80)
+    model_type: Literal["text"] = "text"
+    model_version: str = Field(default="", max_length=80)
+    deployment_type: Literal["cloud", "local"] = "cloud"
+    endpoint: str = Field(min_length=4, max_length=500)
+    model_name: str = Field(min_length=1, max_length=160)
+    credential_env: str | None = Field(default=None, max_length=128)
+    enabled: bool = True
+
+
+class ModelUpdateRequest(StrictModel):
+    name: str | None = Field(default=None, min_length=1, max_length=80)
+    provider: str | None = Field(default=None, min_length=1, max_length=80)
+    model_version: str | None = Field(default=None, max_length=80)
+    deployment_type: Literal["cloud", "local"] | None = None
+    endpoint: str | None = Field(default=None, min_length=4, max_length=500)
+    model_name: str | None = Field(default=None, min_length=1, max_length=160)
+    credential_env: str | None = Field(default=None, max_length=128)
+    enabled: bool | None = None

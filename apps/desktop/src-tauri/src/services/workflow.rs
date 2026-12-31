@@ -879,7 +879,112 @@ fn apply_analysis(
     for line in result["lyrics"].as_array().into_iter().flatten() {
         tx.execute("INSERT OR REPLACE INTO lyrics(id,project_id,analysis_id,line_index,text,start_time,end_time,section_id,emotion,metadata_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)", params![value_string(line,"id"), project_id, id, line["line_index"].as_i64().unwrap_or(0), value_string(line,"text"), line["start_time"].as_f64(), line["end_time"].as_f64(), line["section_id"].as_str(), value_string(line,"emotion"), line.get("metadata").cloned().unwrap_or_else(||json!({})).to_string()])?;
     }
+    let version: i64 = tx.query_row(
+        "SELECT version FROM audio_analyses WHERE id=?1",
+        params![id],
+        |row| row.get(0),
+    )?;
+    record_version(
+        &tx,
+        project_id,
+        "music_analysis",
+        &id,
+        version,
+        result,
+        "AI 音乐分析",
+    )?;
     tx.commit()?;
+    Ok(())
+}
+
+fn sync_analysis_content(
+    connection: &Connection,
+    project_id: &str,
+    analysis_id: &str,
+    analysis: &Value,
+) -> CoreResult<()> {
+    connection.execute(
+        "DELETE FROM song_sections WHERE analysis_id=?1",
+        params![analysis_id],
+    )?;
+    for (index, section) in analysis["sections"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        connection.execute(
+            "INSERT INTO song_sections(id,analysis_id,section_type,start_time,end_time,confidence,order_index,metadata_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                value_string(section, "id"),
+                analysis_id,
+                value_string(section, "section_type"),
+                section["start_time"].as_f64().unwrap_or(0.0),
+                section["end_time"].as_f64().unwrap_or(0.0),
+                section["confidence"].as_f64().unwrap_or(0.0),
+                index as i64,
+                json!({"label": value_string(section, "label"), "energy": section["energy"]}).to_string()
+            ],
+        )?;
+    }
+    connection.execute(
+        "DELETE FROM beat_events WHERE analysis_id=?1",
+        params![analysis_id],
+    )?;
+    for beat in analysis["beats"].as_array().into_iter().flatten() {
+        connection.execute(
+            "INSERT INTO beat_events(id,analysis_id,timestamp,beat_index,bar_index,beat_strength,event_type) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![
+                Uuid::new_v4().to_string(),
+                analysis_id,
+                beat["timestamp"].as_f64().unwrap_or(0.0),
+                beat["beat_index"].as_i64().unwrap_or(0),
+                beat["bar_index"].as_i64().unwrap_or(0),
+                beat["strength"].as_f64().unwrap_or(0.0),
+                value_string(beat, "event_type")
+            ],
+        )?;
+    }
+    connection.execute(
+        "DELETE FROM emotion_curves WHERE analysis_id=?1",
+        params![analysis_id],
+    )?;
+    for point in analysis["emotion_curve"].as_array().into_iter().flatten() {
+        connection.execute(
+            "INSERT INTO emotion_curves(id,analysis_id,timestamp,valence,arousal,intensity,emotion_label,source) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                Uuid::new_v4().to_string(),
+                analysis_id,
+                point["timestamp"].as_f64().unwrap_or(0.0),
+                point["valence"].as_f64().unwrap_or(0.0),
+                point["arousal"].as_f64().unwrap_or(0.0),
+                point["intensity"].as_f64().unwrap_or(0.0),
+                value_string(point, "emotion_label"),
+                value_string(point, "source")
+            ],
+        )?;
+    }
+    connection.execute(
+        "DELETE FROM lyrics WHERE project_id=?1",
+        params![project_id],
+    )?;
+    for line in analysis["lyrics"].as_array().into_iter().flatten() {
+        connection.execute(
+            "INSERT INTO lyrics(id,project_id,analysis_id,line_index,text,start_time,end_time,section_id,emotion,metadata_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![
+                value_string(line, "id"),
+                project_id,
+                analysis_id,
+                line["line_index"].as_i64().unwrap_or(0),
+                value_string(line, "text"),
+                line["start_time"].as_f64(),
+                line["end_time"].as_f64(),
+                line["section_id"].as_str(),
+                value_string(line, "emotion"),
+                line.get("metadata").cloned().unwrap_or_else(|| json!({})).to_string()
+            ],
+        )?;
+    }
     Ok(())
 }
 
@@ -906,7 +1011,7 @@ pub fn update_analysis(
     if let Some(key) = changes.keys().find(|key| {
         !matches!(
             key.as_str(),
-            "bpm" | "key_signature" | "sections" | "lyrics"
+            "bpm" | "key_signature" | "sections" | "lyrics" | "beats"
         )
     }) {
         return Err(CoreError::Invalid(format!("不支持修改分析字段 {key}")));
@@ -988,6 +1093,43 @@ pub fn update_analysis(
         analysis["sections"] = Value::Array(normalized);
     }
 
+    if let Some(value) = changes.get("beats") {
+        let beats = value
+            .as_array()
+            .ok_or_else(|| CoreError::Invalid("beats 必须是数组".into()))?;
+        let mut normalized = Vec::with_capacity(beats.len());
+        let mut previous_timestamp = -1.0;
+        for (index, beat) in beats.iter().enumerate() {
+            let object = beat
+                .as_object()
+                .ok_or_else(|| CoreError::Invalid("拍点结构无效".into()))?;
+            let timestamp = beat["timestamp"]
+                .as_f64()
+                .filter(|value| value.is_finite() && *value >= 0.0 && *value <= duration + 0.02)
+                .ok_or_else(|| CoreError::Invalid("拍点时间无效或超出歌曲时长".into()))?;
+            if timestamp <= previous_timestamp {
+                return Err(CoreError::Invalid("拍点必须按时间严格递增".into()));
+            }
+            let strength = beat["strength"]
+                .as_f64()
+                .filter(|value| (0.0..=1.0).contains(value))
+                .ok_or_else(|| CoreError::Invalid("拍点强度必须在 0 到 1 之间".into()))?;
+            let event_type = value_string(beat, "event_type");
+            if event_type.trim().is_empty() {
+                return Err(CoreError::Invalid("拍点类型不能为空".into()));
+            }
+            let mut next = object.clone();
+            next.insert("timestamp".into(), json!(timestamp));
+            next.insert("beat_index".into(), json!(index));
+            next.insert("bar_index".into(), json!(index / 4));
+            next.insert("strength".into(), json!(strength));
+            next.insert("event_type".into(), json!(event_type));
+            previous_timestamp = timestamp;
+            normalized.push(Value::Object(next));
+        }
+        analysis["beats"] = Value::Array(normalized);
+    }
+
     if let Some(value) = changes.get("lyrics") {
         let lyrics = value
             .as_array()
@@ -1053,6 +1195,19 @@ pub fn update_analysis(
             project_id
         ],
     )?;
+    record_version(
+        &tx,
+        project_id,
+        "music_analysis",
+        analysis_id,
+        version,
+        &serde_json::from_str(&raw)?,
+        if reason.trim().is_empty() {
+            "校准音乐分析"
+        } else {
+            reason.trim()
+        },
+    )?;
     tx.execute(
         "DELETE FROM song_sections WHERE analysis_id=?1",
         params![analysis_id],
@@ -1074,6 +1229,24 @@ pub fn update_analysis(
                 section["confidence"].as_f64().unwrap_or(0.0),
                 index as i64,
                 json!({"label": value_string(section, "label"), "energy": section["energy"]}).to_string()
+            ],
+        )?;
+    }
+    tx.execute(
+        "DELETE FROM beat_events WHERE analysis_id=?1",
+        params![analysis_id],
+    )?;
+    for beat in analysis["beats"].as_array().into_iter().flatten() {
+        tx.execute(
+            "INSERT INTO beat_events(id,analysis_id,timestamp,beat_index,bar_index,beat_strength,event_type) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![
+                Uuid::new_v4().to_string(),
+                analysis_id,
+                beat["timestamp"].as_f64().unwrap_or(0.0),
+                beat["beat_index"].as_i64().unwrap_or(0),
+                beat["bar_index"].as_i64().unwrap_or(0),
+                beat["strength"].as_f64().unwrap_or(0.0),
+                value_string(beat, "event_type")
             ],
         )?;
     }
@@ -1758,13 +1931,21 @@ fn record_version(
     Ok(())
 }
 
-const RESTORABLE_VERSION_TYPES: &[&str] = &["story", "visual_bible", "shot", "timeline"];
+const RESTORABLE_VERSION_TYPES: &[&str] = &[
+    "story",
+    "visual_bible",
+    "music_analysis",
+    "shot",
+    "timeline",
+];
 
 fn validate_version_filter(entity_type: Option<&str>) -> CoreResult<Option<&str>> {
     match entity_type.map(str::trim).filter(|value| !value.is_empty()) {
-        Some(value) if !RESTORABLE_VERSION_TYPES.contains(&value) => Err(CoreError::Invalid(
-            format!("版本历史仅支持 story、visual_bible、shot、timeline，收到 {value}"),
-        )),
+        Some(value) if !RESTORABLE_VERSION_TYPES.contains(&value) => {
+            Err(CoreError::Invalid(format!(
+                "版本历史仅支持 story、visual_bible、music_analysis、shot、timeline，收到 {value}"
+            )))
+        }
         value => Ok(value),
     }
 }
@@ -1871,6 +2052,7 @@ pub fn restore_version(state: &AppState, project_id: &str, version_id: &str) -> 
             restored["status"] = json!("draft");
             restored["is_locked"] = json!(false);
             connection.execute("UPDATE stories SET version=?2,title=?3,synopsis=?4,theme=?5,story_json=?6,status='draft',is_locked=0,updated_at=?7 WHERE id=?1", params![current_id, next_version, value_string(&restored,"title"), value_string(&restored,"synopsis"), value_string(&restored,"theme"), restored.to_string(), now])?;
+            sync_story_content(&connection, project_id, &current_id, &restored)?;
             (current_id, next_version, restored)
         }
         "visual_bible" => {
@@ -1919,8 +2101,62 @@ pub fn restore_version(state: &AppState, project_id: &str, version_id: &str) -> 
                     }
                 }
             }
+            sync_visual_content(&tx, project_id, &restored)?;
             tx.commit()?;
             (current_id, next_version, restored)
+        }
+        "music_analysis" => {
+            let (current_version, current_duration, raw): (i64, f64, String) = connection
+                .query_row(
+                    "SELECT version,duration,analysis_json FROM audio_analyses WHERE id=?1 AND project_id=?2",
+                    params![version_entity_id, project_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?
+                .ok_or(CoreError::NotFound)?;
+            let current: Value = serde_json::from_str(&raw)?;
+            let next_version = current_version + 1;
+            let mut restored = snapshot;
+            restored["id"] = json!(version_entity_id);
+            if !restored["metadata"].is_object() {
+                restored["metadata"] = json!({});
+            }
+            restored["metadata"]["restored_from_history"] = json!({
+                "restored_at": now,
+                "version_id": version_id,
+                "version": next_version
+            });
+            let duration = restored["duration"]
+                .as_f64()
+                .filter(|value| value.is_finite() && *value > 0.0)
+                .unwrap_or(current_duration);
+            let tx = connection.transaction()?;
+            record_version(
+                &tx,
+                project_id,
+                "music_analysis",
+                &version_entity_id,
+                current_version,
+                &current,
+                "恢复历史版本前自动保存当前音乐分析",
+            )?;
+            tx.execute(
+                "UPDATE audio_analyses SET version=?2,bpm=?3,duration=?4,key_signature=?5,time_signature=?6,analysis_json=?7,status='ready',created_at=?8 WHERE id=?1 AND project_id=?9",
+                params![
+                    version_entity_id,
+                    next_version,
+                    restored["bpm"].as_f64().unwrap_or(0.0),
+                    duration,
+                    value_string(&restored, "key_signature"),
+                    value_string(&restored, "time_signature"),
+                    restored.to_string(),
+                    now,
+                    project_id
+                ],
+            )?;
+            sync_analysis_content(&tx, project_id, &version_entity_id, &restored)?;
+            tx.commit()?;
+            (version_entity_id, next_version, restored)
         }
         "shot" => {
             let (raw, locked): (String, bool) = connection
@@ -2073,6 +2309,231 @@ fn merge_patch(
     Ok(())
 }
 
+fn string_items(value: Option<&Value>, field: &str) -> CoreResult<Vec<String>> {
+    let items = value
+        .and_then(Value::as_array)
+        .ok_or_else(|| CoreError::Invalid(format!("{field} 必须是数组")))?;
+    items
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| CoreError::Invalid(format!("{field} 不能包含空文本")))
+        })
+        .collect()
+}
+
+fn validate_story_content(story: &Value) -> CoreResult<()> {
+    for field in ["title", "logline", "synopsis", "theme"] {
+        if value_string(story, field).trim().is_empty() {
+            return Err(CoreError::Invalid(format!("故事字段 {field} 不能为空")));
+        }
+    }
+    let characters = story["characters"]
+        .as_array()
+        .ok_or_else(|| CoreError::Invalid("characters 必须是数组".into()))?;
+    let mut character_ids = HashSet::new();
+    for character in characters {
+        let id = value_string(character, "id");
+        if id.is_empty()
+            || !character_ids.insert(id)
+            || value_string(character, "name").trim().is_empty()
+        {
+            return Err(CoreError::Invalid("角色 ID 和姓名不能为空或重复".into()));
+        }
+        for field in ["appearance", "personality", "costume"] {
+            string_items(character.get(field), &format!("角色 {field}"))?;
+        }
+    }
+    let events = story["events"]
+        .as_array()
+        .ok_or_else(|| CoreError::Invalid("events 必须是数组".into()))?;
+    let mut event_ids = HashSet::new();
+    let mut previous_end: Option<(f64, usize)> = None;
+    for (index, event) in events.iter().enumerate() {
+        let id = value_string(event, "id");
+        let title = value_string(event, "title");
+        let start = event["start_time"].as_f64().unwrap_or(-1.0);
+        let end = event["end_time"].as_f64().unwrap_or(-1.0);
+        if id.is_empty() || !event_ids.insert(id) || title.trim().is_empty() {
+            return Err(CoreError::Invalid(
+                "故事事件 ID 和标题不能为空或重复".into(),
+            ));
+        }
+        if !start.is_finite() || !end.is_finite() || start < 0.0 || end <= start {
+            return Err(CoreError::Invalid(format!(
+                "故事事件 {} 的时间范围无效",
+                index + 1
+            )));
+        }
+        if let Some((last_end, last_index)) = previous_end {
+            if start < last_end - 0.01 {
+                return Err(CoreError::Invalid(format!(
+                    "故事事件 {} 与事件 {} 重叠",
+                    index + 1,
+                    last_index + 1
+                )));
+            }
+        }
+        previous_end = Some((end, index));
+    }
+    string_items(story.get("conflicts"), "conflicts")?;
+    string_items(story.get("turning_points"), "turning_points")?;
+    if !story["climax"].is_object() || !story["ending"].is_object() {
+        return Err(CoreError::Invalid("高潮与结局必须是结构化对象".into()));
+    }
+    Ok(())
+}
+
+fn sync_story_content(
+    connection: &Connection,
+    project_id: &str,
+    story_id: &str,
+    story: &Value,
+) -> CoreResult<()> {
+    for character in story["characters"].as_array().into_iter().flatten() {
+        connection.execute(
+            "INSERT INTO characters(id,project_id,name,description,appearance_json,personality_json,costume_json,character_json,status,is_locked) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'draft',0) ON CONFLICT(id) DO UPDATE SET name=excluded.name,description=excluded.description,appearance_json=excluded.appearance_json,personality_json=excluded.personality_json,costume_json=excluded.costume_json,character_json=excluded.character_json WHERE characters.project_id=excluded.project_id",
+            params![
+                value_string(character, "id"),
+                project_id,
+                value_string(character, "name"),
+                value_string(character, "description"),
+                value_array(character.get("appearance")).to_string(),
+                value_array(character.get("personality")).to_string(),
+                value_array(character.get("costume")).to_string(),
+                character.to_string()
+            ],
+        )?;
+    }
+    connection.execute(
+        "DELETE FROM story_events WHERE story_id=?1",
+        params![story_id],
+    )?;
+    for (index, event) in story["events"].as_array().into_iter().flatten().enumerate() {
+        connection.execute(
+            "INSERT INTO story_events(id,story_id,title,description,event_type,start_time,end_time,order_index,emotion_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![
+                value_string(event, "id"),
+                story_id,
+                value_string(event, "title"),
+                value_string(event, "description"),
+                value_string(event, "event_type"),
+                event["start_time"].as_f64().unwrap_or(0.0),
+                event["end_time"].as_f64().unwrap_or(0.0),
+                index as i64,
+                json!({"label": value_string(event, "emotion")}).to_string()
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_visual_content(bible: &Value) -> CoreResult<()> {
+    let palette = bible["color_palette"]
+        .as_array()
+        .ok_or_else(|| CoreError::Invalid("color_palette 必须是数组".into()))?;
+    for color in palette {
+        let hex = value_string(color, "hex");
+        if !(hex.starts_with('#')
+            && (hex.len() == 7 || hex.len() == 9)
+            && hex[1..]
+                .chars()
+                .all(|character| character.is_ascii_hexdigit()))
+            || value_string(color, "name").trim().is_empty()
+        {
+            return Err(CoreError::Invalid(
+                "调色板颜色必须包含有效十六进制色值和名称".into(),
+            ));
+        }
+    }
+    for field in ["lighting_rules", "camera_rules", "texture_rules"] {
+        string_items(bible.get(field), field)?;
+    }
+    for field in ["character_bibles", "location_bibles", "prop_bibles"] {
+        let entries = bible[field]
+            .as_array()
+            .ok_or_else(|| CoreError::Invalid(format!("{field} 必须是数组")))?;
+        let mut ids = HashSet::new();
+        for entry in entries {
+            let id = value_string(entry, "id");
+            if id.is_empty() || !ids.insert(id) || value_string(entry, "name").trim().is_empty() {
+                return Err(CoreError::Invalid(format!(
+                    "{field} 的 ID 和名称不能为空或重复"
+                )));
+            }
+        }
+    }
+    if value_string(bible, "global_prompt").trim().is_empty() {
+        return Err(CoreError::Invalid("全局视觉提示词不能为空".into()));
+    }
+    Ok(())
+}
+
+fn sync_visual_content(connection: &Connection, project_id: &str, bible: &Value) -> CoreResult<()> {
+    for character in bible["character_bibles"].as_array().into_iter().flatten() {
+        let character_id = value_string(character, "id");
+        let existing = connection
+            .query_row(
+                "SELECT character_json FROM characters WHERE id=?1 AND project_id=?2",
+                params![character_id, project_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+        let mut payload = existing.unwrap_or_else(|| {
+            json!({
+                "id": character_id,
+                "name": value_string(character, "name"),
+                "role": value_string(character, "role"),
+                "description": "",
+                "appearance": [],
+                "personality": [],
+                "costume": [],
+                "arc": ""
+            })
+        });
+        payload["name"] = json!(value_string(character, "name"));
+        payload["description"] = json!(value_string(character, "description"));
+        payload["appearance"] = value_array(character.get("appearance"));
+        payload["costume"] = value_array(character.get("costume"));
+        if !value_string(character, "role").trim().is_empty() {
+            payload["role"] = json!(value_string(character, "role"));
+        }
+        connection.execute(
+            "INSERT INTO characters(id,project_id,name,description,appearance_json,personality_json,costume_json,reference_asset_id,character_json,status,is_locked) VALUES(?1,?2,?3,?4,?5,'[]',?6,?7,?8,'draft',0) ON CONFLICT(id) DO UPDATE SET name=excluded.name,description=excluded.description,appearance_json=excluded.appearance_json,costume_json=excluded.costume_json,reference_asset_id=COALESCE(characters.reference_asset_id,excluded.reference_asset_id),character_json=excluded.character_json WHERE characters.project_id=excluded.project_id",
+            params![
+                character_id,
+                project_id,
+                value_string(character, "name"),
+                value_string(character, "description"),
+                value_array(character.get("appearance")).to_string(),
+                value_array(character.get("costume")).to_string(),
+                character.get("reference_asset_id").and_then(Value::as_str),
+                payload.to_string()
+            ],
+        )?;
+    }
+    for location in bible["location_bibles"].as_array().into_iter().flatten() {
+        connection.execute(
+            "INSERT INTO locations(id,project_id,name,description,environment_json,lighting_json,location_json,reference_asset_id,is_locked) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,0) ON CONFLICT(id) DO UPDATE SET name=excluded.name,description=excluded.description,environment_json=excluded.environment_json,lighting_json=excluded.lighting_json,location_json=excluded.location_json,reference_asset_id=COALESCE(locations.reference_asset_id,excluded.reference_asset_id) WHERE locations.project_id=excluded.project_id",
+            params![
+                value_string(location, "id"),
+                project_id,
+                value_string(location, "name"),
+                value_string(location, "description"),
+                value_array(location.get("motifs")).to_string(),
+                json!({"rule": value_string(location, "lighting")}).to_string(),
+                location.to_string(),
+                location.get("reference_asset_id").and_then(Value::as_str)
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 pub fn update_story(
     state: &AppState,
     project_id: &str,
@@ -2080,7 +2541,7 @@ pub fn update_story(
     patch: Value,
     summary: &str,
 ) -> CoreResult<Value> {
-    let connection = project_connection(state, project_id)?;
+    let mut connection = project_connection(state, project_id)?;
     let (version, raw): (i64, String) = connection
         .query_row(
             "SELECT version,story_json FROM stories WHERE id=?1 AND project_id=?2",
@@ -2123,9 +2584,12 @@ pub fn update_story(
     } else {
         story["status"].as_str().unwrap_or("draft")
     };
-    connection.execute("UPDATE stories SET version=?2,title=?3,synopsis=?4,theme=?5,story_json=?6,status=?7,is_locked=?8,updated_at=?9 WHERE id=?1", params![story_id,new_version,value_string(&story,"title"),value_string(&story,"synopsis"),value_string(&story,"theme"),story.to_string(),status,locked as i64,utc_now()])?;
+    validate_story_content(&story)?;
+    let tx = connection.transaction()?;
+    tx.execute("UPDATE stories SET version=?2,title=?3,synopsis=?4,theme=?5,story_json=?6,status=?7,is_locked=?8,updated_at=?9 WHERE id=?1", params![story_id,new_version,value_string(&story,"title"),value_string(&story,"synopsis"),value_string(&story,"theme"),story.to_string(),status,locked as i64,utc_now()])?;
+    sync_story_content(&tx, project_id, story_id, &story)?;
     record_version(
-        &connection,
+        &tx,
         project_id,
         "story",
         story_id,
@@ -2133,6 +2597,7 @@ pub fn update_story(
         &serde_json::from_str(&raw)?,
         summary,
     )?;
+    tx.commit()?;
     Ok(story)
 }
 
@@ -2168,7 +2633,7 @@ pub fn update_visual(
     patch: Value,
     summary: &str,
 ) -> CoreResult<Value> {
-    let connection = project_connection(state, project_id)?;
+    let mut connection = project_connection(state, project_id)?;
     let (version, raw): (i64, String) = connection
         .query_row(
             "SELECT version,bible_json FROM visual_bibles WHERE id=?1 AND project_id=?2",
@@ -2204,9 +2669,12 @@ pub fn update_visual(
         .get("is_locked")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    connection.execute("UPDATE visual_bibles SET version=?2,global_prompt=?3,bible_json=?4,status=?5,is_locked=?6,updated_at=?7 WHERE id=?1", params![bible_id,new_version,value_string(&bible,"global_prompt"),bible.to_string(),if locked{"approved"}else{"draft"},locked as i64,utc_now()])?;
+    validate_visual_content(&bible)?;
+    let tx = connection.transaction()?;
+    tx.execute("UPDATE visual_bibles SET version=?2,art_style=?3,color_palette_json=?4,camera_style_json=?5,lighting_style_json=?6,global_prompt=?7,bible_json=?8,status=?9,is_locked=?10,updated_at=?11 WHERE id=?1", params![bible_id,new_version,bible["art_style"]["primary"].as_str().unwrap_or("cinematic"),value_array(bible.get("color_palette")).to_string(),value_array(bible.get("camera_rules")).to_string(),value_array(bible.get("lighting_rules")).to_string(),value_string(&bible,"global_prompt"),bible.to_string(),if locked{"approved"}else{"draft"},locked as i64,utc_now()])?;
+    sync_visual_content(&tx, project_id, &bible)?;
     record_version(
-        &connection,
+        &tx,
         project_id,
         "visual_bible",
         bible_id,
@@ -2214,6 +2682,7 @@ pub fn update_visual(
         &serde_json::from_str(&raw)?,
         summary,
     )?;
+    tx.commit()?;
     Ok(bible)
 }
 

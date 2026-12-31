@@ -76,6 +76,7 @@ def test_complete_music_to_render_workflow(tmp_path, audio_fixture, lrc_fixture)
         assert visual_task["status"] == "completed", visual_task
         bible = visual_task["result"]
         assert len(bible["character_bibles"]) == len(story["characters"])
+        assert [entry["role"] for entry in bible["character_bibles"]] == [character["role"] for character in story["characters"]]
         assert len(bible["color_palette"]) == 4 and len(bible["location_bibles"]) >= 2
 
         board_payload = {"story": story, "visual_bible": bible, "analysis": analysis, "target_shot_count": 8, "shot_density": "balanced", "music_driven": True}

@@ -527,6 +527,119 @@ pub async fn model_list(state: State<'_, AppState>) -> Result<ApiResponse<Value>
 }
 
 #[tauri::command(rename_all = "snake_case")]
+pub async fn model_get(
+    state: State<'_, AppState>,
+    model_id: String,
+) -> Result<ApiResponse<Value>, String> {
+    Ok(envelope(
+        state.service.get(&format!("/models/{model_id}")).await,
+    ))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn model_register(
+    state: State<'_, AppState>,
+    input: Value,
+) -> Result<ApiResponse<Value>, String> {
+    Ok(envelope(
+        state.service.post("/models/register", input).await,
+    ))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn model_update(
+    state: State<'_, AppState>,
+    model_id: String,
+    patch: Value,
+) -> Result<ApiResponse<Value>, String> {
+    Ok(envelope(
+        state
+            .service
+            .request(
+                reqwest::Method::PATCH,
+                &format!("/models/{model_id}"),
+                Some(patch),
+            )
+            .await,
+    ))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn model_remove(
+    state: State<'_, AppState>,
+    model_id: String,
+) -> Result<ApiResponse<Value>, String> {
+    Ok(envelope(
+        state.service.delete(&format!("/models/{model_id}")).await,
+    ))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn model_test(
+    state: State<'_, AppState>,
+    model_id: String,
+) -> Result<ApiResponse<Value>, String> {
+    Ok(envelope(
+        state
+            .service
+            .post(&format!("/models/{model_id}/test"), json!({}))
+            .await,
+    ))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn model_capabilities(
+    state: State<'_, AppState>,
+    model_id: String,
+) -> Result<ApiResponse<Value>, String> {
+    Ok(envelope(
+        state
+            .service
+            .get(&format!("/models/{model_id}/capabilities"))
+            .await,
+    ))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn model_load(
+    state: State<'_, AppState>,
+    model_id: String,
+) -> Result<ApiResponse<Value>, String> {
+    Ok(envelope(
+        state
+            .service
+            .post(&format!("/models/{model_id}/load"), json!({}))
+            .await,
+    ))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn model_unload(
+    state: State<'_, AppState>,
+    model_id: String,
+) -> Result<ApiResponse<Value>, String> {
+    Ok(envelope(
+        state
+            .service
+            .post(&format!("/models/{model_id}/unload"), json!({}))
+            .await,
+    ))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn model_status(
+    state: State<'_, AppState>,
+    model_id: String,
+) -> Result<ApiResponse<Value>, String> {
+    Ok(envelope(
+        state
+            .service
+            .get(&format!("/models/{model_id}/status"))
+            .await,
+    ))
+}
+
+#[tauri::command(rename_all = "snake_case")]
 pub async fn system_resources(state: State<'_, AppState>) -> Result<ApiResponse<Value>, String> {
     Ok(envelope(state.service.get("/system/resources").await))
 }

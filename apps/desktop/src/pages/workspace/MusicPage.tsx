@@ -55,7 +55,7 @@ export function MusicPage() {
   </Inspector>{calibrating && <AnalysisCalibrationDialog analysis={analysis} onClose={() => setCalibrating(false)} onSave={async (patch, reason) => { await api.music.updateAnalysis(projectId, analysis.id, patch, reason || "在音乐分析工作区手动校准"); await refresh(); setCalibrating(false); setMessage("分析校准已保存为新版本，段落与歌词时间轴已同步更新"); }} />}</div>;
 }
 
-type CalibrationPatch = Partial<Pick<MusicAnalysis, "bpm" | "key_signature" | "sections" | "lyrics">>;
+type CalibrationPatch = Partial<Pick<MusicAnalysis, "bpm" | "key_signature" | "sections" | "lyrics" | "beats">>;
 type EditableLyric = MusicAnalysis["lyrics"][number] & { startText: string; endText: string };
 
 function AnalysisCalibrationDialog({ analysis, onClose, onSave }: { analysis: MusicAnalysis; onClose: () => void; onSave: (patch: CalibrationPatch, reason: string) => Promise<void> }) {
@@ -63,6 +63,7 @@ function AnalysisCalibrationDialog({ analysis, onClose, onSave }: { analysis: Mu
   const [keySignature, setKeySignature] = useState(analysis.key_signature === "unknown" ? "" : analysis.key_signature);
   const [sections, setSections] = useState<MusicAnalysis["sections"]>(() => analysis.sections.map((section) => ({ ...section })));
   const [lyrics, setLyrics] = useState<EditableLyric[]>(() => analysis.lyrics.map((line) => ({ ...line, startText: line.start_time == null ? "" : String(line.start_time), endText: line.end_time == null ? "" : String(line.end_time) })));
+  const [beats, setBeats] = useState<MusicAnalysis["beats"]>(() => analysis.beats.map((beat) => ({ ...beat })));
   const [reason, setReason] = useState("人工复核音乐结构、速度和歌词时间");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -100,6 +101,12 @@ function AnalysisCalibrationDialog({ analysis, onClose, onSave }: { analysis: Mu
   function addLyric() {
     setLyrics((current) => [...current, { id: crypto.randomUUID(), line_index: current.length, text: "", start_time: null, end_time: null, section_id: null, emotion: "neutral", startText: "", endText: "" }]);
   }
+  function updateBeat(index: number, patch: Partial<MusicAnalysis["beats"][number]>) {
+    setBeats((current) => current.map((beat, itemIndex) => itemIndex === index ? { ...beat, ...patch } : beat));
+  }
+  function addBeat() {
+    setBeats((current) => { const timestamp = Math.min(analysis.duration, Number((((current.at(-1)?.timestamp ?? -0.5) + 0.5)).toFixed(3))); return [...current, { timestamp, beat_index: current.length, bar_index: Math.floor(current.length / 4), strength: 0.7, event_type: "beat" }]; });
+  }
   async function submit(event: FormEvent) {
     event.preventDefault();
     const parsedBpm = Number(bpm);
@@ -115,8 +122,11 @@ function AnalysisCalibrationDialog({ analysis, onClose, onSave }: { analysis: Mu
       const { startText: _start, endText: _end, ...base } = line;
       parsedLyrics.push({ ...base, line_index: index, text: line.text.trim(), start_time: start, end_time: end });
     }
+    if (beats.some((beat) => !Number.isFinite(beat.timestamp) || beat.timestamp < 0 || beat.timestamp > analysis.duration || !Number.isFinite(beat.strength) || beat.strength < 0 || beat.strength > 1)) { setError("拍点时间和强度必须在有效范围内"); return; }
+    const parsedBeats: MusicAnalysis["beats"] = [...beats].sort((left, right) => left.timestamp - right.timestamp).map((beat, index) => ({ ...beat, beat_index: index, bar_index: Math.floor(index / 4) }));
+    if (parsedBeats.some((beat, index) => index > 0 && beat.timestamp <= parsedBeats[index - 1]!.timestamp)) { setError("拍点时间不能重复"); return; }
     setPending(true); setError(null);
-    try { await onSave({ bpm: parsedBpm, key_signature: keySignature.trim(), sections, lyrics: parsedLyrics }, reason.trim()); }
+    try { await onSave({ bpm: parsedBpm, key_signature: keySignature.trim(), sections, lyrics: parsedLyrics, beats: parsedBeats }, reason.trim()); }
     catch (saveError) { setError(saveError instanceof Error ? saveError.message : "分析校准保存失败"); setPending(false); }
   }
 
@@ -126,6 +136,6 @@ function AnalysisCalibrationDialog({ analysis, onClose, onSave }: { analysis: Mu
     <div className="calibration-basics"><label className="field"><span>BPM</span><input type="number" min={20} max={300} step={0.1} value={bpm} onChange={(event) => setBpm(event.target.value)} /></label><label className="field"><span>调性</span><input value={keySignature} maxLength={32} placeholder="例如 D minor 或 unknown" onChange={(event) => setKeySignature(event.target.value)} /></label><label className="field"><span>校准原因</span><input value={reason} maxLength={120} onChange={(event) => setReason(event.target.value)} /></label></div>
     <section className="calibration-block"><div className="calibration-head"><div><strong>歌曲段落</strong><small>{sections.length} 段 · 总时长 {formatTime(analysis.duration)}</small></div><button type="button" className="text-button" onClick={() => splitSection(sections.length - 1)}>拆分末段</button></div><div className="calibration-list">{sections.map((section, index) => <div className="calibration-section-row" key={section.id}><input aria-label={`段落 ${index + 1} 名称`} value={section.label} onChange={(event) => updateSection(index, { label: event.target.value })} /><select aria-label={`段落 ${index + 1} 类型`} value={section.section_type} onChange={(event) => updateSection(index, { section_type: event.target.value })}>{["intro", "verse", "pre_chorus", "chorus", "bridge", "outro", "full"].map((type) => <option key={type} value={type}>{type}</option>)}</select><input aria-label={`段落 ${index + 1} 开始时间`} type="number" min={0} max={analysis.duration} step={0.05} value={section.start_time} onChange={(event) => updateSection(index, { start_time: Number(event.target.value) })} /><input aria-label={`段落 ${index + 1} 结束时间`} type="number" min={0} max={analysis.duration} step={0.05} value={section.end_time} onChange={(event) => updateSection(index, { end_time: Number(event.target.value) })} /><div><button type="button" className="text-button" onClick={() => splitSection(index)}>拆分</button><button type="button" className="text-button" onClick={() => mergeNextSection(index)} disabled={index === sections.length - 1}>合并下一段</button></div></div>)}</div></section>
     <section className="calibration-block"><div className="calibration-head"><div><strong>歌词时间轴</strong><small>{lyrics.length} 行</small></div><button type="button" className="text-button" onClick={addLyric}>添加歌词行</button></div><div className="calibration-list lyric-calibration-list">{lyrics.map((line, index) => <div className="calibration-lyric-row" key={line.id}><input aria-label={`第 ${index + 1} 行开始时间`} type="number" min={0} max={analysis.duration} step={0.05} value={line.startText} placeholder="开始秒" onChange={(event) => updateLyric(index, { startText: event.target.value })} /><input aria-label={`第 ${index + 1} 行结束时间`} type="number" min={0} max={analysis.duration} step={0.05} value={line.endText} placeholder="结束秒" onChange={(event) => updateLyric(index, { endText: event.target.value })} /><input aria-label={`第 ${index + 1} 行歌词`} value={line.text} maxLength={2000} onChange={(event) => updateLyric(index, { text: event.target.value })} /><button type="button" className="text-button" onClick={() => setLyrics((current) => current.filter((_, itemIndex) => itemIndex !== index))}>删除</button></div>)}</div></section>
-    {error && <div className="form-error">{error}</div>}<div className="modal-actions"><button type="button" className="btn btn-ghost" onClick={onClose}>取消</button><button className="btn btn-primary" disabled={pending}><Save size={14} />{pending ? "正在保存…" : "保存校准版本"}</button></div>
+    <section className="calibration-block"><div className="calibration-head"><div><strong>拍点图</strong><small>{beats.length} 个拍点 · 保存时按时间重新编号</small></div><button type="button" className="text-button" onClick={addBeat}>添加拍点</button></div><div className="calibration-list beat-calibration-list">{beats.map((beat, index) => <div className="calibration-lyric-row beat-calibration-row" key={index}><span>#{String(index + 1).padStart(3, "0")}</span><input aria-label={"拍点 " + (index + 1) + " 时间"} type="number" min={0} max={analysis.duration} step={0.01} value={beat.timestamp} onChange={(event) => updateBeat(index, { timestamp: Number(event.target.value) })} /><input aria-label={"拍点 " + (index + 1) + " 强度"} type="number" min={0} max={1} step={0.05} value={beat.strength} onChange={(event) => updateBeat(index, { strength: Number(event.target.value) })} /><select aria-label={"拍点 " + (index + 1) + " 类型"} value={beat.event_type} onChange={(event) => updateBeat(index, { event_type: event.target.value })}>{["beat", "downbeat", "accent"].map((type) => <option key={type} value={type}>{type}</option>)}</select><button type="button" className="text-button" onClick={() => setBeats((current) => current.filter((_, itemIndex) => itemIndex !== index))}>删除</button></div>)}</div></section>{error && <div className="form-error">{error}</div>}<div className="modal-actions"><button type="button" className="btn btn-ghost" onClick={onClose}>取消</button><button className="btn btn-primary" disabled={pending}><Save size={14} />{pending ? "正在保存…" : "保存校准版本"}</button></div>
   </form></div>;
 }

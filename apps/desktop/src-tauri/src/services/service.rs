@@ -89,6 +89,10 @@ impl ServiceClient {
         self.request(reqwest::Method::POST, path, Some(body)).await
     }
 
+    pub async fn delete(&self, path: &str) -> CoreResult<Value> {
+        self.request(reqwest::Method::DELETE, path, None).await
+    }
+
     pub async fn health(&self) -> CoreResult<Value> {
         let response = self
             .http

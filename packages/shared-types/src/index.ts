@@ -97,7 +97,7 @@ export const impactRegenerateResultSchema = z.object({
   skipped: z.array(z.object({ shot_id: z.string(), reason: z.string() })),
 });
 
-export const versionEntityTypeSchema = z.enum(["story", "visual_bible", "shot", "timeline"]);
+export const versionEntityTypeSchema = z.enum(["story", "visual_bible", "music_analysis", "shot", "timeline"]);
 export const projectVersionSchema = z.object({
   id: z.string(),
   entity_type: versionEntityTypeSchema,

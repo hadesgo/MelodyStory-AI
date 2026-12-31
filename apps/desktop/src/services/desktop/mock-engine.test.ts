@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { projectVersionSchema, referenceAssetImportSchema, taskLogSchema, versionRestoreResultSchema, type ProjectDetail } from "@melodystory/shared-types";
+import { projectVersionSchema, referenceAssetImportSchema, taskLogSchema, versionRestoreResultSchema, type ProjectDetail, type ProjectVersion } from "@melodystory/shared-types";
 
 import { computeMockImpactReport, mockInvoke } from "./mock-engine";
 
@@ -139,10 +139,51 @@ describe("browser dependency impact preview", () => {
     expect(invalid.success).toBe(false);
     expect(invalid.error?.code).toBe("INVALID_REQUEST");
     const lyrics = analysis.lyrics.map((line, index) => index === 0 ? { ...line, text: "校准后的首行歌词", start_time: 1 } : line);
-    const updated = await mockInvoke<unknown>("analysis_update", { project_id: "project-echo-station", analysis_id: analysis.id, patch: { bpm: 96.5, key_signature: "D minor", lyrics }, reason: "预览校准" });
+    const updated = await mockInvoke<unknown>("analysis_update", { project_id: "project-echo-station", analysis_id: analysis.id, patch: { bpm: 96.5, key_signature: "D minor", lyrics, beats: [{ timestamp: 0.5, beat_index: 0, bar_index: 0, strength: 0.8, event_type: "downbeat" }, { timestamp: 1, beat_index: 1, bar_index: 0, strength: 0.6, event_type: "beat" }] }, reason: "预览校准" });
     expect(updated.success).toBe(true);
     const reopened = await mockInvoke<ProjectDetail>("project_open", { project_id: "project-echo-station" });
     expect(reopened.data?.analysis).toMatchObject({ bpm: 96.5, key_signature: "D minor", metadata: { manual_calibration: { reason: "预览校准" } } });
     expect(reopened.data?.analysis?.lyrics[0]).toMatchObject({ text: "校准后的首行歌词", start_time: 1 });
+    expect(reopened.data?.analysis?.beats).toHaveLength(2);
+    const versions = await mockInvoke<ProjectVersion[]>("version_list", { project_id: "project-echo-station", entity_type: "music_analysis" });
+    const snapshot = versions.data?.find((version) => version.change_summary === "预览校准");
+    expect(snapshot).toBeDefined();
+    const restored = await mockInvoke<unknown>("version_restore", { project_id: "project-echo-station", version_id: snapshot!.id });
+    expect(restored.success).toBe(true);
+    const afterRestore = await mockInvoke<ProjectDetail>("project_open", { project_id: "project-echo-station" });
+    expect(afterRestore.data?.analysis?.bpm).toBe(analysis.bpm);
+    expect(afterRestore.data?.analysis?.beats).toHaveLength(analysis.beats.length);
+  });
+
+  it("saves full structured story and visual content edits in browser preview", async () => {
+    const opened = await mockInvoke<ProjectDetail>("project_open", { project_id: "project-echo-station" });
+    const story = opened.data!.story!;
+    const characters = story.characters.map((character) => ({ ...character, arc: `${character.arc} · 编辑后`, appearance: [...character.appearance, "银色耳饰"] }));
+    const events = story.events.map((event, index) => index === 0 ? { ...event, title: "编辑后的启程", emotion: "坚定" } : event);
+    const storyUpdate = await mockInvoke<unknown>("story_update", { project_id: "project-echo-station", story_id: story.id, patch: { title: "完整编辑故事", theme: "主动选择", logline: "编辑后的一句话", synopsis: "编辑后的完整梗概", characters, events, conflicts: ["新冲突"], turning_points: ["新转折"], climax: { ...story.climax, title: "新高潮" }, ending: { ...story.ending, type: "hopeful", title: "新结局" } }, summary: "完整故事编辑" });
+    expect(storyUpdate.success).toBe(true);
+    const bible = opened.data!.visual_bible!;
+    const visualUpdate = await mockInvoke<unknown>("visual_bible_update", { project_id: "project-echo-station", bible_id: bible.id, patch: { art_style: { primary: "cinematic_realism", secondary: "noir", description: "新风格" }, color_palette: [{ hex: "#112233", name: "新蓝" }, { hex: "#E7A544", name: "琥珀" }], lighting_rules: ["暖主光", "冷轮廓光"], camera_rules: ["推近"], texture_rules: ["颗粒"], character_bibles: [{ ...bible.character_bibles[0], name: "编辑后的角色", role: "主角" }], location_bibles: bible.location_bibles, prop_bibles: [{ id: "prop-new", name: "新道具", description: "可编辑", continuity: ["始终出现"] }], global_prompt: "新的全局提示词", negative_prompt: "低质量" }, summary: "完整视觉编辑" });
+    expect(visualUpdate.success).toBe(true);
+    const reopened = await mockInvoke<ProjectDetail>("project_open", { project_id: "project-echo-station" });
+    expect(reopened.data?.story).toMatchObject({ title: "完整编辑故事", conflicts: ["新冲突"], climax: { title: "新高潮" }, ending: { type: "hopeful", title: "新结局" } });
+    expect(reopened.data?.story?.characters[0]).toMatchObject({ arc: expect.stringContaining("编辑后"), appearance: expect.arrayContaining(["银色耳饰"]) });
+    expect(reopened.data?.visual_bible).toMatchObject({ art_style: { primary: "cinematic_realism", secondary: "noir" }, color_palette: [{ hex: "#112233", name: "新蓝" }, { hex: "#E7A544", name: "琥珀" }], global_prompt: "新的全局提示词", prop_bibles: [{ id: "prop-new", name: "新道具" }] });
+    expect(reopened.data?.visual_bible?.character_bibles[0]).toMatchObject({ name: "编辑后的角色" });
+  });
+
+  it("registers, tests, updates and removes an external text model in browser preview", async () => {
+    const registered = await mockInvoke<Record<string, unknown>>("model_register", { input: { name: "预览文本模型", provider: "Preview", model_type: "text", deployment_type: "local", endpoint: "http://127.0.0.1:9000/v1", model_name: "preview-chat", credential_env: "PREVIEW_API_KEY" } });
+    expect(registered.success).toBe(true);
+    const id = String(registered.data?.id);
+    expect(registered.data).toMatchObject({ registered: true, model_type: "text", credential_configured: true });
+    const tested = await mockInvoke<{ connected: boolean }>("model_test", { model_id: id });
+    expect(tested.data?.connected).toBe(true);
+    const updated = await mockInvoke<Record<string, unknown>>("model_update", { model_id: id, patch: { enabled: false, name: "停用模型" } });
+    expect(updated.data).toMatchObject({ enabled: false, name: "停用模型", status: "disabled" });
+    const listed = await mockInvoke<Array<Record<string, unknown>>>("model_list", {});
+    expect(listed.data?.some((model) => model.id === id)).toBe(true);
+    expect((await mockInvoke("model_remove", { model_id: id })).success).toBe(true);
+    expect((await mockInvoke("model_get", { model_id: id })).success).toBe(false);
   });
 });

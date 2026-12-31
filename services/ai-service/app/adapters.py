@@ -27,6 +27,15 @@ class ModelAdapter(ABC):
     @abstractmethod
     async def submit(self, request: Any) -> dict[str, Any]: ...
 
+    async def validate_input(self, request: Any) -> None:
+        return None
+
+    async def get_status(self, task_id: str) -> dict[str, Any]:
+        return {"task_id": task_id, "status": "unknown"}
+
+    async def get_result(self, task_id: str) -> dict[str, Any]:
+        raise ServiceError("TASK_NOT_FOUND", "适配器未保存该任务结果", 404)
+
     async def cancel(self, task_id: str) -> bool:
         return False
 

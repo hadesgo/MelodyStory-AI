@@ -20,6 +20,7 @@ from .config import Settings
 from .creative import generate_story, generate_storyboard, generate_visual_bible
 from .errors import ServiceError
 from .media import analyze_audio
+from .model_registry import ModelRegistry
 from .protocol import fail, new_id, ok, utc_now
 from .renderer import render_movie
 from .schemas import (
@@ -28,6 +29,8 @@ from .schemas import (
     GenerateImageRequest,
     GenerateVideoRequest,
     MusicAnalysis,
+    ModelRegisterRequest,
+    ModelUpdateRequest,
     RenderRequest,
     Story,
     StoryGenerateRequest,
@@ -90,6 +93,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     stores = AnalyticsStore()
     image_adapter = LocalProceduralImageAdapter()
     video_adapter = LocalProceduralVideoAdapter(settings.ffmpeg)
+    model_registry = ModelRegistry(settings.state_dir, [image_adapter, video_adapter])
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -106,6 +110,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(title="MelodyStory AI Service", version=__version__, lifespan=lifespan)
     app.state.settings = settings
     app.state.stores = stores
+    app.state.model_registry = model_registry
 
     def get_tasks(request: Request) -> TaskManager:
         return request.app.state.tasks
@@ -359,23 +364,43 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/v1/models", dependencies=[Depends(authorize)])
     async def list_models(request: Request):
-        capabilities = [await image_adapter.get_capabilities(), await video_adapter.get_capabilities()]
-        models = [
-            {
-                "id": f"{capability['model_id']}:{capability['model_type']}",
-                "model_id": capability["model_id"],
-                "model_type": capability["model_type"],
-                "name": "离线概念帧引擎" if capability["model_type"] == "image" else "离线关键帧运镜引擎",
-                "provider": "MelodyStory",
-                "model_version": "1.0.0",
-                "deployment_type": "local",
-                "enabled": True,
-                "status": "available",
-                "capabilities": capability,
-            }
-            for capability in capabilities
-        ]
-        return ok(models, request)
+        return ok(await model_registry.list_models(), request)
+
+    @app.post("/api/v1/models/register", dependencies=[Depends(authorize)])
+    async def register_model(payload: ModelRegisterRequest, request: Request):
+        return ok(await model_registry.register(payload), request)
+
+    @app.get("/api/v1/models/{model_id}", dependencies=[Depends(authorize)])
+    async def get_model(model_id: str, request: Request):
+        return ok(await model_registry.get_model(model_id), request)
+
+    @app.patch("/api/v1/models/{model_id}", dependencies=[Depends(authorize)])
+    async def update_model(model_id: str, payload: ModelUpdateRequest, request: Request):
+        return ok(await model_registry.update(model_id, payload), request)
+
+    @app.delete("/api/v1/models/{model_id}", dependencies=[Depends(authorize)])
+    async def remove_model(model_id: str, request: Request):
+        return ok(model_registry.remove(model_id), request)
+
+    @app.post("/api/v1/models/{model_id}/test", dependencies=[Depends(authorize)])
+    async def test_model(model_id: str, request: Request):
+        return ok(await model_registry.test(model_id), request)
+
+    @app.get("/api/v1/models/{model_id}/capabilities", dependencies=[Depends(authorize)])
+    async def model_capabilities(model_id: str, request: Request):
+        return ok(await model_registry.capabilities(model_id), request)
+
+    @app.post("/api/v1/models/{model_id}/load", dependencies=[Depends(authorize)])
+    async def load_model(model_id: str, request: Request):
+        return ok(await model_registry.load(model_id), request)
+
+    @app.post("/api/v1/models/{model_id}/unload", dependencies=[Depends(authorize)])
+    async def unload_model(model_id: str, request: Request):
+        return ok(await model_registry.unload(model_id), request)
+
+    @app.get("/api/v1/models/{model_id}/status", dependencies=[Depends(authorize)])
+    async def model_status(model_id: str, request: Request):
+        return ok(await model_registry.status(model_id), request)
 
     @app.get("/api/v1/tasks", dependencies=[Depends(authorize)])
     async def list_tasks(request: Request, project_id: str | None = None, status: str | None = None, task_type: str | None = None):

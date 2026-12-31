@@ -250,8 +250,24 @@
 .calibration-list { display: grid; gap: 6px; max-height: 220px; overflow: auto; padding-right: 3px; }
 .calibration-section-row { display: grid; grid-template-columns: minmax(90px, 1fr) 100px 88px 88px auto; gap: 6px; align-items: center; }
 .calibration-lyric-row { display: grid; grid-template-columns: 88px 88px minmax(150px, 1fr) auto; gap: 6px; align-items: center; }
+.beat-calibration-row { grid-template-columns: 48px 1fr 1fr 110px auto; }
+.beat-calibration-row > span { color: var(--faint); font: 8px var(--mono); }
 .calibration-list input, .calibration-list select { width: 100%; min-width: 0; padding: 7px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--text-soft); font: 9px var(--font); }
 .calibration-section-row > div { display: flex; gap: 5px; white-space: nowrap; }
+.story-content-dialog, .visual-content-dialog { width: min(920px, 100%); }
+.content-edit-section { border: 1px solid var(--line); border-radius: 11px; padding: 13px; background: var(--surface-soft); display: grid; gap: 10px; }
+.content-edit-section > h3, .content-edit-heading h3 { margin: 0; color: var(--text-soft); font-size: 11px; display: flex; align-items: baseline; gap: 7px; }
+.content-edit-section h3 small { color: var(--faint); font-size: 8px; font-weight: 400; }
+.content-edit-heading { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.story-edit-list, .visual-edit-list { display: grid; gap: 8px; }
+.content-edit-card { border: 1px solid var(--line); border-radius: 9px; padding: 10px; background: var(--surface); display: grid; gap: 8px; }
+.content-edit-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; align-items: start; }
+.inline-edit-row { display: grid; grid-template-columns: 1fr auto; gap: 7px; align-items: center; }
+.inline-edit-row input, .content-edit-section select { width: 100%; min-width: 0; padding: 8px 9px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--text-soft); font: 9px var(--font); }
+.content-edit-section select { height: 100%; min-height: 34px; }
+.palette-edit-row { grid-template-columns: 20px 110px minmax(100px, 1fr) auto; }
+.palette-edit-row > i { width: 20px; height: 20px; border: 1px solid var(--line-strong); border-radius: 5px; }
+.model-card-foot .inline-edit-row { display: flex; align-items: center; gap: 6px; }
 
 /* Visual Bible */
 .visual-generate { max-width: 920px; }
@@ -678,6 +694,7 @@
 .version-card-head time { margin-left: auto; color: var(--faint); font-size: 7.5px; }
 .version-kind { padding: 3px 6px; border-radius: 4px; background: var(--blue-soft); color: var(--blue); font-size: 7.5px; }
 .version-kind.kind-visual_bible { color: var(--accent); background: var(--accent-soft); }
+.version-kind.kind-music_analysis { color: var(--blue); background: var(--blue-soft); }
 .version-kind.kind-shot { color: var(--teal); background: var(--teal-soft); }
 .version-kind.kind-timeline { color: var(--coral); background: var(--coral-soft); }
 .version-card h3 { margin: 8px 0 3px; font-size: 11px; }

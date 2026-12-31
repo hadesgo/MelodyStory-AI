@@ -69,6 +69,15 @@ pub fn run() {
             commands::task_cancel,
             commands::task_retry,
             commands::model_list,
+            commands::model_get,
+            commands::model_register,
+            commands::model_update,
+            commands::model_remove,
+            commands::model_test,
+            commands::model_capabilities,
+            commands::model_load,
+            commands::model_unload,
+            commands::model_status,
             commands::system_resources,
             commands::service_status
         ])
@@ -381,6 +390,10 @@ mod tests {
                     {"id":"section-1","section_type":"verse","label":"主歌","start_time":0.0,"end_time":12.0,"confidence":0.7,"order_index":0,"energy":0.5},
                     {"id":"section-2","section_type":"chorus","label":"副歌","start_time":12.0,"end_time":24.0,"confidence":0.9,"order_index":1,"energy":0.9}
                 ],
+                "beats": [
+                    {"timestamp":0.5,"strength":0.8,"event_type":"downbeat"},
+                    {"timestamp":1.0,"strength":0.6,"event_type":"beat"}
+                ],
                 "lyrics": [{"id":"line-1","line_index":0,"text":"校准后的歌词","start_time":1.0,"end_time":5.0,"section_id":"section-1","emotion":"明亮"}]
             }),
             "人工校准",
@@ -415,8 +428,18 @@ mod tests {
                 |row| row.get(0),
             )
             .expect("lyric");
+        let beat_count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM beat_events WHERE analysis_id='analysis-calibrate'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("beats");
         assert_eq!(section_count, 2);
         assert_eq!(lyric, "校准后的歌词");
+        assert_eq!(beat_count, 2);
+        assert_eq!(calibrated["beats"][1]["beat_index"], 1);
+        assert_eq!(calibrated["beats"][1]["bar_index"], 0);
         drop(connection);
 
         let invalid = workflow::update_analysis(
@@ -431,6 +454,148 @@ mod tests {
         )
         .expect_err("overlap must be rejected");
         assert!(invalid.to_string().contains("连续且不能重叠"));
+
+        let versions = workflow::list_versions(&state, &project.id, Some("music_analysis"))
+            .expect("analysis history");
+        let before_calibration = versions
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|entry| entry["change_summary"] == "人工校准")
+            .expect("pre-calibration snapshot");
+        let restored = workflow::restore_version(
+            &state,
+            &project.id,
+            before_calibration["id"].as_str().expect("version id"),
+        )
+        .expect("restore analysis");
+        assert_eq!(restored["entity_type"], "music_analysis");
+        assert_eq!(restored["version"], 3);
+        assert_eq!(restored["entity"]["bpm"], 120.0);
+        assert_eq!(restored["entity"]["beats"].as_array().unwrap().len(), 0);
+        let connection = services::project_connection(&state, &project.id).expect("connection");
+        let restored_beats: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM beat_events WHERE analysis_id='analysis-calibrate'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("restored beats");
+        let restored_lyric: String = connection
+            .query_row(
+                "SELECT text FROM lyrics WHERE analysis_id='analysis-calibrate'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("restored lyric");
+        assert_eq!(restored_beats, 0);
+        assert_eq!(restored_lyric, "旧歌词");
+    }
+
+    #[test]
+    fn full_story_and_visual_content_edits_sync_structured_and_relational_data() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let state = test_state(directory.path());
+        let project = services::create_project(
+            &state,
+            ProjectCreateInput {
+                name: "内容编辑".into(),
+                description: None,
+                project_path: None,
+                settings: ProjectSettings::default(),
+            },
+        )
+        .expect("create project");
+        let story = serde_json::json!({
+            "id":"story-edit","analysis_id":"analysis-1","version":1,"title":"旧故事","theme":"旧主题","logline":"旧一句话","synopsis":"旧梗概","narrative_mode":"imagery_expansion","narrative_style":"cinematic",
+            "characters":[{"id":"character-1","name":"林夏","role":"主角","description":"旧描述","appearance":["黑发"],"personality":["克制"],"costume":["风衣"],"arc":"旧弧线"}],
+            "events":[{"id":"event-1","title":"旧事件","description":"旧事件描述","event_type":"verse","start_time":0.0,"end_time":12.0,"order_index":0,"music_section_id":"section-1","emotion":"内省"}],
+            "conflicts":["旧冲突"],"turning_points":["旧转折"],"climax":{"event_id":"event-1","title":"旧高潮","description":"旧高潮描述"},"ending":{"type":"flexible","title":"旧结局","description":"旧结局描述"},
+            "music_mapping":[{"section_id":"section-1","story_event_id":"event-1","intensity":0.6,"visual_idea":"旧映射"}],"status":"draft","is_locked":false
+        });
+        let bible = serde_json::json!({
+            "id":"bible-edit","story_id":"story-edit","version":1,"art_style":{"primary":"cinematic_anime","secondary":"cinematic","description":"旧风格"},
+            "color_palette":[{"hex":"#102B3A","name":"深海蓝"}],"lighting_rules":["旧光"],"camera_rules":["旧镜头"],"texture_rules":["旧材质"],
+            "character_bibles":[{"id":"character-1","name":"林夏","role":"主角","description":"旧角色","appearance":["黑发"],"costume":["风衣"],"prompt":"旧角色提示词"}],
+            "location_bibles":[{"id":"location-1","name":"旧站","description":"旧场景","motifs":["雨"],"lighting":"暖光","base_prompt":"旧场景提示词"}],
+            "prop_bibles":[{"id":"prop-1","name":"怀表","description":"旧道具","continuity":["旧锚点"]}],"global_prompt":"旧全局提示词","negative_prompt":"","consistency_level":"high","status":"draft","is_locked":false
+        });
+        let connection = services::project_connection(&state, &project.id).expect("connection");
+        connection.execute("INSERT INTO stories(id,project_id,version,title,synopsis,theme,narrative_mode,story_json,status,is_locked,created_at,updated_at) VALUES('story-edit',?1,1,'旧故事','旧梗概','旧主题','imagery_expansion',?2,'draft',0,'2026-12-31T00:00:00Z','2026-12-31T00:00:00Z')", rusqlite::params![project.id, story.to_string()]).expect("insert story");
+        connection.execute("INSERT INTO visual_bibles(id,project_id,version,art_style,color_palette_json,camera_style_json,lighting_style_json,global_prompt,bible_json,status,is_locked,created_at,updated_at) VALUES('bible-edit',?1,1,'cinematic_anime','[]','[]','[]','旧全局提示词',?2,'draft',0,'2026-12-31T00:00:00Z','2026-12-31T00:00:00Z')", rusqlite::params![project.id, bible.to_string()]).expect("insert visual");
+        drop(connection);
+
+        let updated_story = workflow::update_story(&state, &project.id, "story-edit", serde_json::json!({
+            "title":"新故事","theme":"新主题","logline":"新一句话","synopsis":"新梗概",
+            "characters":[{"id":"character-1","name":"林夏·新","role":"导演","description":"新人物描述","appearance":["银发","琥珀眼"],"personality":["勇敢"],"costume":["白色外套"],"arc":"新人物弧线"}],
+            "events":[{"id":"event-1","title":"新事件","description":"新事件描述","event_type":"chorus","start_time":0.0,"end_time":12.0,"order_index":0,"music_section_id":"section-1","emotion":"明亮"}],
+            "conflicts":["新冲突","第二冲突"],"turning_points":["新转折"],"climax":{"event_id":"event-1","title":"新高潮","description":"新高潮描述"},"ending":{"type":"hopeful","title":"新结局","description":"新结局描述"}
+        }), "完整故事编辑").expect("update story content");
+        assert_eq!(updated_story["characters"][0]["arc"], "新人物弧线");
+        let connection = services::project_connection(&state, &project.id).expect("connection");
+        let (name, arc): (String, String) = connection
+            .query_row(
+                "SELECT name,character_json FROM characters WHERE id='character-1'",
+                [],
+                |row| {
+                    let raw: String = row.get(1)?;
+                    let value: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+                    Ok((
+                        row.get(0)?,
+                        value["arc"].as_str().unwrap_or_default().to_string(),
+                    ))
+                },
+            )
+            .expect("character row");
+        let event_title: String = connection
+            .query_row(
+                "SELECT title FROM story_events WHERE id='event-1'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("event row");
+        assert_eq!(name, "林夏·新");
+        assert_eq!(arc, "新人物弧线");
+        assert_eq!(event_title, "新事件");
+        drop(connection);
+
+        let updated_bible = workflow::update_visual(&state, &project.id, "bible-edit", serde_json::json!({
+            "art_style":{"primary":"cinematic_realism","secondary":"noir","description":"新风格"},"color_palette":[{"hex":"#112233","name":"新蓝"},{"hex":"#E7A544","name":"琥珀"}],
+            "lighting_rules":["暖主光","冷轮廓光"],"camera_rules":["缓慢推近"],"texture_rules":["细颗粒"],
+            "character_bibles":[{"id":"character-1","name":"林夏·视觉","role":"主角","description":"视觉角色描述","appearance":["银发"],"costume":["白色外套"],"prompt":"新角色提示词","reference_asset_id":"reference-character"}],
+            "location_bibles":[{"id":"location-1","name":"新站台","description":"新场景描述","motifs":["霓虹","雨水"],"lighting":"蓝色侧光","base_prompt":"新场景提示词","reference_asset_id":"reference-location"}],
+            "prop_bibles":[{"id":"prop-1","name":"停摆怀表","description":"新道具描述","continuity":["停在11:47","由主角保管"]}],"global_prompt":"新全局提示词","negative_prompt":"低清晰度","consistency_level":"medium"
+        }), "完整视觉编辑").expect("update visual content");
+        assert_eq!(updated_bible["color_palette"].as_array().unwrap().len(), 2);
+        let connection = services::project_connection(&state, &project.id).expect("connection");
+        let (character_name, character_reference): (String, Option<String>) = connection
+            .query_row(
+                "SELECT name,reference_asset_id FROM characters WHERE id='character-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("synced character");
+        let (location_name, location_reference): (String, Option<String>) = connection
+            .query_row(
+                "SELECT name,reference_asset_id FROM locations WHERE id='location-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("synced location");
+        let (art_style, palette, lighting): (String, String, String) = connection
+            .query_row(
+                "SELECT art_style,color_palette_json,lighting_style_json FROM visual_bibles WHERE id='bible-edit'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("projected visual columns");
+        assert_eq!(character_name, "林夏·视觉");
+        assert_eq!(character_reference.as_deref(), Some("reference-character"));
+        assert_eq!(location_name, "新站台");
+        assert_eq!(location_reference.as_deref(), Some("reference-location"));
+        assert_eq!(art_style, "cinematic_realism");
+        assert!(palette.contains("#112233"));
+        assert!(lighting.contains("暖主光"));
     }
 
     #[test]

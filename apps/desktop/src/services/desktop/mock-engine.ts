@@ -1,6 +1,6 @@
 import type { ApiEnvelope, Asset, ImpactNode, ImpactRegenerateResult, ImpactReport, ImpactSourceType, MusicAnalysis, Project, ProjectDetail, ProjectVersion, Shot, Task, TaskLog, Timeline, TimelineTrack, VersionEntityType } from "@melodystory/shared-types";
 
-const STORAGE_KEY = "melodystory.browser-preview.v6";
+const STORAGE_KEY = "melodystory.browser-preview.v7";
 const now = () => new Date().toISOString();
 const clone = <T,>(value: T): T => structuredClone(value);
 const success = <T,>(data: T): ApiEnvelope<T> => ({ success: true, request_id: crypto.randomUUID(), data, error: null });
@@ -53,17 +53,23 @@ function buildSeed(): ProjectDetail {
   return detail;
 }
 
-interface MockState { projects: Record<string, ProjectDetail>; versions: Record<string, ProjectVersion[]> }
+interface MockState { projects: Record<string, ProjectDetail>; versions: Record<string, ProjectVersion[]>; models: Record<string, Record<string, unknown>> }
+function builtinMockModels(): Record<string, Record<string, unknown>> {
+  return {
+    "local-procedural-v1:image": { id: "local-procedural-v1:image", model_id: "local-procedural-v1", model_type: "image", name: "离线概念帧引擎", provider: "MelodyStory", model_version: "1.0.0", deployment_type: "local", enabled: true, loaded: true, registered: false, status: "available", capabilities: { max_resolution: "2048×2048", supports_seed: true, description: "离线程序化概念帧适配器，用于无模型环境下验证完整创作链路。" } },
+    "local-procedural-v1:video": { id: "local-procedural-v1:video", model_id: "local-procedural-v1", model_type: "video", name: "离线关键帧运镜引擎", provider: "MelodyStory", model_version: "1.0.0", deployment_type: "local", enabled: true, loaded: true, registered: false, status: "available", capabilities: { max_resolution: "1920×1080", max_duration: 30, supports_reference_images: true, description: "使用 FFmpeg 将关键帧合成为可剪辑镜头。" } },
+  };
+}
 type MockTask = Omit<Task, "output_assets" | "result"> & { output_assets: Array<{ id: string }>; result?: unknown };
 let sharedState: MockState | null = null;
 
 function loadState(): MockState {
   if (sharedState) return sharedState;
-  try { const saved = localStorage.getItem(STORAGE_KEY); if (saved) { sharedState = JSON.parse(saved) as MockState; return sharedState; } } catch { /* preview remains usable without storage */ }
+  try { const saved = localStorage.getItem(STORAGE_KEY); if (saved) { const parsed = JSON.parse(saved) as MockState; if (!parsed.models) parsed.models = builtinMockModels(); sharedState = parsed; return sharedState; } } catch { /* preview remains usable without storage */ }
   const detail = buildSeed();
   const priorStory = clone(detail.story!); priorStory.title = "回声车站 · 初稿"; priorStory.version = 1; priorStory.status = "draft"; priorStory.is_locked = false; priorStory.logline = "一只旧怀表把林夏带回记忆中的旧站，她必须在歌声结束前找到告别的答案。";
   const priorBible = clone(detail.visual_bible!); priorBible.art_style.primary = "watercolor"; priorBible.art_style.secondary = "cinematic"; priorBible.version = 1; priorBible.status = "draft"; priorBible.is_locked = false; priorBible.global_prompt = "watercolor memory film, soft paper texture, muted amber practical light, consistent character silhouettes";
-  const seed: MockState = { projects: { "project-echo-station": detail }, versions: { "project-echo-station": [
+  const seed: MockState = { projects: { "project-echo-station": detail }, models: builtinMockModels(), versions: { "project-echo-station": [
     { id: "version-seed-story", entity_type: "story", entity_id: detail.story!.id, version: 1, change_summary: "初稿故事提案", snapshot: priorStory as unknown as Record<string, unknown>, created_at: "2026-12-29T08:00:00.000Z" },
     { id: "version-seed-bible", entity_type: "visual_bible", entity_id: detail.visual_bible!.id, version: 1, change_summary: "水彩方向视觉草案", snapshot: priorBible as unknown as Record<string, unknown>, created_at: "2026-12-29T09:00:00.000Z" },
   ] } };
@@ -223,7 +229,7 @@ export async function mockInvoke<T>(command: string, rawArgs: Record<string, unk
       case "version_list": {
         if (!detail) return failure("PROJECT_NOT_FOUND", "项目不存在");
         const filter = typeof args.entity_type === "string" && args.entity_type ? args.entity_type : null;
-        if (filter && !["story", "visual_bible", "shot", "timeline"].includes(filter)) return failure("INVALID_REQUEST", "不支持的历史版本类型");
+        if (filter && !["story", "visual_bible", "music_analysis", "shot", "timeline"].includes(filter)) return failure("INVALID_REQUEST", "不支持的历史版本类型");
         const currentIds = currentMockVersionIds(detail);
         return ok((state.versions[projectId] ?? []).filter((version) => (version.entity_type !== "shot" || currentIds.has(version.entity_id)) && (!filter || version.entity_type === filter)).map((version) => clone(version)));
       }
@@ -239,6 +245,10 @@ export async function mockInvoke<T>(command: string, rawArgs: Record<string, unk
           const current = detail.visual_bible; if (!current) return failure("FILE_NOT_FOUND", "当前视觉规范不存在"); if (current.is_locked) return failure("TASK_CONFLICT", "视觉规范已锁定，请先解锁");
           recordMockVersion(state, projectId, "visual_bible", current.id, current.version, current, "恢复历史版本前自动保存当前视觉规范"); nextVersion = current.version + 1; currentId = current.id;
           restored = { ...(snapshot as unknown as NonNullable<ProjectDetail["visual_bible"]>), id: current.id, version: nextVersion, status: "draft", is_locked: false } as unknown as Record<string, unknown>; detail.visual_bible = restored as unknown as NonNullable<ProjectDetail["visual_bible"]>;
+        } else if (target.entity_type === "music_analysis") {
+          const current = detail.analysis; if (!current) return failure("FILE_NOT_FOUND", "当前音乐分析不存在"); const currentVersion = Number(current.metadata.manual_calibration && typeof current.metadata.manual_calibration === "object" && "version" in current.metadata.manual_calibration ? current.metadata.manual_calibration.version : 1);
+          recordMockVersion(state, projectId, "music_analysis", current.id, currentVersion, current, "恢复历史版本前自动保存当前音乐分析"); nextVersion = currentVersion + 1; currentId = current.id;
+          restored = { ...(snapshot as unknown as NonNullable<ProjectDetail["analysis"]>), id: current.id, metadata: { ...current.metadata, restored_from_history: { restored_at: now(), version_id: target.id, version: nextVersion } } } as unknown as Record<string, unknown>; detail.analysis = restored as unknown as NonNullable<ProjectDetail["analysis"]>;
         } else if (target.entity_type === "shot") {
           const current = detail.shots.find((shot) => shot.id === target.entity_id); if (!current) return failure("FILE_NOT_FOUND", "当前镜头不存在"); if (current.is_locked) return failure("TASK_CONFLICT", "镜头已锁定，请先解锁");
           const historyVersion = (state.versions[projectId] ?? []).filter((entry) => entry.entity_type === "shot" && entry.entity_id === current.id).length + 1; recordMockVersion(state, projectId, "shot", current.id, historyVersion, current, "恢复历史版本前自动保存当前镜头"); nextVersion = historyVersion + 1;
@@ -267,13 +277,15 @@ export async function mockInvoke<T>(command: string, rawArgs: Record<string, unk
       }
       case "analysis_start": {
         if (!detail) return failure("PROJECT_NOT_FOUND", "项目不存在"); if (!detail.assets.some((asset) => asset.asset_type === "audio")) return failure("INVALID_REQUEST", "请先导入音频和歌词");
-        return ok(enqueue(state, projectId, "music_analysis", null, (current) => { current.analysis = buildAnalysis(current.assets.find((asset) => asset.asset_type === "audio")!.id); current.project.current_stage = "story"; return { result: current.analysis }; }));
+        return ok(enqueue(state, projectId, "music_analysis", null, (current) => { current.analysis = buildAnalysis(current.assets.find((asset) => asset.asset_type === "audio")!.id); recordMockVersion(state, projectId, "music_analysis", current.analysis.id, 1, current.analysis, "AI 音乐分析"); current.project.current_stage = "story"; return { result: current.analysis }; }));
       }
       case "analysis_update": {
         if (!detail?.analysis) return failure("FILE_NOT_FOUND", "尚未生成音乐分析");
         if (String(args.analysis_id ?? "") !== detail.analysis.id) return failure("FILE_NOT_FOUND", "分析结果不存在");
-        const patch = (args.patch ?? {}) as { bpm?: number; key_signature?: string; sections?: MusicAnalysis["sections"]; lyrics?: MusicAnalysis["lyrics"] };
+        const patch = (args.patch ?? {}) as { bpm?: number; key_signature?: string; sections?: MusicAnalysis["sections"]; lyrics?: MusicAnalysis["lyrics"]; beats?: MusicAnalysis["beats"] };
         const next = clone(detail.analysis);
+        const analysisVersion = Number(next.metadata.manual_calibration && typeof next.metadata.manual_calibration === "object" && "version" in next.metadata.manual_calibration ? Number(next.metadata.manual_calibration.version) : 1);
+        recordMockVersion(state, projectId, "music_analysis", next.id, analysisVersion, next, String(args.reason ?? "校准音乐分析"));
         if (patch.bpm !== undefined) { if (!Number.isFinite(patch.bpm) || patch.bpm < 20 || patch.bpm > 300) return failure("INVALID_REQUEST", "BPM 必须在 20 到 300 之间"); next.bpm = patch.bpm; }
         if (patch.key_signature !== undefined) { const key = patch.key_signature.trim(); if (!key || key.length > 32) return failure("INVALID_REQUEST", "调性必须是最多 32 个字符的文本"); next.key_signature = key; }
         if (patch.sections !== undefined) {
@@ -283,13 +295,19 @@ export async function mockInvoke<T>(command: string, rawArgs: Record<string, unk
           if (Math.abs(previousEnd - next.duration) > 0.05) return failure("INVALID_REQUEST", "歌曲段落必须覆盖完整音频时长");
           next.sections = patch.sections.map((section, order_index) => ({ ...section, order_index }));
         }
+        if (patch.beats !== undefined) {
+          if (!Array.isArray(patch.beats)) return failure("INVALID_REQUEST", "beats 必须是数组");
+          let previousTimestamp = -1;
+          for (const beat of patch.beats) { if (!Number.isFinite(beat.timestamp) || beat.timestamp < 0 || beat.timestamp > next.duration + 0.02 || beat.timestamp <= previousTimestamp) return failure("INVALID_REQUEST", "拍点必须位于歌曲时长内并按时间严格递增"); if (!Number.isFinite(beat.strength) || beat.strength < 0 || beat.strength > 1) return failure("INVALID_REQUEST", "拍点强度必须在 0 到 1 之间"); if (!beat.event_type.trim()) return failure("INVALID_REQUEST", "拍点类型不能为空"); previousTimestamp = beat.timestamp; }
+          next.beats = patch.beats.map((beat, beat_index) => ({ ...beat, beat_index, bar_index: Math.floor(beat_index / 4) }));
+        }
         if (patch.lyrics !== undefined) {
           if (!Array.isArray(patch.lyrics)) return failure("INVALID_REQUEST", "lyrics 必须是数组");
           const sectionIds = new Set(next.sections.map((section) => section.id));
           for (const line of patch.lyrics) { if (!line.id || !line.text.trim() || line.text.length > 2000) return failure("INVALID_REQUEST", "歌词 ID 和文本不能为空，且单行不超过 2000 字"); if (line.start_time != null && line.end_time != null && (line.start_time < 0 || line.end_time <= line.start_time || line.end_time > next.duration + 0.02)) return failure("INVALID_REQUEST", "歌词时间无效或超出歌曲时长"); if (line.section_id && !sectionIds.has(line.section_id)) return failure("INVALID_REQUEST", "歌词引用了不存在的歌曲段落"); }
           next.lyrics = patch.lyrics.map((line, line_index) => ({ ...line, line_index, text: line.text.trim() }));
         }
-        next.metadata = { ...next.metadata, manual_calibration: { reason: String(args.reason ?? "手动校准分析结果"), updated_at: now(), version: Number(next.metadata.manual_calibration && typeof next.metadata.manual_calibration === "object" && "version" in next.metadata.manual_calibration ? Number(next.metadata.manual_calibration.version) + 1 : 2) } };
+        next.metadata = { ...next.metadata, manual_calibration: { reason: String(args.reason ?? "手动校准分析结果"), updated_at: now(), version: analysisVersion + 1 } };
         detail.analysis = next; detail.project.updated_at = now(); saveState(state); return ok(next);
       }
       case "story_generate": { if (!detail?.analysis) return failure("INVALID_REQUEST", "缺少音乐分析"); const request = (args.request ?? {}) as { narrativeMode?: string; storyStyle?: string; candidateCount?: number; storyOptions?: { endingType?: string } }; if ((request.candidateCount ?? 1) !== 1) return failure("INVALID_REQUEST", "当前故事生成器仅支持单候选；多候选对比尚未接入"); return ok(enqueue(state, projectId, "story_generation", null, (current) => { const next = clone(buildSeed().story!); next.id = `story-${crypto.randomUUID().slice(0, 8)}`; next.analysis_id = current.analysis!.id; next.narrative_mode = request.narrativeMode ?? "imagery_expansion"; next.narrative_style = request.storyStyle ?? "cinematic"; next.ending = { ...next.ending, type: request.storyOptions?.endingType ?? "flexible" }; next.status = "draft"; next.is_locked = false; next.version = 1; current.story = next; current.project.current_stage = "story"; return { result: next }; })); }
@@ -359,7 +377,22 @@ export async function mockInvoke<T>(command: string, rawArgs: Record<string, unk
       }
       case "task_cancel": { const task = detail?.tasks.find((item) => item.id === args.task_id); if (!task) return failure("TASK_NOT_FOUND", "任务不存在"); task.status = "cancelled"; task.finished_at = now(); saveState(state); return ok(task); }
       case "task_retry": { const task = detail?.tasks.find((item) => item.id === args.task_id); if (!detail || !task) return failure("TASK_NOT_FOUND", "任务不存在"); const next: MockTask = { ...(task as unknown as MockTask), id: `mock-task-${crypto.randomUUID().slice(0, 8)}`, status: "queued", progress: 0, error: null, retry_count: task.retry_count + 1, created_at: now(), output_assets: [] }; detail.tasks.unshift(next as unknown as Task); saveState(state); setTimeout(() => { next.status = "completed"; next.progress = 100; next.finished_at = now(); saveState(state); }, 500); return ok({ task_id: next.id, status: "queued" }); }
-      case "model_list": return ok([{ id: "local-procedural-v1", name: "离线概念帧与运镜引擎", provider: "MelodyStory", model_type: "image", deployment_type: "local", status: "available", enabled: true, capabilities: { max_resolution: "2048×2048", supports_seed: true, description: "离线程序化概念帧适配器，用于无模型环境下验证完整创作链路。" } }, { id: "local-procedural-v1-video", name: "本地关键帧动画", provider: "MelodyStory", model_type: "video", deployment_type: "local", status: "available", enabled: true, capabilities: { max_resolution: "1920×1080", max_duration: 30, supports_reference_images: true, description: "使用 FFmpeg 将关键帧合成为可剪辑镜头。" } }]);
+      case "model_list": return ok(Object.values(state.models).map(clone));
+      case "model_get": { const model = state.models[String(args.model_id)]; return model ? ok(clone(model)) : failure("MODEL_UNAVAILABLE", "模型不存在"); }
+      case "model_register": {
+        const input = args.input as Record<string, unknown>; const endpoint = String(input.endpoint ?? "").trim().replace(/\/$/, "");
+        if (!input.name || !input.provider || !input.model_name || !/^https?:\/\//.test(endpoint) || endpoint.includes("@")) return failure("INVALID_REQUEST", "模型名称、供应商、远端模型名和有效 HTTP(S) 地址不能为空");
+        if (input.credential_env && !/^[A-Z_][A-Z0-9_]*$/.test(String(input.credential_env))) return failure("INVALID_REQUEST", "credential_env 必须是环境变量名");
+        const id = "http-llm-" + crypto.randomUUID().slice(0, 8); const stamp = now(); const model = { ...input, id, model_type: "text", model_name: String(input.model_name), endpoint, enabled: input.enabled !== false, loaded: false, registered: true, status: input.enabled === false ? "disabled" : "available", created_at: stamp, updated_at: stamp, credential_configured: Boolean(input.credential_env), capabilities: { model_id: id, model_type: "text", supported_tasks: ["chat_completions"], supported_inputs: ["text"], supported_outputs: ["text"], supports_reference_images: false, description: "浏览器预览中的 OpenAI 兼容文本模型配置" } };
+        state.models[id] = model; saveState(state); return ok(clone(model));
+      }
+      case "model_update": { const id = String(args.model_id); const model = state.models[id]; if (!model || !model.registered) return failure("MODEL_UNAVAILABLE", "只有已注册的外部模型可以修改"); const next = { ...model, ...(args.patch as Record<string, unknown> ?? {}), updated_at: now() }; next.status = next.enabled === false ? "disabled" : "available"; state.models[id] = next; saveState(state); return ok(clone(next)); }
+      case "model_remove": { const id = String(args.model_id); if (!state.models[id]?.registered) return failure("MODEL_UNAVAILABLE", "内置模型不可移除或模型不存在"); delete state.models[id]; saveState(state); return ok({ removed: id }); }
+      case "model_test": { const model = state.models[String(args.model_id)]; if (!model || !model.registered) return failure("INVALID_REQUEST", "内置离线模型无需连接测试"); if (model.enabled === false) return failure("MODEL_UNAVAILABLE", "模型已停用"); return ok({ model_id: model.id, connected: true, visible_models: 1 }); }
+      case "model_capabilities": { const model = state.models[String(args.model_id)]; return model ? ok(clone(model.capabilities ?? {})) : failure("MODEL_UNAVAILABLE", "模型不存在"); }
+      case "model_load": { const model = state.models[String(args.model_id)]; if (!model) return failure("MODEL_UNAVAILABLE", "模型不存在"); if (!model.registered) return ok(clone(model)); model.loaded = true; saveState(state); return ok(clone(model)); }
+      case "model_unload": { const model = state.models[String(args.model_id)]; if (!model || !model.registered) return failure("INVALID_REQUEST", "内置模型不参与加载/卸载"); model.loaded = false; saveState(state); return ok(clone(model)); }
+      case "model_status": { const model = state.models[String(args.model_id)]; return model ? ok({ model_id: model.id, status: model.status, loaded: Boolean(model.loaded) }) : failure("MODEL_UNAVAILABLE", "模型不存在"); }
       case "system_resources": return ok({ cpu: { logical_cores: 16, architecture: "x86_64" }, memory: { total: 34_359_738_368, available: 18_253_611_008 }, gpu: [{ name: "NVIDIA GeForce RTX 4070 Laptop GPU", vram_total: 8_589_934_592, vram_free: 6_227_101_696, utilization: 18 }], ffmpeg: true });
       case "asset_path": return ok(`mock://${String(args.relative_path)}`);
       default: return failure("INVALID_REQUEST", `未知命令：${command}`);

@@ -118,7 +118,7 @@ export function WorkstationShell() {
         <section className="modal-card version-history-dialog" role="dialog" aria-modal="true" aria-labelledby="version-history-title">
           <button className="modal-close" title="关闭版本历史" onClick={() => { setHistoryOpen(false); setHistoryConfirmId(null); setHistoryMessage(null); }}><X size={18} /></button>
           <span className="eyebrow"><History size={12} /> VERSION HISTORY</span><h2 id="version-history-title">版本历史</h2><p className="version-intro">恢复会创建新的草稿版本，并在恢复前保存当前状态。已锁定的故事、视觉规范或镜头需要先解锁；旧素材与历史快照不会删除。</p>
-          <div className="version-filters">{[{ id: "all", label: "全部" }, { id: "story", label: "故事" }, { id: "visual_bible", label: "视觉规范" }, { id: "shot", label: "镜头" }, { id: "timeline", label: "时间轴" }].map((item) => <button type="button" key={item.id} className={historyFilter === item.id ? "active" : ""} onClick={() => { setHistoryFilter(item.id as "all" | VersionEntityType); setHistoryConfirmId(null); }}>{item.label}</button>)}</div>
+          <div className="version-filters">{[{ id: "all", label: "全部" }, { id: "music_analysis", label: "音乐分析" }, { id: "story", label: "故事" }, { id: "visual_bible", label: "视觉规范" }, { id: "shot", label: "镜头" }, { id: "timeline", label: "时间轴" }].map((item) => <button type="button" key={item.id} className={historyFilter === item.id ? "active" : ""} onClick={() => { setHistoryFilter(item.id as "all" | VersionEntityType); setHistoryConfirmId(null); }}>{item.label}</button>)}</div>
           {historyMessage && <div className="inline-message version-message">{historyMessage}</div>}
           {versionHistory.isLoading ? <div className="version-empty">正在读取版本快照…</div> : versionHistory.isError ? <div className="version-empty is-error">{versionHistory.error.message}</div> : visibleVersions.length === 0 ? <div className="version-empty"><History size={22} /><strong>还没有可恢复的历史快照</strong><span>编辑、审核、调整时间轴或导入参考资产后，旧状态会出现在这里。</span></div> : <div className="version-list">{visibleVersions.map((version) => <article className={`version-card ${historyConfirmId === version.id ? "is-confirming" : ""}`} key={version.id}><div className="version-card-head"><span className={`version-kind kind-${version.entity_type}`}>{versionEntityLabel(version.entity_type)}</span><strong>v{version.version}</strong><time>{formatDate(version.created_at)}</time></div><h3>{versionPreview(version)}</h3><p>{version.change_summary || "历史版本快照"}</p>{historyConfirmId === version.id ? <div className="version-confirm"><span>恢复此快照并创建一个未锁定的新版本？</span><div><button type="button" className="btn btn-ghost btn-small" onClick={() => setHistoryConfirmId(null)}>取消</button><button type="button" className="btn btn-primary btn-small" disabled={restoreVersion.isPending} onClick={() => restoreVersion.mutate(version.id)}>{restoreVersion.isPending ? "正在恢复…" : "确认恢复"}</button></div></div> : <div className="version-card-foot"><code>{version.entity_id.slice(0, 8)}</code><button type="button" className="text-button" onClick={() => { setHistoryConfirmId(version.id); setHistoryMessage(null); }}>恢复此版本</button></div>}</article>)}</div>}
         </section>
@@ -132,11 +132,12 @@ export function taskTypeLabel(type: string) {
 }
 
 function versionEntityLabel(type: VersionEntityType) {
-  return ({ story: "故事", visual_bible: "视觉规范", shot: "镜头", timeline: "时间轴" } as Record<VersionEntityType, string>)[type];
+  return ({ story: "故事", visual_bible: "视觉规范", music_analysis: "音乐分析", shot: "镜头", timeline: "时间轴" } as Record<VersionEntityType, string>)[type];
 }
 
 function versionPreview(version: ProjectVersion) {
   const snapshot = version.snapshot;
+  if (version.entity_type === "music_analysis") return `${String(snapshot.bpm ?? "—")} BPM · ${String(snapshot.key_signature ?? "unknown")}`;
   if (version.entity_type === "story") return String(snapshot.title ?? "未命名故事");
   if (version.entity_type === "visual_bible") { const style = snapshot.art_style as Record<string, unknown> | undefined; return `视觉规范 · ${String(style?.primary ?? "未命名风格")}`; }
   if (version.entity_type === "shot") return `${String(snapshot.shot_code ?? "镜头")} · ${String(snapshot.title ?? "未命名镜头")}`;
