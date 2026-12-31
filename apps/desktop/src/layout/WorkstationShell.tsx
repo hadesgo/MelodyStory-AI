@@ -1,10 +1,10 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { NavLink, Outlet, useNavigate, useParams } from "react-router-dom";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AudioLines, BookOpenText, Boxes, ChevronDown, ChevronLeft, ChevronRight, Clapperboard, CloudOff,
   Film, FolderOpen, Layers3, Menu, Moon, Palette, PanelRightClose, PanelRightOpen, RefreshCw,
-  Scissors, Settings2, Sparkles, Sun, WandSparkles, Waves,
+  Scissors, ScrollText, Settings2, Sparkles, Sun, WandSparkles, Waves, X,
 } from "lucide-react";
 import type { WorkspaceSection } from "@melodystory/shared-types";
 
@@ -35,9 +35,13 @@ export function WorkstationShell() {
   const service = useServiceStatus();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const [logTaskId, setLogTaskId] = useState<string | null>(null);
+  const logTask = detail?.tasks.find((task) => task.id === logTaskId);
+  const taskLogs = useQuery({ queryKey: queryKeys.taskLogs(projectId, logTaskId ?? ""), queryFn: () => api.tasks.logs(projectId, logTaskId!), enabled: Boolean(logTask), refetchInterval: logTask && (logTask.status === "queued" || logTask.status === "running") ? 700 : false });
   const { theme, toggleTheme, sidebarCollapsed, toggleSidebar, inspectorOpen, toggleInspector, taskDockExpanded, toggleTaskDock } = useUiStore();
 
   useEffect(() => { document.documentElement.dataset.theme = theme; }, [theme]);
+  useEffect(() => { setLogTaskId(null); }, [projectId]);
   useEffect(() => { if (section && !sections.some((item) => item.id === section)) navigate(`/projects/${projectId}/overview`, { replace: true }); }, [navigate, projectId, section]);
 
   if (isLoading) return <div className="shell-splash"><img className="brand-mark large" src={brandIcon} alt="" /><p>正在打开创作工程</p><div className="splash-line"><span /></div></div>;
@@ -90,7 +94,14 @@ export function WorkstationShell() {
             <div className="task-table-head"><span>任务</span><span>模型 / 镜头</span><span>状态</span><span>进度</span><span>时间</span></div>
             {detail.tasks.length === 0 ? <div className="dock-empty">生成任务会出现在这里，关闭应用后仍会保留。</div> : detail.tasks.slice(0, 16).map((task) => {
               const shot = detail.shots.find((item) => item.id === task.shot_id);
-              return <div className="task-row" key={task.id}><span className="task-name"><i className={`task-state state-${task.status}`}><TaskStateIcon status={task.status} /></i><div><strong>{taskTypeLabel(task.task_type)}</strong><small>{task.prompt.slice(0, 40)}</small></div></span><span>{shot?.shot_code ?? task.model_id}</span><span><StatusPill status={task.status} /></span><span className="task-progress-cell"><ProgressBar value={task.progress} tone={task.status === "failed" ? "coral" : task.status === "completed" ? "teal" : "amber"} /><small>{task.progress.toFixed(0)}%</small></span><span>{formatDate(task.created_at)}</span>{task.status === "running" || task.status === "queued" ? <button className="text-button" onClick={() => api.tasks.cancel(projectId, task.id)}>取消</button> : task.status === "failed" ? <button className="text-button" onClick={() => api.tasks.retry(projectId, task.id)}>重试</button> : null}</div>;
+              return <div className={`task-entry ${logTaskId === task.id ? "is-open" : ""}`} key={task.id}>
+                <div className="task-row"><button type="button" className="task-name task-log-toggle" aria-expanded={logTaskId === task.id} onClick={() => setLogTaskId((current) => current === task.id ? null : task.id)} title="查看执行日志"><i className={`task-state state-${task.status}`}><TaskStateIcon status={task.status} /></i><div><strong>{taskTypeLabel(task.task_type)}</strong><small>{task.prompt.slice(0, 40)}</small></div></button><span>{shot?.shot_code ?? task.model_id}</span><span><StatusPill status={task.status} /></span><span className="task-progress-cell"><ProgressBar value={task.progress} tone={task.status === "failed" ? "coral" : task.status === "completed" ? "teal" : "amber"} /><small>{task.progress.toFixed(0)}%</small></span><span>{formatDate(task.created_at)}</span>{task.status === "running" || task.status === "queued" ? <button className="text-button" onClick={() => api.tasks.cancel(projectId, task.id)}>取消</button> : task.status === "failed" ? <button className="text-button" onClick={() => api.tasks.retry(projectId, task.id)}>重试</button> : null}</div>
+                {logTaskId === task.id && <div className="task-log-panel">
+                  <div className="task-log-head"><span><ScrollText size={13} /><strong>执行日志</strong><code>{task.id.slice(0, 8)}</code></span><button type="button" onClick={() => setLogTaskId(null)} title="关闭日志"><X size={13} /></button></div>
+                  {task.error && <div className="task-log-error"><strong>{typeof task.error.code === "string" ? task.error.code : "TASK_FAILED"}</strong><span>{task.error.message}</span></div>}
+                  {taskLogs.isLoading ? <div className="task-log-empty">正在读取执行日志…</div> : taskLogs.isError ? <div className="task-log-empty is-error">{taskLogs.error.message}</div> : taskLogs.data?.length ? <ol className="task-log-list">{taskLogs.data.map((entry) => <li key={entry.id} className={`level-${entry.level}`}><time>{new Date(entry.created_at).toLocaleTimeString("zh-CN", { hour12: false })}</time><i /><p>{entry.message}</p><span>{entry.level === "error" ? "错误" : entry.level === "warning" ? "提醒" : "记录"}</span></li>)}</ol> : <div className="task-log-empty">该任务暂无执行日志</div>}
+                </div>}
+              </div>;
             })}
           </div>}
         </footer>

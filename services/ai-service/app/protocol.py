@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
@@ -14,6 +15,20 @@ def utc_now() -> str:
 
 def new_id() -> str:
     return str(uuid4())
+
+
+async def terminate_process(process: asyncio.subprocess.Process) -> None:
+    """Stop a child process when a task is cancelled or times out."""
+    if process.returncode is not None:
+        return
+    try:
+        process.kill()
+    except ProcessLookupError:
+        pass
+    try:
+        await process.wait()
+    except ProcessLookupError:
+        pass
 
 
 def request_id(request: Request | None = None) -> str:

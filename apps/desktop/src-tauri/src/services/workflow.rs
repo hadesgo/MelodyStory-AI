@@ -242,6 +242,37 @@ fn update_task(connection: &Connection, task_id: &str, status: &str, progress: f
     );
 }
 
+pub(crate) fn sync_remote_logs(connection: &Connection, local_id: &str, task: &Value) {
+    for entry in task["logs"].as_array().into_iter().flatten() {
+        let Some(id) = entry["id"].as_str().filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        let message = value_string(entry, "message");
+        if message.is_empty() {
+            continue;
+        }
+        let level = match value_string(entry, "level").as_str() {
+            "debug" | "warning" | "error" => value_string(entry, "level"),
+            _ => "info".into(),
+        };
+        let created_at = entry
+            .get("created_at")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(utc_now);
+        let metadata = json!({
+            "source": "ai_service",
+            "stage": value_string(entry, "stage"),
+            "progress": entry["progress"].as_f64()
+        });
+        let _ = connection.execute(
+            "INSERT OR IGNORE INTO task_logs(id,task_id,level,message,metadata_json,created_at) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![id, local_id, level, message, metadata.to_string(), created_at],
+        );
+    }
+}
+
 pub fn spawn_remote(
     state: AppState,
     project_id: String,
@@ -286,10 +317,20 @@ pub fn spawn_remote(
                 params![local_id, remote_id],
             );
         }
-        let deadline = Instant::now() + Duration::from_secs(3600);
+        let configured_timeout = std::env::var("MELODYSTORY_TASK_TIMEOUT_SECONDS")
+            .ok()
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|value| value.is_finite() && *value > 0.0 && *value <= 86_400.0)
+            .unwrap_or(1800.0);
+        let deadline = Instant::now() + Duration::from_secs_f64(configured_timeout + 30.0);
         loop {
             if Instant::now() > deadline {
-                mark_failed(&state, &project_id, &local_id, "任务执行超时".into());
+                mark_failed_value(
+                    &state,
+                    &root,
+                    &local_id,
+                    &json!({"code":"TASK_TIMEOUT","message":"任务执行超时，已取消远端任务"}),
+                );
                 let _ = state.service.cancel(&remote_id).await;
                 return;
             }
@@ -311,68 +352,75 @@ pub fn spawn_remote(
                 return;
             }
             match state.service.get(&format!("/tasks/{remote_id}")).await {
-                Ok(task) => match task
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("running")
-                {
-                    "completed" => {
-                        let result = task.get("result").cloned().unwrap_or(Value::Null);
-                        match apply_task_result(
-                            &state,
-                            &project_id,
-                            &local_id,
-                            &root,
-                            &task_type,
-                            &result,
-                            shot_id.as_deref(),
-                        ) {
-                            Ok(outputs) => {
-                                if let Ok(connection) =
-                                    open_project_database(&root.join("database/project.db"))
-                                {
-                                    let _ = connection.execute("UPDATE generation_tasks SET status='completed',progress=100,result_json=?2,output_assets_json=?3,finished_at=?4 WHERE id=?1", params![local_id, result.to_string(), outputs.to_string(), utc_now()]);
-                                    update_task(
-                                        &connection,
-                                        &local_id,
-                                        "completed",
-                                        100.0,
-                                        "任务完成，结果已写入项目",
-                                    );
+                Ok(task) => {
+                    if let Ok(connection) = open_project_database(&root.join("database/project.db"))
+                    {
+                        sync_remote_logs(&connection, &local_id, &task);
+                    }
+                    match task
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("running")
+                    {
+                        "completed" => {
+                            let result = task.get("result").cloned().unwrap_or(Value::Null);
+                            match apply_task_result(
+                                &state,
+                                &project_id,
+                                &local_id,
+                                &root,
+                                &task_type,
+                                &result,
+                                shot_id.as_deref(),
+                            ) {
+                                Ok(outputs) => {
+                                    if let Ok(connection) =
+                                        open_project_database(&root.join("database/project.db"))
+                                    {
+                                        let _ = connection.execute("UPDATE generation_tasks SET status='completed',progress=100,result_json=?2,output_assets_json=?3,finished_at=?4 WHERE id=?1", params![local_id, result.to_string(), outputs.to_string(), utc_now()]);
+                                        update_task(
+                                            &connection,
+                                            &local_id,
+                                            "completed",
+                                            100.0,
+                                            "任务完成，结果已写入项目",
+                                        );
+                                    }
+                                }
+                                Err(error) => {
+                                    mark_failed(&state, &project_id, &local_id, error.to_string())
                                 }
                             }
-                            Err(error) => {
-                                mark_failed(&state, &project_id, &local_id, error.to_string())
+                            return;
+                        }
+                        "failed" => {
+                            let error = task
+                                .get("error")
+                                .cloned()
+                                .unwrap_or_else(|| json!({"message":"AI 任务失败"}));
+                            mark_failed_value(&state, &root, &local_id, &error);
+                            return;
+                        }
+                        "cancelled" => {
+                            if let Ok(connection) =
+                                open_project_database(&root.join("database/project.db"))
+                            {
+                                update_task(&connection, &local_id, "cancelled", 0.0, "任务已取消");
+                            }
+                            return;
+                        }
+                        _ => {
+                            let progress =
+                                task.get("progress").and_then(Value::as_f64).unwrap_or(5.0);
+                            let message = value_string(&task, "message");
+                            if let Ok(connection) =
+                                open_project_database(&root.join("database/project.db"))
+                            {
+                                let _ = connection.execute("UPDATE generation_tasks SET status='running',progress=?2,prompt=CASE WHEN ?3='' THEN prompt ELSE ?3 END WHERE id=?1", params![local_id, progress, message]);
                             }
                         }
-                        return;
                     }
-                    "failed" => {
-                        let error = task
-                            .get("error")
-                            .cloned()
-                            .unwrap_or_else(|| json!({"message":"AI 任务失败"}));
-                        mark_failed_value(&state, &root, &local_id, &error);
-                        return;
-                    }
-                    "cancelled" => {
-                        if let Ok(connection) =
-                            open_project_database(&root.join("database/project.db"))
-                        {
-                            update_task(&connection, &local_id, "cancelled", 0.0, "任务已取消");
-                        }
-                        return;
-                    }
-                    _ => {
-                        let progress = task.get("progress").and_then(Value::as_f64).unwrap_or(5.0);
-                        let message = value_string(&task, "message");
-                        if let Ok(connection) =
-                            open_project_database(&root.join("database/project.db"))
-                        {
-                            let _ = connection.execute("UPDATE generation_tasks SET status='running',progress=?2,prompt=CASE WHEN ?3='' THEN prompt ELSE ?3 END WHERE id=?1", params![local_id, progress, message]);
-                        }
-                    }
-                },
+                }
                 Err(error) => {
                     mark_failed(&state, &project_id, &local_id, error.to_string());
                     return;
@@ -1036,6 +1084,35 @@ pub fn list_tasks(
         }
     }
     Ok(tasks)
+}
+
+pub fn get_task_logs(state: &AppState, project_id: &str, task_id: &str) -> CoreResult<Value> {
+    let connection = project_connection(state, project_id)?;
+    let exists: Option<String> = connection
+        .query_row(
+            "SELECT id FROM generation_tasks WHERE id=?1 AND project_id=?2",
+            params![task_id, project_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if exists.is_none() {
+        return Err(CoreError::NotFound);
+    }
+    let mut statement = connection.prepare(
+        "SELECT id,task_id,level,message,metadata_json,created_at FROM task_logs WHERE task_id=?1 ORDER BY created_at,rowid",
+    )?;
+    let rows = statement.query_map(params![task_id], |row| {
+        let metadata: String = row.get(4)?;
+        Ok(json!({
+            "id": row.get::<_, String>(0)?,
+            "task_id": row.get::<_, String>(1)?,
+            "level": row.get::<_, String>(2)?,
+            "message": row.get::<_, String>(3)?,
+            "metadata": serde_json::from_str::<Value>(&metadata).unwrap_or_else(|_| json!({})),
+            "created_at": row.get::<_, String>(5)?
+        }))
+    })?;
+    Ok(Value::Array(rows.filter_map(Result::ok).collect()))
 }
 
 pub async fn cancel_task(state: &AppState, project_id: &str, task_id: &str) -> CoreResult<Value> {

@@ -5,7 +5,7 @@ import re
 from pathlib import Path
 
 from .errors import ServiceError
-from .protocol import new_id
+from .protocol import new_id, terminate_process
 from .schemas import RenderRequest
 
 
@@ -107,20 +107,26 @@ async def render_movie(request: RenderRequest, ffmpeg: str, progress) -> dict:
 
     stderr_task = asyncio.create_task(drain_stderr())
     assert process.stdout is not None
-    while True:
-        line = await process.stdout.readline()
-        if not line:
-            break
-        text = line.decode("utf-8", errors="replace").strip()
-        if text.startswith("out_time_us="):
-            try:
-                seconds = int(text.split("=", 1)[1]) / 1_000_000
-                maybe = progress(min(97, seconds / max(total, 0.1) * 100), "rendering", f"正在渲染 {seconds:05.1f}s / {total:05.1f}s")
-                if asyncio.iscoroutine(maybe):
-                    await maybe
-            except ValueError:
-                pass
-    stderr = await stderr_task
+    try:
+        while True:
+            line = await process.stdout.readline()
+            if not line:
+                break
+            text = line.decode("utf-8", errors="replace").strip()
+            if text.startswith("out_time_us="):
+                try:
+                    seconds = int(text.split("=", 1)[1]) / 1_000_000
+                    maybe = progress(min(97, seconds / max(total, 0.1) * 100), "rendering", f"正在渲染 {seconds:05.1f}s / {total:05.1f}s")
+                    if asyncio.iscoroutine(maybe):
+                        await maybe
+                except ValueError:
+                    pass
+        stderr = await stderr_task
+    except BaseException:
+        await terminate_process(process)
+        stderr_task.cancel()
+        await asyncio.gather(stderr_task, return_exceptions=True)
+        raise
     code = await process.wait()
     if code != 0 or not output.is_file():
         raise ServiceError("MODEL_UNAVAILABLE", stderr.decode("utf-8", errors="replace")[-1000:] or "渲染失败", 500)

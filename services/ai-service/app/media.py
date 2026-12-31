@@ -11,6 +11,7 @@ from pathlib import Path
 import numpy as np
 
 from .errors import ServiceError
+from .protocol import new_id, terminate_process
 from .schemas import (
     AnalyzeOptions,
     BeatEvent,
@@ -19,8 +20,6 @@ from .schemas import (
     MusicAnalysis,
     SongSection,
 )
-from .protocol import new_id
-
 
 _LRC_TIME = re.compile(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]")
 _LRC_METADATA = re.compile(r"^\[[a-zA-Z]{1,16}:.*\]$")
@@ -89,9 +88,11 @@ async def _run_process(*args: str, timeout: int = 180) -> tuple[bytes, bytes]:
         raise ServiceError("MODEL_UNAVAILABLE", f"找不到媒体程序：{args[0]}", 503) from exc
     try:
         stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
+    except asyncio.CancelledError:
+        await terminate_process(process)
+        raise
     except TimeoutError as exc:
-        process.kill()
-        await process.wait()
+        await terminate_process(process)
         raise ServiceError("MODEL_TIMEOUT", "媒体处理超时", 504) from exc
     if process.returncode != 0:
         raise ServiceError("FILE_INVALID", stderr.decode("utf-8", errors="replace")[-800:], 422)

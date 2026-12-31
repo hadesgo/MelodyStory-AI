@@ -5,6 +5,7 @@ import {
   projectDetailSchema,
   projectSchema,
   taskSchema,
+  taskLogSchema,
   timelineSchema,
   type MusicAnalysis,
   type ImpactRegenerateResult,
@@ -16,6 +17,7 @@ import {
   type Shot,
   type Story,
   type Task,
+  type TaskLog,
   type Timeline,
   type VisualBible,
 } from "@melodystory/shared-types";
@@ -25,6 +27,7 @@ import { desktopInvoke } from "./client";
 
 const projectListSchema = z.array(projectSchema);
 const taskListSchema = z.array(taskSchema);
+const taskLogListSchema = z.array(taskLogSchema);
 const assetListSchema = z.array(assetSchema);
 
 export interface ProjectCreateInput {
@@ -88,6 +91,7 @@ export const api = {
   tasks: {
     async list(projectId?: string): Promise<Task[]> { return taskListSchema.parse(await desktopInvoke("task_list", { project_id: projectId ?? null, status: null, task_type: null })); },
     async get(projectId: string, taskId: string): Promise<Task> { return taskSchema.parse(await desktopInvoke("task_get", { project_id: projectId, task_id: taskId })); },
+    async logs(projectId: string, taskId: string): Promise<TaskLog[]> { return taskLogListSchema.parse(await desktopInvoke("task_logs", { project_id: projectId, task_id: taskId })); },
     async cancel(projectId: string, taskId: string): Promise<Task> { return taskSchema.parse(await desktopInvoke("task_cancel", { project_id: projectId, task_id: taskId })); },
     async retry(projectId: string, taskId: string): Promise<{ task_id: string; status: string }> { return desktopInvoke("task_retry", { project_id: projectId, task_id: taskId }); },
   },

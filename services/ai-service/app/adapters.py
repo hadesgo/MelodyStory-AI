@@ -13,7 +13,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from .errors import ServiceError
-from .protocol import new_id
+from .protocol import new_id, terminate_process
 from .schemas import GenerateImageRequest, GenerateVideoRequest
 
 
@@ -139,7 +139,11 @@ async def create_procedural_video(request: GenerateVideoRequest, project_dir: Pa
     vf = f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},zoompan=z='min(zoom+0.0007,1.06)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={width}x{height}:fps={request.fps},format=yuv420p"
     command = [ffmpeg, "-y", "-v", "error", "-loop", "1", "-i", str(source), "-t", str(request.duration), "-vf", vf, "-r", str(request.fps), "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-an", "-movflags", "+faststart", str(output)]
     process = await asyncio.create_subprocess_exec(*command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-    _, stderr = await process.communicate()
+    try:
+        _, stderr = await process.communicate()
+    except asyncio.CancelledError:
+        await terminate_process(process)
+        raise
     if process.returncode != 0 or not output.exists():
         raise ServiceError("MODEL_UNAVAILABLE", stderr.decode("utf-8", errors="replace")[-800:] or "FFmpeg 无法合成视频", 500)
     return {"id": new_id(), "shot_id": request.shot_id, "asset_type": "video", "relative_path": relative.as_posix(), "mime_type": "video/mp4", "file_size": output.stat().st_size, "width": width, "height": height, "duration": request.duration, "fps": request.fps, "provider": "local-procedural", "model_id": request.model_id, "prompt": request.prompt}

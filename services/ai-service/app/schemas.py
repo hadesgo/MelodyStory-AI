@@ -338,6 +338,15 @@ class RenderRequest(StrictModel):
     output_name: str = "mv-1080p.mp4"
 
 
+class TaskLogView(StrictModel):
+    id: str
+    level: str
+    message: str
+    stage: str = ""
+    progress: float = 0
+    created_at: str
+
+
 class TaskView(StrictModel):
     id: str
     project_id: str | None = None
@@ -349,6 +358,8 @@ class TaskView(StrictModel):
     result: Any | None = None
     error: dict[str, Any] | None = None
     retry_count: int = 0
+    timeout_seconds: float = 1800.0
+    logs: list[TaskLogView] = Field(default_factory=list)
     created_at: str
     started_at: str | None = None
     finished_at: str | None = None

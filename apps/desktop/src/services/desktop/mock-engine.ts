@@ -1,4 +1,4 @@
-import type { ApiEnvelope, Asset, ImpactNode, ImpactRegenerateResult, ImpactReport, ImpactSourceType, MusicAnalysis, Project, ProjectDetail, Shot, Task, Timeline, TimelineTrack } from "@melodystory/shared-types";
+import type { ApiEnvelope, Asset, ImpactNode, ImpactRegenerateResult, ImpactReport, ImpactSourceType, MusicAnalysis, Project, ProjectDetail, Shot, Task, TaskLog, Timeline, TimelineTrack } from "@melodystory/shared-types";
 
 const STORAGE_KEY = "melodystory.browser-preview.v5";
 const now = () => new Date().toISOString();
@@ -256,6 +256,15 @@ export async function mockInvoke<T>(command: string, rawArgs: Record<string, unk
       }
       case "task_list": return ok((projectId ? detail?.tasks ?? [] : Object.values(state.projects).flatMap((item) => item.tasks)).map((task) => ({ ...task, project_id: task.project_id || projectId })));
       case "task_get": { const task = (projectId ? state.projects[projectId]?.tasks : Object.values(state.projects).flatMap((item) => item.tasks))?.find((item) => item.id === args.task_id); return task ? ok(task) : failure("TASK_NOT_FOUND", "任务不存在"); }
+      case "task_logs": {
+        const task = detail?.tasks.find((item) => item.id === args.task_id); if (!task) return failure("TASK_NOT_FOUND", "任务不存在");
+        const logs: TaskLog[] = [{ id: `${task.id}-queued`, task_id: task.id, level: "info", message: "任务已创建并持久化", metadata: { source: "desktop" }, created_at: task.created_at }];
+        if (task.started_at) logs.push({ id: `${task.id}-started`, task_id: task.id, level: "info", message: "任务开始执行", metadata: { source: "ai_service" }, created_at: task.started_at });
+        if (task.status === "completed") logs.push({ id: `${task.id}-completed`, task_id: task.id, level: "info", message: "任务完成，结果已写入项目", metadata: { source: "desktop" }, created_at: task.finished_at ?? task.created_at });
+        if (task.status === "failed") logs.push({ id: `${task.id}-failed`, task_id: task.id, level: "error", message: task.error?.message ?? "任务失败", metadata: { code: task.error?.code ?? "INTERNAL_ERROR" }, created_at: task.finished_at ?? task.created_at });
+        if (task.status === "cancelled") logs.push({ id: `${task.id}-cancelled`, task_id: task.id, level: "info", message: "任务已取消", metadata: { source: "desktop" }, created_at: task.finished_at ?? task.created_at });
+        return ok(logs);
+      }
       case "task_cancel": { const task = detail?.tasks.find((item) => item.id === args.task_id); if (!task) return failure("TASK_NOT_FOUND", "任务不存在"); task.status = "cancelled"; task.finished_at = now(); saveState(state); return ok(task); }
       case "task_retry": { const task = detail?.tasks.find((item) => item.id === args.task_id); if (!detail || !task) return failure("TASK_NOT_FOUND", "任务不存在"); const next: MockTask = { ...(task as unknown as MockTask), id: `mock-task-${crypto.randomUUID().slice(0, 8)}`, status: "queued", progress: 0, error: null, retry_count: task.retry_count + 1, created_at: now(), output_assets: [] }; detail.tasks.unshift(next as unknown as Task); saveState(state); setTimeout(() => { next.status = "completed"; next.progress = 100; next.finished_at = now(); saveState(state); }, 500); return ok({ task_id: next.id, status: "queued" }); }
       case "model_list": return ok([{ id: "local-procedural-v1", name: "离线概念帧与运镜引擎", provider: "MelodyStory", model_type: "image", deployment_type: "local", status: "available", enabled: true, capabilities: { max_resolution: "2048×2048", supports_seed: true, description: "离线程序化概念帧适配器，用于无模型环境下验证完整创作链路。" } }, { id: "local-procedural-v1-video", name: "本地关键帧动画", provider: "MelodyStory", model_type: "video", deployment_type: "local", status: "available", enabled: true, capabilities: { max_resolution: "1920×1080", max_duration: 30, supports_reference_images: true, description: "使用 FFmpeg 将关键帧合成为可剪辑镜头。" } }]);

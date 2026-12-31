@@ -93,7 +93,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        tasks = TaskManager(settings.state_dir, settings.max_workers)
+        tasks = TaskManager(
+            settings.state_dir,
+            settings.max_workers,
+            settings.task_timeout_seconds,
+        )
         tasks.on_change = hub.publish
         app.state.tasks = tasks
         yield

@@ -28,7 +28,7 @@
 .local-note span { font-size: 8px; color: var(--muted); }
 .local-note > i { width: 5px; height: 5px; border-radius: 50%; background: var(--teal); }
 .version { display: block; margin-top: 10px; color: var(--faint); text-align: center; font: 7.5px var(--mono); letter-spacing: .04em; }
-.workspace-center { min-width: 0; height: 100%; display: grid; grid-template-rows: 55px minmax(0, 1fr) auto; background: var(--bg); }
+.workspace-center { min-width: 0; min-height: 0; height: 100%; display: grid; grid-template-rows: 55px minmax(0, 1fr) auto; overflow: hidden; background: var(--bg); }
 .topbar { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 0 18px 0 22px; background: var(--surface-glass); border-bottom: 1px solid var(--line); backdrop-filter: blur(16px); z-index: 4; }
 .topbar-title { display: flex; align-items: center; gap: 9px; min-width: 0; font-size: 11px; }
 .topbar-project { color: var(--muted); }
@@ -53,6 +53,8 @@
 .task-table-head { height: 27px; color: var(--faint); font: 8px var(--mono); text-transform: uppercase; letter-spacing: .08em; background: var(--surface-soft); }
 .task-row { min-height: 47px; border-bottom: 1px solid var(--line); font-size: 9.5px; color: var(--muted); }
 .task-name { display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--text); }
+.task-log-toggle { border: 0; padding: 0; background: transparent; text-align: left; cursor: pointer; }
+.task-log-toggle:hover strong { color: var(--accent); }
 .task-name > div { display: grid; min-width: 0; }
 .task-name strong { font-size: 10px; }
 .task-name small { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 8.5px; }
@@ -62,6 +64,29 @@
 .task-state.state-failed { color: var(--coral); background: var(--coral-soft); }
 .task-progress-cell { display: flex; align-items: center; gap: 7px; }
 .task-progress-cell .progress-bar { flex: 1; }
+.task-entry.is-open { background: linear-gradient(180deg, var(--surface-soft), transparent); }
+.task-log-panel { margin: 0 17px 9px 48px; padding: 10px 11px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-2); }
+.task-log-head, .task-log-head > span { display: flex; align-items: center; gap: 6px; }
+.task-log-head { justify-content: space-between; color: var(--muted); }
+.task-log-head strong { color: var(--text-soft); font-size: 9px; }
+.task-log-head code { padding: 2px 5px; border-radius: 4px; background: var(--surface-3); color: var(--faint); font: 7.5px var(--mono); }
+.task-log-head > button { display: grid; place-items: center; width: 23px; height: 23px; border: 0; border-radius: 5px; background: transparent; color: var(--muted); }
+.task-log-head > button:hover { color: var(--text); background: var(--surface-3); }
+.task-log-error { display: flex; align-items: baseline; gap: 8px; margin-top: 8px; padding: 7px 8px; border: 1px solid rgba(224,101,77,.24); border-radius: 6px; background: var(--coral-soft); color: var(--coral); font-size: 8.5px; }
+.task-log-error strong { flex: 0 0 auto; font: 700 7.5px var(--mono); }
+.task-log-list { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 1px; }
+.task-log-list li { display: grid; grid-template-columns: 58px 8px minmax(0, 1fr) auto; align-items: center; gap: 6px; min-height: 25px; padding: 3px 5px; border-radius: 5px; font-size: 8.5px; }
+.task-log-list li:hover { background: var(--surface-soft); }
+.task-log-list time { color: var(--faint); font: 7.5px var(--mono); }
+.task-log-list li > i { width: 5px; height: 5px; border-radius: 50%; background: var(--blue); }
+.task-log-list li p { color: var(--text-soft); line-height: 1.5; }
+.task-log-list li > span { color: var(--muted); font-size: 7px; }
+.task-log-list li.level-error > i { background: var(--coral); }
+.task-log-list li.level-error p, .task-log-list li.level-error > span { color: var(--coral); }
+.task-log-list li.level-warning > i { background: var(--accent); }
+.task-log-list li.level-warning > span { color: var(--accent); }
+.task-log-empty { padding: 13px 5px 4px; color: var(--muted); font-size: 8.5px; }
+.task-log-empty.is-error { color: var(--coral); }
 .dock-empty { padding: 28px; text-align: center; color: var(--muted); }
 .shell-splash { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 11px; background: var(--bg); color: var(--muted); }
 .shell-splash h2 { color: var(--text); }

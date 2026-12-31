@@ -404,6 +404,15 @@ pub fn task_get(
 }
 
 #[tauri::command(rename_all = "snake_case")]
+pub fn task_logs(
+    state: State<'_, AppState>,
+    project_id: String,
+    task_id: String,
+) -> ApiResponse<Value> {
+    envelope(workflow::get_task_logs(&state, &project_id, &task_id))
+}
+
+#[tauri::command(rename_all = "snake_case")]
 pub async fn task_cancel(
     state: State<'_, AppState>,
     project_id: String,

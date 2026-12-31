@@ -53,6 +53,7 @@ pub fn run() {
             commands::impact_regenerate,
             commands::task_list,
             commands::task_get,
+            commands::task_logs,
             commands::task_cancel,
             commands::task_retry,
             commands::model_list,
@@ -223,6 +224,50 @@ mod tests {
             "tracks": [{"track_type": "subtitle", "muted": true, "clips": clips}]
         });
         assert!(workflow::render_subtitle_payload(&muted).is_empty());
+    }
+
+    #[test]
+    fn remote_task_logs_are_synced_idempotently_and_read_in_order() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let state = test_state(directory.path());
+        let project = services::create_project(
+            &state,
+            ProjectCreateInput {
+                name: "任务日志".into(),
+                description: None,
+                project_path: None,
+                settings: ProjectSettings::default(),
+            },
+        )
+        .expect("create project");
+        let connection = services::project_connection(&state, &project.id).expect("connection");
+        connection
+            .execute(
+                "INSERT INTO generation_tasks(id,project_id,task_type,status,created_at) VALUES('local-task',?1,'image_generation','running','2026-12-31T00:00:00Z')",
+                rusqlite::params![project.id],
+            )
+            .expect("insert task");
+        let remote = serde_json::json!({
+            "logs": [
+                {"id": "remote-log-1", "level": "info", "message": "开始构图", "stage": "composing", "progress": 20, "created_at": "2026-12-31T00:00:01Z"},
+                {"id": "remote-log-2", "level": "warning", "message": "等待写入", "stage": "saving", "progress": 80, "created_at": "2026-12-31T00:00:02Z"},
+                {"id": "", "level": "info", "message": "忽略无效日志"},
+                {"id": "remote-log-empty", "level": "info", "message": ""}
+            ]
+        });
+        workflow::sync_remote_logs(&connection, "local-task", &remote);
+        workflow::sync_remote_logs(&connection, "local-task", &remote);
+        drop(connection);
+
+        let reopened = test_state(directory.path());
+        let logs = workflow::get_task_logs(&reopened, &project.id, "local-task").expect("logs");
+        let entries = logs.as_array().expect("log array");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["message"], "开始构图");
+        assert_eq!(entries[0]["metadata"]["source"], "ai_service");
+        assert_eq!(entries[0]["metadata"]["progress"], 20.0);
+        assert_eq!(entries[1]["level"], "warning");
+        assert!(workflow::get_task_logs(&reopened, &project.id, "missing").is_err());
     }
 
     #[test]

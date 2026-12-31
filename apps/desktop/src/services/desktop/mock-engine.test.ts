@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 
-import type { ProjectDetail } from "@melodystory/shared-types";
+import { taskLogSchema, type ProjectDetail } from "@melodystory/shared-types";
 
-import { computeMockImpactReport } from "./mock-engine";
+import { computeMockImpactReport, mockInvoke } from "./mock-engine";
 
 const stamp = "2026-12-31T00:00:00.000Z";
 const fixture = {
@@ -47,5 +47,14 @@ describe("browser dependency impact preview", () => {
 
   it("rejects an unsupported source the same way as the desktop contract", () => {
     expect(() => computeMockImpactReport(fixture, "story_event", "missing")).toThrow("故事事件不存在");
+  });
+
+  it("returns ordered, schema-valid execution logs for a task", async () => {
+    const response = await mockInvoke<unknown>("task_logs", { project_id: "project-echo-station", task_id: "task-demo-analysis" });
+    expect(response.success).toBe(true);
+    const logs = taskLogSchema.array().parse(response.data);
+    expect(logs.length).toBeGreaterThanOrEqual(2);
+    expect(logs[0]).toMatchObject({ task_id: "task-demo-analysis", level: "info", message: "任务已创建并持久化" });
+    expect(logs.at(-1)?.message).toBe("任务完成，结果已写入项目");
   });
 });

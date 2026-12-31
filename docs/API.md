@@ -122,6 +122,8 @@ Model Adapters
 | TASK_NOT_FOUND | 任务不存在 |
 | TASK_CONFLICT | 任务状态冲突 |
 | TASK_CANCELLED | 任务已取消 |
+| TASK_TIMEOUT | 任务执行超过配置时限，已终止并释放媒体子进程 |
+| TASK_INTERRUPTED | 服务关闭或重启中断了未完成任务，可重新创建或重试 |
 | MODEL_UNAVAILABLE | 模型不可用 |
 | MODEL_TIMEOUT | 模型调用超时 |
 | RESOURCE_INSUFFICIENT | 资源不足 |
@@ -205,6 +207,7 @@ interface ProjectSettings {
 |---|---|
 | task_create | 创建任务 |
 | task_get | 查询任务 |
+| task_logs | 查询项目数据库中的执行日志 |
 | task_list | 查询任务列表 |
 | task_cancel | 取消任务 |
 | task_retry | 重试任务 |
@@ -546,6 +549,8 @@ interface ProjectSettings {
 ### GET /tasks/{task_id}
 
 获取任务状态。
+
+任务响应包含 `timeout_seconds` 与按时间顺序排列的 `logs`。每条日志提供稳定 `id`、`level`、`message`、`stage`、`progress` 和 UTC `created_at`；桌面端同步时按日志 `id` 幂等写入项目数据库。
 
 ### POST /tasks/{task_id}/cancel
 

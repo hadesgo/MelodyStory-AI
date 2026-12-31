@@ -111,6 +111,29 @@ def test_task_failure_is_structured_and_retryable(tmp_path):
         response = client.post("/api/v1/projects/p/music/analyze", headers=HEADERS, json={"project_id": "p", "audio_asset_id": "missing", "audio_path": str(tmp_path / "nope.wav")}).json()
         failed = wait_for_task(client, response["data"]["task_id"])
         assert failed["status"] == "failed" and failed["error"]["code"] == "FILE_NOT_FOUND"
+        assert failed["timeout_seconds"] == 1800
+        assert any(entry["level"] == "error" and "FILE_NOT_FOUND" in entry["message"] for entry in failed["logs"])
         retried = client.post(f"/api/v1/tasks/{failed['id']}/retry", headers=HEADERS).json()["data"]
         assert retried["id"] != failed["id"] and retried["retry_count"] == 1
         assert wait_for_task(client, retried["id"])["status"] == "failed"
+
+
+def test_task_timeout_is_reported_through_the_http_api(tmp_path, audio_fixture):
+    project_audio = tmp_path / "source" / "audio" / audio_fixture.name
+    project_audio.parent.mkdir(parents=True)
+    shutil.copyfile(audio_fixture, project_audio)
+    app = create_app(Settings("test-session", tmp_path / "state", "ffmpeg", "ffprobe", 1, 0.01))
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/v1/projects/project-timeout/music/analyze",
+            headers=HEADERS,
+            json={"project_id": "project-timeout", "audio_asset_id": "audio-1", "audio_path": str(project_audio)},
+        ).json()
+        timed_out = wait_for_task(client, response["data"]["task_id"])
+        assert timed_out["status"] == "failed"
+        assert timed_out["stage"] == "timeout"
+        assert timed_out["error"]["code"] == "TASK_TIMEOUT"
+        assert timed_out["error"]["details"]["timeout_seconds"] == pytest.approx(0.01)
+        assert timed_out["logs"][-1]["level"] == "error"
+        fetched = client.get(f"/api/v1/tasks/{timed_out['id']}", headers=HEADERS).json()["data"]
+        assert fetched["logs"][-1]["message"] == timed_out["message"]

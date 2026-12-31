@@ -14,7 +14,7 @@
 - **结构化创作引擎**：生成带人物、情节事件、冲突、转折、高潮、结局和音乐映射的故事；从故事建立色彩、光影、摄影、材质、角色、场景与道具规范；把叙事事件映射为带时间、景别、运镜、提示词和连续性约束的分镜。
 - **审核、锁定与版本**：故事、视觉规范和分镜有明确审核状态；故事、视觉规范、镜头与时间轴的修改会保留旧快照；锁定内容不能被普通编辑覆盖。
 - **依赖影响预演与增量重生成**：按角色、场景、故事事件、镜头等真实引用 ID 追踪视觉规范、分镜、镜头、历史素材、时间轴与成片的受影响范围；可在总览页只选择未锁定镜头，批量重生成关键帧或视频。锁定镜头会明确标为保留并跳过。
-- **持久化异步任务**：长时间工作由 Python 异步执行、进度可查询与取消；Rust 负责提交、轮询、取消、重试和把结果写回项目数据库。任务与错误在服务重启后仍有记录。
+- **持久化异步任务**：长时间工作由 Python 异步执行、进度可查询与取消；Rust 负责提交、轮询、取消、重试和把结果写回项目数据库。任务支持可配置超时、稳定错误码与结构化执行日志，日志会同步到项目数据库并可在任务坞展开查看；任务与错误在服务重启后仍有记录。
 - **可用的离线生成闭环**：内置 `local-procedural-v1` 图像与视频适配器。它使用 Pillow 生成程序化概念帧，用 FFmpeg 生成缓慢推近的 H.264 镜头。它用于在无 API Key、无模型权重时验证完整链路，画面不代表真实生成模型的质量。
 - **多轨自动剪辑与成片渲染**：按镜头时间建立画面、原曲两条轨道，并从音乐分析结果生成独立的歌词字幕轨；支持画面指针拖动、左右边缘裁剪、拍点吸附、播放头分割、逐条编辑字幕文本与起止时间、隐藏字幕轨、撤销/重做、保存新版本。裁剪和分割会同步素材源时间，FFmpeg 将图片或视频片段、原曲和字幕轨生成的 UTF-8 软字幕渲染为 H.264 + AAC 的 MP4，空镜头使用占位画面且不会丢失。
 - **数据完整性**：生成素材登记类型、相对路径、大小与 SHA-256；备份为 `.melodystory` ZIP 容器，恢复时校验清单、数据库和路径；删除项目采用磁盘归档。
@@ -196,6 +196,7 @@ uv run uvicorn app.main:app --host 127.0.0.1 --port 8765
 | `MELODYSTORY_STATE_DIR` | `.runtime` | 服务任务缓存与状态目录；不存项目主数据 |
 | `MELODYSTORY_FFMPEG` / `MELODYSTORY_FFPROBE` | `ffmpeg` / `ffprobe` | 媒体程序路径 |
 | `MELODYSTORY_MAX_WORKERS` | `2` | 异步任务并发上限 |
+| `MELODYSTORY_TASK_TIMEOUT_SECONDS` | `1800` | 单个 Python 后台任务的执行上限；超时后取消任务并终止其媒体子进程 |
 | `MELODYSTORY_AI_PORT` | `8765` | `melodystory-ai` 入口端口；桌面自动启动时会显式传端口 |
 
 ## 桌面命令与 HTTP 接口
@@ -206,7 +207,8 @@ Tauri 命令返回统一信封 `{ success, request_id, data, error }`，命令�
 - 素材与分析：`audio_import`、`lyrics_import`、`lyrics_get`、`analysis_start`、`asset_path`。
 - 创作：`story_generate/update/approve`、`visual_generate`、`visual_bible_update/approve`、`storyboard_generate/approve`、`shot_update`。
 - 增量更新：`impact_analyze`、`impact_regenerate`。
-- 生成：`shot_image_generate`、`shot_video_generate`、`task_list/get/cancel/retry`。
+- 生成：`shot_image_generate`、`shot_video_generate`。
+- 任务：`task_list/get/logs/cancel/retry`。
 - 剪辑：`timeline_auto_build/get/save`、`export_create`。
 - 系统：`model_list`、`system_resources`、`service_status`。
 
@@ -218,11 +220,11 @@ Python 服务统一前缀 `/api/v1`，提供健康/资源、音乐分析、故�
 
 | 检查 | 结果 | 覆盖重点 |
 |---|---|---|
-| `uv run --offline pytest` | **7 passed** | 合成 120 BPM 音频分析、LRC/SRT/纯文本、非零源时间裁剪渲染、鉴权与 Schema、失败任务重试、完整音乐→故事→视觉→分镜→图片→视频→MP4 渲染 |
-| `cargo test --offline` | **8 passed** | 数据目录约定、项目创建、SQLite/目录持久化、重启后打开、歌词恢复、ZIP 备份、归档、恢复、歌词字幕生成与字幕轨导出载荷、TS↔Rust 嵌套命令参数契约、依赖影响引用与锁定保护 |
-| Vitest | **12 passed** | 解锁/锁定时移动裁剪、左右裁剪与源时间同步、唯一 ID 拆分、单轨邻接边界、字幕编辑区间、拍点吸附、时间码取整、浏览器 mock 的依赖影响范围与锁定保护 |
+| `uv run --offline pytest` | **12 passed** | 合成 120 BPM 音频分析、LRC/SRT/纯文本、非零源时间裁剪渲染、鉴权与 Schema、失败任务重试、任务超时与子进程清理、持久化日志、完整音乐→故事→视觉→分镜→图片→视频→MP4 渲染 |
+| `cargo test --offline` | **9 passed** | 数据目录约定、项目创建、SQLite/目录持久化、重启后打开、歌词恢复、ZIP 备份、归档、恢复、歌词字幕生成与字幕轨导出载荷、TS↔Rust 嵌套命令参数契约、依赖影响引用与锁定保护、远端日志幂等同步 |
+| Vitest | **13 passed** | 解锁/锁定时移动裁剪、左右裁剪与源时间同步、唯一 ID 拆分、单轨邻接边界、字幕编辑区间、拍点吸附、时间码取整、浏览器 mock 的依赖影响范围、锁定保护与任务日志契约 |
 | `tsc -b` / Vite build | **通过** | React/TypeScript 严格模式、SCSS 与生产打包 |
-| 浏览器人工冒烟 | **通过** | 总览、音乐、故事、视觉、分镜、生成、剪辑页面；批量关键帧状态和模拟成片渲染；依赖影响按角色收窄、锁定镜头排除，以及关键帧/视频选择性重生成任务入队 |
+| 浏览器人工冒烟 | **通过** | 总览、音乐、故事、视觉、分镜、生成、剪辑页面；批量关键帧状态和模拟成片渲染；依赖影响按角色收窄、锁定镜头排除，以及关键帧/视频选择性重生成任务入队；任务坞可展开查看日志并在窄屏保持无横向溢出 |
 | 真实桌面启动冒烟 | **通过** | `cargo run` 启动 Tauri/WebView2 窗口，Rust 自动拉起隐藏的 Python 3.13 Uvicorn 子进程，健康检查返回 `healthy` |
 
 Python 测试中有一条来自上游 Starlette TestClient 的 `httpx` 弃用提示，不影响运行结果。测试会真实调用 FFmpeg 生成小尺寸视频和渲染短 MP4；不需要 FFmpeg 以外的模型或 API Key。

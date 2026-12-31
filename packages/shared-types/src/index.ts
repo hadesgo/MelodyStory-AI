@@ -39,6 +39,14 @@ export const taskSchema = z.object({
   finished_at: z.string().nullable().optional(),
   result: z.unknown().optional(),
 }).passthrough();
+export const taskLogSchema = z.object({
+  id: z.string(),
+  task_id: z.string(),
+  level: z.enum(["debug", "info", "warning", "error"]).catch("info"),
+  message: z.string(),
+  metadata: z.record(z.string(), z.unknown()).default({}),
+  created_at: z.string(),
+});
 
 export const beatSchema = z.object({ timestamp: z.number(), beat_index: z.number(), bar_index: z.number(), strength: z.number(), event_type: z.string() });
 export const sectionSchema = z.object({ id: z.string(), section_type: z.string(), label: z.string().default(""), start_time: z.number(), end_time: z.number(), confidence: z.number(), order_index: z.number(), energy: z.number() });
@@ -102,6 +110,7 @@ export type Timeline = z.infer<typeof timelineSchema>;
 export type TimelineTrack = z.infer<typeof timelineTrackSchema>;
 export type TimelineClip = z.infer<typeof timelineClipSchema>;
 export type Task = z.infer<typeof taskSchema>;
+export type TaskLog = z.infer<typeof taskLogSchema>;
 export type ImpactSourceType = z.infer<typeof impactSourceTypeSchema>;
 export type ImpactNodeType = z.infer<typeof impactNodeTypeSchema>;
 export type ImpactNode = z.infer<typeof impactNodeSchema>;

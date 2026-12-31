@@ -10,6 +10,7 @@ export const queryClient = new QueryClient({
 export const queryKeys = {
   projects: ["projects"] as const,
   project: (projectId: string) => ["project", projectId] as const,
+  taskLogs: (projectId: string, taskId: string) => ["task-logs", projectId, taskId] as const,
   models: ["models"] as const,
   resources: ["resources"] as const,
   service: ["service-status"] as const,
