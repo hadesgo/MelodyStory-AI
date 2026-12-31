@@ -97,6 +97,24 @@ export const impactRegenerateResultSchema = z.object({
   skipped: z.array(z.object({ shot_id: z.string(), reason: z.string() })),
 });
 
+export const versionEntityTypeSchema = z.enum(["story", "visual_bible", "shot", "timeline"]);
+export const projectVersionSchema = z.object({
+  id: z.string(),
+  entity_type: versionEntityTypeSchema,
+  entity_id: z.string(),
+  version: z.number().int().positive(),
+  change_summary: z.string(),
+  snapshot: z.record(z.string(), z.unknown()),
+  created_at: z.string(),
+});
+export const versionRestoreResultSchema = z.object({
+  entity_type: versionEntityTypeSchema,
+  entity_id: z.string(),
+  version: z.number().int().positive(),
+  restored_from: z.string(),
+  entity: z.record(z.string(), z.unknown()),
+});
+
 export const projectDetailSchema = z.object({ project: projectSchema, analysis: analysisSchema.nullable().default(null), story: storySchema.nullable().default(null), visual_bible: visualBibleSchema.nullable().default(null), storyboard: storyboardSchema.nullable().default(null), shots: z.array(shotSchema).default([]), timeline: timelineSchema.nullable().default(null), assets: z.array(assetSchema).default([]), tasks: z.array(taskSchema).default([]), lyrics_text: z.string().nullable().optional() });
 
 export type Project = z.infer<typeof projectSchema>;
@@ -119,6 +137,9 @@ export type ImpactNode = z.infer<typeof impactNodeSchema>;
 export type ImpactReport = z.infer<typeof impactReportSchema>;
 export type ImpactRegenerateTarget = z.infer<typeof impactRegenerateTargetSchema>;
 export type ImpactRegenerateResult = z.infer<typeof impactRegenerateResultSchema>;
+export type VersionEntityType = z.infer<typeof versionEntityTypeSchema>;
+export type ProjectVersion = z.infer<typeof projectVersionSchema>;
+export type VersionRestoreResult = z.infer<typeof versionRestoreResultSchema>;
 
 export type WorkspaceSection = "overview" | "music" | "story" | "visual" | "storyboard" | "generation" | "edit" | "models" | "settings";
 export interface ApiEnvelope<T> { success: boolean; request_id: string; data: T | null; error: { code: string; message: string; details?: Record<string, unknown> } | null }

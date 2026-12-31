@@ -8,6 +8,8 @@ import {
   taskSchema,
   taskLogSchema,
   timelineSchema,
+  versionRestoreResultSchema,
+  projectVersionSchema,
   type MusicAnalysis,
   type ImpactRegenerateResult,
   type ImpactRegenerateTarget,
@@ -21,6 +23,9 @@ import {
   type Task,
   type TaskLog,
   type Timeline,
+  type VersionEntityType,
+  type VersionRestoreResult,
+  type ProjectVersion,
   type VisualBible,
 } from "@melodystory/shared-types";
 import { z } from "zod";
@@ -30,6 +35,7 @@ import { desktopInvoke } from "./client";
 const projectListSchema = z.array(projectSchema);
 const taskListSchema = z.array(taskSchema);
 const taskLogListSchema = z.array(taskLogSchema);
+const versionListSchema = z.array(projectVersionSchema);
 const assetListSchema = z.array(assetSchema);
 
 export interface ProjectCreateInput {
@@ -87,6 +93,10 @@ export const api = {
     async regenerate(projectId: string, sourceType: ImpactSourceType, sourceId: string | undefined, shotIds: string[], target: ImpactRegenerateTarget, options: { width?: number; height?: number; seed?: number } = {}): Promise<ImpactRegenerateResult> {
       return impactRegenerateResultSchema.parse(await desktopInvoke("impact_regenerate", { project_id: projectId, source_type: sourceType, source_id: sourceId ?? null, shot_ids: shotIds, target, width: options.width ?? null, height: options.height ?? null, seed: options.seed ?? null }));
     },
+  },
+  versions: {
+    async list(projectId: string, entityType?: VersionEntityType): Promise<ProjectVersion[]> { return versionListSchema.parse(await desktopInvoke("version_list", { project_id: projectId, entity_type: entityType ?? null })); },
+    async restore(projectId: string, versionId: string): Promise<VersionRestoreResult> { return versionRestoreResultSchema.parse(await desktopInvoke("version_restore", { project_id: projectId, version_id: versionId })); },
   },
   export: {
     async create(projectId: string, options: { width?: number; height?: number; fps?: number; outputName?: string } = {}) { return desktopInvoke<{ task_id: string; status: string }>("export_create", { project_id: projectId, options: { width: options.width ?? null, height: options.height ?? null, fps: options.fps ?? null, outputName: options.outputName ?? null } }); },

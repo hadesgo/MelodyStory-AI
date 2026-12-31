@@ -1,6 +1,6 @@
-import type { ApiEnvelope, Asset, ImpactNode, ImpactRegenerateResult, ImpactReport, ImpactSourceType, MusicAnalysis, Project, ProjectDetail, Shot, Task, TaskLog, Timeline, TimelineTrack } from "@melodystory/shared-types";
+import type { ApiEnvelope, Asset, ImpactNode, ImpactRegenerateResult, ImpactReport, ImpactSourceType, MusicAnalysis, Project, ProjectDetail, ProjectVersion, Shot, Task, TaskLog, Timeline, TimelineTrack, VersionEntityType } from "@melodystory/shared-types";
 
-const STORAGE_KEY = "melodystory.browser-preview.v5";
+const STORAGE_KEY = "melodystory.browser-preview.v6";
 const now = () => new Date().toISOString();
 const clone = <T,>(value: T): T => structuredClone(value);
 const success = <T,>(data: T): ApiEnvelope<T> => ({ success: true, request_id: crypto.randomUUID(), data, error: null });
@@ -53,18 +53,33 @@ function buildSeed(): ProjectDetail {
   return detail;
 }
 
-interface MockState { projects: Record<string, ProjectDetail> }
+interface MockState { projects: Record<string, ProjectDetail>; versions: Record<string, ProjectVersion[]> }
 type MockTask = Omit<Task, "output_assets" | "result"> & { output_assets: Array<{ id: string }>; result?: unknown };
 let sharedState: MockState | null = null;
 
 function loadState(): MockState {
   if (sharedState) return sharedState;
   try { const saved = localStorage.getItem(STORAGE_KEY); if (saved) { sharedState = JSON.parse(saved) as MockState; return sharedState; } } catch { /* preview remains usable without storage */ }
-  const seed = { projects: { "project-echo-station": buildSeed() } };
+  const detail = buildSeed();
+  const priorStory = clone(detail.story!); priorStory.title = "回声车站 · 初稿"; priorStory.version = 1; priorStory.status = "draft"; priorStory.is_locked = false; priorStory.logline = "一只旧怀表把林夏带回记忆中的旧站，她必须在歌声结束前找到告别的答案。";
+  const priorBible = clone(detail.visual_bible!); priorBible.art_style.primary = "watercolor"; priorBible.art_style.secondary = "cinematic"; priorBible.version = 1; priorBible.status = "draft"; priorBible.is_locked = false; priorBible.global_prompt = "watercolor memory film, soft paper texture, muted amber practical light, consistent character silhouettes";
+  const seed: MockState = { projects: { "project-echo-station": detail }, versions: { "project-echo-station": [
+    { id: "version-seed-story", entity_type: "story", entity_id: detail.story!.id, version: 1, change_summary: "初稿故事提案", snapshot: priorStory as unknown as Record<string, unknown>, created_at: "2026-12-29T08:00:00.000Z" },
+    { id: "version-seed-bible", entity_type: "visual_bible", entity_id: detail.visual_bible!.id, version: 1, change_summary: "水彩方向视觉草案", snapshot: priorBible as unknown as Record<string, unknown>, created_at: "2026-12-29T09:00:00.000Z" },
+  ] } };
   saveState(seed);
   return seed;
 }
 function saveState(state: MockState) { sharedState = state; try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch { /* ignore quota in private preview */ } }
+
+function recordMockVersion(state: MockState, projectId: string, entityType: VersionEntityType, entityId: string, version: number, snapshot: unknown, summary: string) {
+  const entry: ProjectVersion = { id: `version-${crypto.randomUUID().slice(0, 8)}`, entity_type: entityType, entity_id: entityId, version, change_summary: summary, snapshot: clone(snapshot) as Record<string, unknown>, created_at: now() };
+  state.versions[projectId] = [entry, ...(state.versions[projectId] ?? [])];
+}
+
+function currentMockVersionIds(detail: ProjectDetail): Set<string> {
+  return new Set([detail.story?.id, detail.visual_bible?.id, detail.timeline?.id, ...detail.shots.map((shot) => shot.id)].filter((value): value is string => Boolean(value)));
+}
 
 function enqueue(state: MockState, projectId: string, taskType: string, shotId: string | null, work: (detail: ProjectDetail) => Promise<{ result?: unknown; outputs?: Array<{ id: string }> }> | { result?: unknown; outputs?: Array<{ id: string }> }, delay = 650) {
   const detail = state.projects[projectId]; if (!detail) throw new Error("项目不存在");
@@ -201,10 +216,39 @@ export async function mockInvoke<T>(command: string, rawArgs: Record<string, unk
       case "project_open": if (!detail) return failure("PROJECT_NOT_FOUND", "项目不存在"); return ok(clone(detail));
       case "project_create": {
         const input = args.input as { name: string; description?: string; settings: { aspectRatio: string; width: number; height: number; fps: number; visualStyle?: string } }; const id = `project-${crypto.randomUUID().slice(0, 8)}`; const stamp = now(); const project: Project = { id, name: input.name, description: input.description ?? "", status: "active", current_stage: "music", settings: input.settings, schema_version: 1, created_at: stamp, updated_at: stamp };
-        state.projects[id] = { project, analysis: null, story: null, visual_bible: null, storyboard: null, shots: [], timeline: null, assets: [], tasks: [], lyrics_text: null }; saveState(state); return ok(project);
+        state.projects[id] = { project, analysis: null, story: null, visual_bible: null, storyboard: null, shots: [], timeline: null, assets: [], tasks: [], lyrics_text: null }; state.versions[id] = []; saveState(state); return ok(project);
       }
       case "project_update": { if (!detail) return failure("PROJECT_NOT_FOUND", "项目不存在"); detail.project = { ...detail.project, ...(args.input as Partial<Project>), updated_at: now() }; saveState(state); return ok(detail.project); }
-      case "project_delete": delete state.projects[projectId]; saveState(state); return ok({ archived_to: "browser-preview://archive" });
+      case "project_delete": delete state.projects[projectId]; delete state.versions[projectId]; saveState(state); return ok({ archived_to: "browser-preview://archive" });
+      case "version_list": {
+        if (!detail) return failure("PROJECT_NOT_FOUND", "项目不存在");
+        const filter = typeof args.entity_type === "string" && args.entity_type ? args.entity_type : null;
+        if (filter && !["story", "visual_bible", "shot", "timeline"].includes(filter)) return failure("INVALID_REQUEST", "不支持的历史版本类型");
+        const currentIds = currentMockVersionIds(detail);
+        return ok((state.versions[projectId] ?? []).filter((version) => (version.entity_type !== "shot" || currentIds.has(version.entity_id)) && (!filter || version.entity_type === filter)).map((version) => clone(version)));
+      }
+      case "version_restore": {
+        if (!detail) return failure("PROJECT_NOT_FOUND", "项目不存在");
+        const target = (state.versions[projectId] ?? []).find((version) => version.id === args.version_id); if (!target) return failure("FILE_NOT_FOUND", "历史版本不存在");
+        const snapshot = clone(target.snapshot); let currentId = target.entity_id; let nextVersion = target.version + 1; let restored: Record<string, unknown>;
+        if (target.entity_type === "story") {
+          const current = detail.story; if (!current) return failure("FILE_NOT_FOUND", "当前故事不存在"); if (current.is_locked) return failure("TASK_CONFLICT", "故事已锁定，请先解锁");
+          recordMockVersion(state, projectId, "story", current.id, current.version, current, "恢复历史版本前自动保存当前故事"); nextVersion = current.version + 1; currentId = current.id;
+          restored = { ...(snapshot as unknown as NonNullable<ProjectDetail["story"]>), id: current.id, version: nextVersion, status: "draft", is_locked: false } as unknown as Record<string, unknown>; detail.story = restored as unknown as NonNullable<ProjectDetail["story"]>;
+        } else if (target.entity_type === "visual_bible") {
+          const current = detail.visual_bible; if (!current) return failure("FILE_NOT_FOUND", "当前视觉规范不存在"); if (current.is_locked) return failure("TASK_CONFLICT", "视觉规范已锁定，请先解锁");
+          recordMockVersion(state, projectId, "visual_bible", current.id, current.version, current, "恢复历史版本前自动保存当前视觉规范"); nextVersion = current.version + 1; currentId = current.id;
+          restored = { ...(snapshot as unknown as NonNullable<ProjectDetail["visual_bible"]>), id: current.id, version: nextVersion, status: "draft", is_locked: false } as unknown as Record<string, unknown>; detail.visual_bible = restored as unknown as NonNullable<ProjectDetail["visual_bible"]>;
+        } else if (target.entity_type === "shot") {
+          const current = detail.shots.find((shot) => shot.id === target.entity_id); if (!current) return failure("FILE_NOT_FOUND", "当前镜头不存在"); if (current.is_locked) return failure("TASK_CONFLICT", "镜头已锁定，请先解锁");
+          const historyVersion = (state.versions[projectId] ?? []).filter((entry) => entry.entity_type === "shot" && entry.entity_id === current.id).length + 1; recordMockVersion(state, projectId, "shot", current.id, historyVersion, current, "恢复历史版本前自动保存当前镜头"); nextVersion = historyVersion + 1;
+          restored = { ...(snapshot as unknown as Shot), id: current.id, status: "draft", is_locked: false } as unknown as Record<string, unknown>; detail.shots[detail.shots.findIndex((shot) => shot.id === current.id)] = restored as unknown as Shot;
+        } else if (target.entity_type === "timeline") {
+          const current = detail.timeline; if (!current) return failure("FILE_NOT_FOUND", "当前时间轴不存在"); recordMockVersion(state, projectId, "timeline", current.id, current.version, current, "恢复历史版本前自动保存当前时间轴"); nextVersion = current.version + 1; currentId = current.id;
+          restored = { ...(snapshot as unknown as Timeline), id: current.id, project_id: detail.project.id, version: nextVersion, status: "draft" } as unknown as Record<string, unknown>; detail.timeline = restored as unknown as Timeline;
+        } else return failure("INVALID_REQUEST", "该历史版本类型暂不支持恢复");
+        detail.project.updated_at = now(); saveState(state); return ok({ entity_type: target.entity_type, entity_id: currentId, version: nextVersion, restored_from: target.id, entity: restored });
+      }
       case "project_backup": return ok({ backup_path: `${projectId}.melodystory` });
       case "project_restore": return failure("INVALID_REQUEST", "浏览器预览不执行文件恢复，请使用桌面版");
       case "audio_import": { if (!detail) return failure("PROJECT_NOT_FOUND", "项目不存在"); const asset: Asset = { id: `audio-${crypto.randomUUID().slice(0, 8)}`, asset_type: "audio", relative_path: `source/audio/${String(args.source_path).split(/[\\/]/).pop()}`, mime_type: "audio/wav", file_size: 0, created_at: now(), metadata: { preview: true } }; detail.assets.unshift(asset); detail.project.current_stage = "music"; saveState(state); return ok({ ...asset, audio_source_id: asset.id, original_name: "示例音频" }); }
@@ -218,7 +262,7 @@ export async function mockInvoke<T>(command: string, rawArgs: Record<string, unk
         if (!mime) return failure("FILE_INVALID", "参考图片仅支持 PNG、JPG 或 WebP");
         const key = entityType === "character" ? "character_bibles" : "location_bibles"; const entries = detail.visual_bible[key] as Array<Record<string, unknown>>; const entry = entries.find((item) => item.id === args.entity_id); if (!entry) return failure("FILE_NOT_FOUND", "视觉规范中没有这个对象");
         const asset: Asset = { id: `asset-ref-${crypto.randomUUID().slice(0, 8)}`, asset_type: "image", relative_path: `mock://references/${entityType}/${String(args.entity_id)}.${extension}`, mime_type: mime, file_size: 0, checksum: crypto.randomUUID(), metadata: { role: `${entityType}_reference`, entity_type: entityType, entity_id: args.entity_id, original_name: source.split(/[\\/]/).pop(), preview: true }, created_at: now() };
-        detail.assets.unshift(asset); entry.reference_asset_id = asset.id; detail.visual_bible.version += 1; detail.visual_bible.status = "draft"; detail.project.updated_at = now(); saveState(state);
+        recordMockVersion(state, projectId, "visual_bible", detail.visual_bible.id, detail.visual_bible.version, detail.visual_bible, String(args.summary ?? "导入参考资产")); detail.assets.unshift(asset); entry.reference_asset_id = asset.id; detail.visual_bible.version += 1; detail.visual_bible.status = "draft"; detail.project.updated_at = now(); saveState(state);
         return ok({ ...asset, visual_bible_version: detail.visual_bible.version });
       }
       case "analysis_start": {
@@ -226,19 +270,19 @@ export async function mockInvoke<T>(command: string, rawArgs: Record<string, unk
         return ok(enqueue(state, projectId, "music_analysis", null, (current) => { current.analysis = buildAnalysis(current.assets.find((asset) => asset.asset_type === "audio")!.id); current.project.current_stage = "story"; return { result: current.analysis }; }));
       }
       case "story_generate": { if (!detail?.analysis) return failure("INVALID_REQUEST", "缺少音乐分析"); return ok(enqueue(state, projectId, "story_generation", null, (current) => { const next = clone(buildSeed().story!); next.id = `story-${crypto.randomUUID().slice(0, 8)}`; next.analysis_id = current.analysis!.id; next.status = "draft"; next.is_locked = false; next.version = 1; current.story = next; current.project.current_stage = "story"; return { result: next }; })); }
-      case "story_update": { const current = detail?.story; if (!current) return failure("INVALID_REQUEST", "缺少故事"); const patch = args.patch as Record<string, unknown>; if (current.is_locked && Object.keys(patch).some((key) => key !== "is_locked")) return failure("TASK_CONFLICT", "故事已锁定，请先解锁"); Object.assign(current, patch); current.version += 1; current.status = current.is_locked ? "approved" : "draft"; saveState(state); return ok(current); }
-      case "story_approve": { if (!detail?.story) return failure("INVALID_REQUEST", "缺少故事"); detail.story.status = "approved"; detail.story.is_locked = true; saveState(state); return ok(detail.story); }
+      case "story_update": { const current = detail?.story; if (!detail || !current) return failure("INVALID_REQUEST", "缺少故事"); const patch = args.patch as Record<string, unknown>; if (current.is_locked && Object.keys(patch).some((key) => key !== "is_locked")) return failure("TASK_CONFLICT", "故事已锁定，请先解锁"); recordMockVersion(state, projectId, "story", current.id, current.version, current, String(args.summary ?? "手动修改故事")); Object.assign(current, patch); current.version += 1; current.status = current.is_locked ? "approved" : "draft"; saveState(state); return ok(current); }
+      case "story_approve": { if (!detail?.story) return failure("INVALID_REQUEST", "缺少故事"); recordMockVersion(state, projectId, "story", detail.story.id, detail.story.version, detail.story, String(args.comment ?? "确认并锁定故事")); detail.story.status = "approved"; detail.story.is_locked = true; detail.story.version += 1; saveState(state); return ok(detail.story); }
       case "visual_generate": { if (!detail?.story) return failure("INVALID_REQUEST", "缺少故事"); return ok(enqueue(state, projectId, "visual_bible_generation", null, (current) => { const next = clone(buildSeed().visual_bible!); const previous = current.visual_bible; const refs = new Map([...(previous?.character_bibles ?? []), ...(previous?.location_bibles ?? [])].map((entry) => [String(entry.id), entry.reference_asset_id]).filter((entry): entry is [string, string] => typeof entry[1] === "string")); next.character_bibles = next.character_bibles.map((entry) => refs.has(String(entry.id)) ? { ...entry, reference_asset_id: refs.get(String(entry.id)) } : entry); next.location_bibles = next.location_bibles.map((entry) => refs.has(String(entry.id)) ? { ...entry, reference_asset_id: refs.get(String(entry.id)) } : entry); next.id = `bible-${crypto.randomUUID().slice(0, 8)}`; next.story_id = current.story!.id; next.status = "draft"; next.is_locked = false; next.version = (previous?.version ?? 0) + 1; current.visual_bible = next; current.project.current_stage = "visual"; return { result: next }; })); }
-      case "visual_bible_update": { const current = detail?.visual_bible; if (!current) return failure("INVALID_REQUEST", "缺少视觉规范"); const patch = args.patch as Record<string, unknown>; if (current.is_locked && Object.keys(patch).some((key) => key !== "is_locked")) return failure("TASK_CONFLICT", "视觉规范已锁定"); Object.assign(current, patch); current.version += 1; current.status = current.is_locked ? "approved" : "draft"; saveState(state); return ok(current); }
-      case "visual_bible_approve": { if (!detail?.visual_bible) return failure("INVALID_REQUEST", "缺少视觉规范"); detail.visual_bible.status = "approved"; detail.visual_bible.is_locked = true; saveState(state); return ok(detail.visual_bible); }
+      case "visual_bible_update": { const current = detail?.visual_bible; if (!detail || !current) return failure("INVALID_REQUEST", "缺少视觉规范"); const patch = args.patch as Record<string, unknown>; if (current.is_locked && Object.keys(patch).some((key) => key !== "is_locked")) return failure("TASK_CONFLICT", "视觉规范已锁定"); recordMockVersion(state, projectId, "visual_bible", current.id, current.version, current, String(args.summary ?? "手动修改视觉规范")); Object.assign(current, patch); current.version += 1; current.status = current.is_locked ? "approved" : "draft"; saveState(state); return ok(current); }
+      case "visual_bible_approve": { if (!detail?.visual_bible) return failure("INVALID_REQUEST", "缺少视觉规范"); recordMockVersion(state, projectId, "visual_bible", detail.visual_bible.id, detail.visual_bible.version, detail.visual_bible, String(args.comment ?? "确认并锁定视觉规范")); detail.visual_bible.status = "approved"; detail.visual_bible.is_locked = true; detail.visual_bible.version += 1; saveState(state); return ok(detail.visual_bible); }
       case "storyboard_generate": { if (!detail?.story || !detail.visual_bible) return failure("INVALID_REQUEST", "请先完成故事与视觉规范"); return ok(enqueue(state, projectId, "storyboard_generation", null, (current) => { const id = `board-${crypto.randomUUID().slice(0, 8)}`; const shots = buildShots(id); current.storyboard = { id, story_id: current.story!.id, visual_bible_id: current.visual_bible!.id, version: 1, title: `《${current.story!.title}》视觉分镜`, shots, status: "draft", is_locked: false, settings: { target_shot_count: shots.length, shot_density: "balanced", music_driven: true } }; current.shots = shots; current.project.current_stage = "storyboard"; return { result: current.storyboard }; })); }
       case "storyboard_approve": if (!detail?.storyboard) return failure("INVALID_REQUEST", "缺少分镜"); detail.storyboard.status = "approved"; detail.storyboard.is_locked = true; saveState(state); return ok({});
-      case "shot_update": { const shot = detail?.shots.find((item) => item.id === args.shot_id); if (!detail || !shot) return failure("FILE_NOT_FOUND", "镜头不存在"); const patch = args.patch as Partial<Shot>; if (shot.is_locked && Object.keys(patch).some((key) => key !== "is_locked")) return failure("TASK_CONFLICT", "镜头已锁定"); Object.assign(shot, patch); shot.status = shot.is_locked ? "approved" : "edited"; saveState(state); return ok(shot); }
+      case "shot_update": { const shot = detail?.shots.find((item) => item.id === args.shot_id); if (!detail || !shot) return failure("FILE_NOT_FOUND", "镜头不存在"); const patch = args.patch as Partial<Shot>; if (shot.is_locked && Object.keys(patch).some((key) => key !== "is_locked")) return failure("TASK_CONFLICT", "镜头已锁定"); recordMockVersion(state, projectId, "shot", shot.id, (state.versions[projectId] ?? []).filter((entry) => entry.entity_type === "shot" && entry.entity_id === shot.id).length + 1, shot, String(args.summary ?? "手动修改镜头")); Object.assign(shot, patch); shot.status = shot.is_locked ? "approved" : "edited"; saveState(state); return ok(shot); }
       case "shot_image_generate": { const shot = detail?.shots.find((item) => item.id === args.shot_id); if (!detail || !shot) return failure("FILE_NOT_FOUND", "镜头不存在"); return ok(queueMockImage(state, detail, shot, String(args.prompt ?? ""), Number(args.width ?? 1280), Number(args.height ?? 720), Number(args.seed ?? 42))); }
       case "shot_video_generate": { const shot = detail?.shots.find((item) => item.id === args.shot_id); if (!detail || !shot) return failure("FILE_NOT_FOUND", "镜头不存在"); if (!activeAsset(detail, shot.id, "keyframe")) return failure("INVALID_REQUEST", "请先为该镜头生成关键帧"); return ok(queueMockVideo(state, detail, shot, String(args.prompt ?? ""))); }
       case "timeline_auto_build": { if (!detail?.shots.length) return failure("INVALID_REQUEST", "分镜为空，无法自动剪辑"); const timeline = buildTimeline(detail); detail.timeline = timeline; detail.project.current_stage = "edit"; saveState(state); return ok(timeline); }
       case "timeline_get": if (!detail?.timeline) return failure("FILE_NOT_FOUND", "尚未生成时间轴"); return ok(detail.timeline);
-      case "timeline_save": { if (!detail) return failure("PROJECT_NOT_FOUND", "项目不存在"); const timeline = args.timeline as Timeline; timeline.version = (detail.timeline?.version ?? 0) + 1; timeline.status = "draft"; detail.timeline = clone(timeline); saveState(state); return ok(timeline); }
+      case "timeline_save": { if (!detail?.timeline) return failure("FILE_NOT_FOUND", "尚未生成时间轴"); const timeline = args.timeline as Timeline; recordMockVersion(state, projectId, "timeline", detail.timeline.id, detail.timeline.version, detail.timeline, "手动调整时间轴"); timeline.id = detail.timeline.id; timeline.version = detail.timeline.version + 1; timeline.status = "draft"; detail.timeline = clone(timeline); saveState(state); return ok(timeline); }
       case "export_create": { if (!detail) return failure("PROJECT_NOT_FOUND", "项目不存在"); if (!detail.timeline) detail.timeline = buildTimeline(detail); return ok(enqueue(state, projectId, "final_render", null, (current) => { const asset: Asset = { id: `render-${crypto.randomUUID().slice(0, 8)}`, asset_type: "video", relative_path: "renders/echo-station-1080p.mp4", mime_type: "video/mp4", file_size: 84_122_960, checksum: crypto.randomUUID(), width: 1920, height: 1080, duration: 218, metadata: { render: true }, created_at: now() }; current.assets.unshift(asset); if (current.timeline) current.timeline.status = "rendered"; return { result: { ...asset, subtitle_path: "renders/echo-station-1080p.srt", video_codec: "h264", audio_codec: "aac" }, outputs: [{ id: asset.id }] }; }, 1200)); }
       case "impact_analyze": {
         if (!detail) return failure("PROJECT_NOT_FOUND", "项目不存在");

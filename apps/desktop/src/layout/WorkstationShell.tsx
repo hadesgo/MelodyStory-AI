@@ -1,12 +1,12 @@
 import { useEffect, useState } from "react";
 import { NavLink, Outlet, useNavigate, useParams } from "react-router-dom";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AudioLines, BookOpenText, Boxes, ChevronDown, ChevronLeft, ChevronRight, Clapperboard, CloudOff,
-  Film, FolderOpen, Layers3, Menu, Moon, Palette, PanelRightClose, PanelRightOpen, RefreshCw,
+  Film, FolderOpen, History, Layers3, Menu, Moon, Palette, PanelRightClose, PanelRightOpen, RefreshCw,
   Scissors, ScrollText, Settings2, Sparkles, Sun, WandSparkles, Waves, X,
 } from "lucide-react";
-import type { WorkspaceSection } from "@melodystory/shared-types";
+import type { ProjectVersion, VersionEntityType, WorkspaceSection } from "@melodystory/shared-types";
 
 import { api } from "../services/desktop/api";
 import { useProject, useServiceStatus } from "../hooks/use-project";
@@ -36,12 +36,18 @@ export function WorkstationShell() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [logTaskId, setLogTaskId] = useState<string | null>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyFilter, setHistoryFilter] = useState<"all" | VersionEntityType>("all");
+  const [historyConfirmId, setHistoryConfirmId] = useState<string | null>(null);
+  const [historyMessage, setHistoryMessage] = useState<string | null>(null);
   const logTask = detail?.tasks.find((task) => task.id === logTaskId);
   const taskLogs = useQuery({ queryKey: queryKeys.taskLogs(projectId, logTaskId ?? ""), queryFn: () => api.tasks.logs(projectId, logTaskId!), enabled: Boolean(logTask), refetchInterval: logTask && (logTask.status === "queued" || logTask.status === "running") ? 700 : false });
+  const versionHistory = useQuery({ queryKey: queryKeys.versions(projectId), queryFn: () => api.versions.list(projectId), enabled: historyOpen });
+  const restoreVersion = useMutation({ mutationFn: (versionId: string) => api.versions.restore(projectId, versionId), onSuccess: (result) => { setHistoryMessage(`已恢复为第 ${result.version} 版草稿，恢复前的状态也已保存为历史版本。`); setHistoryConfirmId(null); void queryClient.invalidateQueries({ queryKey: queryKeys.project(projectId) }); void queryClient.invalidateQueries({ queryKey: queryKeys.versions(projectId) }); }, onError: (error) => { setHistoryConfirmId(null); setHistoryMessage(error.message); } });
   const { theme, toggleTheme, sidebarCollapsed, toggleSidebar, inspectorOpen, toggleInspector, taskDockExpanded, toggleTaskDock } = useUiStore();
 
   useEffect(() => { document.documentElement.dataset.theme = theme; }, [theme]);
-  useEffect(() => { setLogTaskId(null); }, [projectId]);
+  useEffect(() => { setLogTaskId(null); setHistoryOpen(false); setHistoryFilter("all"); setHistoryConfirmId(null); setHistoryMessage(null); }, [projectId]);
   useEffect(() => { if (section && !sections.some((item) => item.id === section)) navigate(`/projects/${projectId}/overview`, { replace: true }); }, [navigate, projectId, section]);
 
   if (isLoading) return <div className="shell-splash"><img className="brand-mark large" src={brandIcon} alt="" /><p>正在打开创作工程</p><div className="splash-line"><span /></div></div>;
@@ -51,6 +57,7 @@ export function WorkstationShell() {
   const latestTask = activeTasks[0] ?? detail.tasks[0];
   const context = { projectId, detail };
   const groups = [{ id: "create", label: "创作" }, { id: "produce", label: "制作" }, { id: "system", label: "系统" }] as const;
+  const visibleVersions = (versionHistory.data ?? []).filter((version) => historyFilter === "all" || version.entity_type === historyFilter);
 
   return (
     <div className={`workstation ${sidebarCollapsed ? "sidebar-collapsed" : ""} ${inspectorOpen ? "" : "inspector-closed"}`}>
@@ -74,6 +81,7 @@ export function WorkstationShell() {
           <div className="topbar-title"><button className="icon-button mobile-menu" onClick={toggleSidebar}><Menu size={17} /></button><span className="topbar-project">{detail.project.name}</span><span className="crumb-divider">/</span><strong>{sections.find((item) => item.id === section)?.label ?? "创作总览"}</strong></div>
           <div className="topbar-actions">
             <span className={`service-pill ${service.data?.status === "healthy" ? "online" : "offline"}`} title={service.data?.message}><i />{service.data?.status === "healthy" ? "本地 AI 服务在线" : "AI 服务离线"}</span>
+            <button className="icon-button" title="版本历史" aria-label="版本历史" onClick={() => setHistoryOpen(true)}><History size={16} /></button>
             <button className="icon-button" title="归档备份" onClick={async () => { const result = await api.projects.backup(projectId); window.alert(`项目备份已生成：\n${result.backup_path}`); }}><Layers3 size={16} /></button>
             <button className="icon-button" title="刷新项目" onClick={() => { void queryClient.invalidateQueries({ queryKey: queryKeys.project(projectId) }); }}><RefreshCw size={16} className={activeTasks.length ? "spin-slow" : ""} /></button>
             <button className="icon-button" title={theme === "dark" ? "切换浅色主题" : "切换深色主题"} onClick={toggleTheme}>{theme === "dark" ? <Sun size={16} /> : <Moon size={16} />}</button>
@@ -106,12 +114,33 @@ export function WorkstationShell() {
           </div>}
         </footer>
       </section>
+      {historyOpen && <div className="modal-backdrop">
+        <section className="modal-card version-history-dialog" role="dialog" aria-modal="true" aria-labelledby="version-history-title">
+          <button className="modal-close" title="关闭版本历史" onClick={() => { setHistoryOpen(false); setHistoryConfirmId(null); setHistoryMessage(null); }}><X size={18} /></button>
+          <span className="eyebrow"><History size={12} /> VERSION HISTORY</span><h2 id="version-history-title">版本历史</h2><p className="version-intro">恢复会创建新的草稿版本，并在恢复前保存当前状态。已锁定的故事、视觉规范或镜头需要先解锁；旧素材与历史快照不会删除。</p>
+          <div className="version-filters">{[{ id: "all", label: "全部" }, { id: "story", label: "故事" }, { id: "visual_bible", label: "视觉规范" }, { id: "shot", label: "镜头" }, { id: "timeline", label: "时间轴" }].map((item) => <button type="button" key={item.id} className={historyFilter === item.id ? "active" : ""} onClick={() => { setHistoryFilter(item.id as "all" | VersionEntityType); setHistoryConfirmId(null); }}>{item.label}</button>)}</div>
+          {historyMessage && <div className="inline-message version-message">{historyMessage}</div>}
+          {versionHistory.isLoading ? <div className="version-empty">正在读取版本快照…</div> : versionHistory.isError ? <div className="version-empty is-error">{versionHistory.error.message}</div> : visibleVersions.length === 0 ? <div className="version-empty"><History size={22} /><strong>还没有可恢复的历史快照</strong><span>编辑、审核、调整时间轴或导入参考资产后，旧状态会出现在这里。</span></div> : <div className="version-list">{visibleVersions.map((version) => <article className={`version-card ${historyConfirmId === version.id ? "is-confirming" : ""}`} key={version.id}><div className="version-card-head"><span className={`version-kind kind-${version.entity_type}`}>{versionEntityLabel(version.entity_type)}</span><strong>v{version.version}</strong><time>{formatDate(version.created_at)}</time></div><h3>{versionPreview(version)}</h3><p>{version.change_summary || "历史版本快照"}</p>{historyConfirmId === version.id ? <div className="version-confirm"><span>恢复此快照并创建一个未锁定的新版本？</span><div><button type="button" className="btn btn-ghost btn-small" onClick={() => setHistoryConfirmId(null)}>取消</button><button type="button" className="btn btn-primary btn-small" disabled={restoreVersion.isPending} onClick={() => restoreVersion.mutate(version.id)}>{restoreVersion.isPending ? "正在恢复…" : "确认恢复"}</button></div></div> : <div className="version-card-foot"><code>{version.entity_id.slice(0, 8)}</code><button type="button" className="text-button" onClick={() => { setHistoryConfirmId(version.id); setHistoryMessage(null); }}>恢复此版本</button></div>}</article>)}</div>}
+        </section>
+      </div>}
     </div>
   );
 }
 
 export function taskTypeLabel(type: string) {
   return ({ music_analysis: "音乐分析", story_generation: "故事提案", visual_bible_generation: "视觉圣经", storyboard_generation: "分镜设计", image_generation: "关键帧生成", video_generation: "视频生成", final_render: "成片渲染" } as Record<string, string>)[type] ?? type;
+}
+
+function versionEntityLabel(type: VersionEntityType) {
+  return ({ story: "故事", visual_bible: "视觉规范", shot: "镜头", timeline: "时间轴" } as Record<VersionEntityType, string>)[type];
+}
+
+function versionPreview(version: ProjectVersion) {
+  const snapshot = version.snapshot;
+  if (version.entity_type === "story") return String(snapshot.title ?? "未命名故事");
+  if (version.entity_type === "visual_bible") { const style = snapshot.art_style as Record<string, unknown> | undefined; return `视觉规范 · ${String(style?.primary ?? "未命名风格")}`; }
+  if (version.entity_type === "shot") return `${String(snapshot.shot_code ?? "镜头")} · ${String(snapshot.title ?? "未命名镜头")}`;
+  return String(snapshot.name ?? "未命名时间轴");
 }
 
 export function PageHeader({ eyebrow, title, description, actions }: { eyebrow: string; title: string; description?: string; actions?: React.ReactNode }) {

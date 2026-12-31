@@ -83,6 +83,28 @@ pub fn project_close(_project_id: String) -> ApiResponse<Value> {
 }
 
 #[tauri::command(rename_all = "snake_case")]
+pub fn version_list(
+    state: State<'_, AppState>,
+    project_id: String,
+    entity_type: Option<String>,
+) -> ApiResponse<Value> {
+    envelope(workflow::list_versions(
+        &state,
+        &project_id,
+        entity_type.as_deref(),
+    ))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn version_restore(
+    state: State<'_, AppState>,
+    project_id: String,
+    version_id: String,
+) -> ApiResponse<Value> {
+    envelope(workflow::restore_version(&state, &project_id, &version_id))
+}
+
+#[tauri::command(rename_all = "snake_case")]
 pub fn audio_import(
     state: State<'_, AppState>,
     project_id: String,

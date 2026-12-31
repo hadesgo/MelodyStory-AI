@@ -174,6 +174,7 @@ Node 26（固定为 26.15.1，见 .nvmrc）/ npm 11；Python 3.13 / uv；Rust st
 - 增量影响图由 Rust 从项目数据库中的显式 ID 引用计算，浏览器 mock 只用于同形演示。选择性重生成必须拒绝不属于本次影响范围的镜头、跳过锁定镜头，并保持历史素材不变；视频任务缺少主关键帧时应跳过并说明原因。
 - Python 任务超时必须返回 `TASK_TIMEOUT` 并取消实际工作协程，FFmpeg 等子进程要在取消路径终止；任务日志使用稳定 `id` 由 Rust `INSERT OR IGNORE` 同步，不能在轮询时重复追加。`tasks.json` 新字段必须为旧缓存提供默认值。
 - Visual Bible 参考图导入必须先验证 Visual Bible 未锁定并将文件复制到 `assets/references/{characters,locations}`；替换会创建新资产、递增规范版本并写入旧快照，不能覆盖旧文件。当前离线适配器不消费参考图，界面和文档不得把“已登记”表述为“已用于模型生成”。
+- 版本恢复必须先把当前状态写入 `project_versions`，再创建新的草稿版本；锁定实体需先解锁，恢复不能删除后续历史。时间轴恢复还要重建 `timeline_tracks/timeline_clips`，镜头恢复要同步角色与场景关联表，视觉规范恢复要同步参考图引用。
 
 ## 交付说明
 

@@ -27,6 +27,8 @@ pub fn run() {
             commands::project_update,
             commands::project_delete,
             commands::project_close,
+            commands::version_list,
+            commands::version_restore,
             commands::project_backup,
             commands::project_restore,
             commands::audio_import,
@@ -457,6 +459,220 @@ mod tests {
             regenerated_detail["visual_bible"]["location_bibles"][0]["reference_asset_id"],
             location["id"]
         );
+        let visual_versions = workflow::list_versions(&state, &project.id, Some("visual_bible"))
+            .expect("visual versions");
+        let regenerated_version = visual_versions
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|entry| entry["entity_id"] == "bible-ref-2")
+            .expect("regenerated visual snapshot");
+        let restored_visual = workflow::restore_version(
+            &state,
+            &project.id,
+            regenerated_version["id"]
+                .as_str()
+                .expect("visual version id"),
+        )
+        .expect("restore visual bible");
+        assert_eq!(restored_visual["version"], 5);
+        let restored_detail = workflow::get_project_detail(&state, &project.id).expect("detail");
+        assert_eq!(
+            restored_detail["visual_bible"]["character_bibles"][0]["reference_asset_id"],
+            imported["id"]
+        );
+        assert_eq!(
+            restored_detail["visual_bible"]["location_bibles"][0]["reference_asset_id"],
+            location["id"]
+        );
+    }
+
+    #[test]
+    fn version_history_restores_a_story_as_a_new_draft_and_requires_unlock() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let state = test_state(directory.path());
+        let project = services::create_project(
+            &state,
+            ProjectCreateInput {
+                name: "故事恢复".into(),
+                description: None,
+                project_path: None,
+                settings: ProjectSettings::default(),
+            },
+        )
+        .expect("create project");
+        let story = serde_json::json!({
+            "id": "story-restore", "analysis_id": "analysis-1", "version": 1, "title": "第一版",
+            "theme": "主题", "logline": "旧故事", "synopsis": "第一版梗概", "narrative_mode": "imagery_expansion", "narrative_style": "cinematic",
+            "characters": [], "events": [], "conflicts": [], "turning_points": [], "climax": {}, "ending": {}, "music_mapping": [], "status": "draft", "is_locked": false
+        });
+        let connection = services::project_connection(&state, &project.id).expect("connection");
+        connection
+            .execute(
+                "INSERT INTO stories(id,project_id,version,title,synopsis,theme,narrative_mode,story_json,status,is_locked,created_at,updated_at) VALUES('story-restore',?1,1,'第一版','第一版梗概','主题','imagery_expansion',?2,'draft',0,'2026-12-31T00:00:00Z','2026-12-31T00:00:00Z')",
+                rusqlite::params![project.id, story.to_string()],
+            )
+            .expect("insert story");
+        drop(connection);
+
+        workflow::update_story(
+            &state,
+            &project.id,
+            "story-restore",
+            serde_json::json!({"title": "第二版", "logline": "新故事"}),
+            "手动修改故事",
+        )
+        .expect("first edit");
+        workflow::approve_story(&state, &project.id, "story-restore", "确认").expect("approve");
+        let versions =
+            workflow::list_versions(&state, &project.id, Some("story")).expect("versions");
+        let original = versions
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|entry| entry["snapshot"]["title"] == "第一版")
+            .expect("original snapshot");
+        let original_id = original["id"].as_str().expect("snapshot id");
+        let locked = workflow::restore_version(&state, &project.id, original_id)
+            .expect_err("locked story cannot be replaced");
+        assert!(matches!(locked, crate::error::CoreError::Locked));
+
+        workflow::update_story(
+            &state,
+            &project.id,
+            "story-restore",
+            serde_json::json!({"is_locked": false}),
+            "解锁故事",
+        )
+        .expect("unlock");
+        let restored =
+            workflow::restore_version(&state, &project.id, original_id).expect("restore story");
+        assert_eq!(restored["entity"]["title"], "第一版");
+        assert_eq!(restored["entity"]["status"], "draft");
+        assert_eq!(restored["entity"]["is_locked"], false);
+        assert_eq!(restored["version"], 5);
+        let detail = workflow::get_project_detail(&state, &project.id).expect("detail");
+        assert_eq!(detail["story"]["title"], "第一版");
+        assert_eq!(detail["story"]["version"], 5);
+        let history = workflow::list_versions(&state, &project.id, Some("story"))
+            .expect("history after restore");
+        assert!(history.as_array().expect("history array").len() >= 4);
+        assert!(history
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|entry| entry["change_summary"] == "恢复历史版本前自动保存当前故事"));
+    }
+
+    #[test]
+    fn version_history_restores_shots_and_timeline_children() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let state = test_state(directory.path());
+        let project = services::create_project(
+            &state,
+            ProjectCreateInput {
+                name: "剪辑恢复".into(),
+                description: None,
+                project_path: None,
+                settings: ProjectSettings::default(),
+            },
+        )
+        .expect("create project");
+        let stamp = "2026-12-31T00:00:00.000Z";
+        let shot = serde_json::json!({
+            "id": "shot-r", "storyboard_id": "board-r", "shot_code": "S001", "title": "第一镜", "description": "", "story_event_id": "",
+            "start_time": 0, "end_time": 2, "shot_type": "narrative", "shot_size": "wide", "camera_angle": "eye_level", "camera_motion": "locked",
+            "action": "动作", "emotion": "平静", "visual_description": "", "image_prompt": "", "video_prompt": "", "generation_strategy": "image_to_video",
+            "characters": ["character-1"], "locations": ["location-1"], "continuity_constraints": [], "order_index": 0, "status": "draft", "is_locked": false
+        });
+        let old_timeline = serde_json::json!({
+            "id": "timeline-r", "project_id": project.id, "version": 1, "name": "旧时间轴", "duration": 2, "fps": 24, "width": 1920, "height": 1080, "status": "draft",
+            "tracks": [{"id": "track-old", "name": "旧画面", "track_type": "video", "muted": false, "locked": false, "clips": [{"id": "clip-old", "track_id": "track-old", "start_time": 0, "end_time": 2, "source_start": 0, "source_end": 2, "text": "旧片段", "locked": false}]}]
+        });
+        let connection = services::project_connection(&state, &project.id).expect("connection");
+        connection.execute("INSERT INTO storyboards(id,project_id,version,title,status,settings_json,storyboard_json,is_locked,created_at,updated_at) VALUES('board-r',?1,1,'分镜','draft','{}','{}',0,?2,?2)", rusqlite::params![project.id, stamp]).expect("insert storyboard");
+        connection.execute("INSERT INTO shots(id,storyboard_id,shot_code,title,description,start_time,end_time,shot_type,shot_size,camera_angle,camera_motion,action_json,emotion_json,visual_prompt,video_prompt,generation_strategy,order_index,status,is_locked,shot_json) VALUES('shot-r','board-r','S001','第一镜','',0,2,'narrative','wide','eye_level','locked','{}','{}','','','image_to_video',0,'draft',0,?1)", rusqlite::params![shot.to_string()]).expect("insert shot");
+        connection.execute("INSERT INTO timelines(id,project_id,version,name,duration,fps,width,height,timeline_json,status,created_at,updated_at) VALUES('timeline-r',?1,1,'旧时间轴',2,24,1920,1080,?2,'draft',?3,?3)", rusqlite::params![project.id, old_timeline.to_string(), stamp]).expect("insert timeline");
+        drop(connection);
+
+        workflow::update_shot(
+            &state,
+            &project.id,
+            "shot-r",
+            serde_json::json!({"title": "第二镜", "locations": []}),
+            "修改镜头",
+        )
+        .expect("update shot");
+        workflow::update_shot(
+            &state,
+            &project.id,
+            "shot-r",
+            serde_json::json!({"is_locked": true}),
+            "锁定镜头",
+        )
+        .expect("lock shot");
+        let shot_version =
+            workflow::list_versions(&state, &project.id, Some("shot")).expect("shot versions");
+        let original_shot = shot_version
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|entry| entry["snapshot"]["title"] == "第一镜")
+            .expect("original shot snapshot");
+        let original_shot_id = original_shot["id"].as_str().expect("version id");
+        assert!(matches!(
+            workflow::restore_version(&state, &project.id, original_shot_id),
+            Err(crate::error::CoreError::Locked)
+        ));
+        workflow::update_shot(
+            &state,
+            &project.id,
+            "shot-r",
+            serde_json::json!({"is_locked": false}),
+            "解锁镜头",
+        )
+        .expect("unlock shot");
+        let restored_shot =
+            workflow::restore_version(&state, &project.id, original_shot_id).expect("restore shot");
+        assert_eq!(restored_shot["entity"]["title"], "第一镜");
+        assert_eq!(restored_shot["entity"]["is_locked"], false);
+        let restored_detail = workflow::get_project_detail(&state, &project.id).expect("detail");
+        assert_eq!(restored_detail["shots"][0]["title"], "第一镜");
+        let connection = services::project_connection(&state, &project.id).expect("connection");
+        let location_count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM shot_locations WHERE shot_id='shot-r'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("location references");
+        assert_eq!(location_count, 1);
+        drop(connection);
+
+        let mut edited_timeline = old_timeline.clone();
+        edited_timeline["name"] = serde_json::json!("新时间轴");
+        edited_timeline["tracks"][0]["name"] = serde_json::json!("新画面");
+        edited_timeline["tracks"][0]["clips"][0]["id"] = serde_json::json!("clip-new");
+        workflow::save_timeline(&state, &project.id, edited_timeline).expect("save timeline");
+        let timeline_versions = workflow::list_versions(&state, &project.id, Some("timeline"))
+            .expect("timeline versions");
+        let original_timeline = timeline_versions
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|entry| entry["snapshot"]["name"] == "旧时间轴")
+            .expect("original timeline snapshot");
+        let original_timeline_id = original_timeline["id"]
+            .as_str()
+            .expect("timeline version id");
+        let restored_timeline =
+            workflow::restore_version(&state, &project.id, original_timeline_id)
+                .expect("restore timeline");
+        assert_eq!(restored_timeline["entity"]["name"], "旧时间轴");
+        assert_eq!(restored_timeline["version"], 3);
+        let current_timeline = workflow::get_timeline(&state, &project.id).expect("timeline");
+        assert_eq!(current_timeline["name"], "旧时间轴");
+        assert_eq!(current_timeline["tracks"][0]["clips"][0]["id"], "clip-old");
     }
 
     #[test]

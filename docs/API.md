@@ -151,6 +151,8 @@ React 不直接操作 SQLite，也不直接访问 Python 服务。
 | project_delete | project_id | 删除项目 |
 | project_backup | project_id | 备份项目 |
 | project_restore | backup_path | 恢复项目 |
+| version_list | project_id, entity_type? | 查询可恢复的故事、视觉规范、镜头与时间轴历史快照 |
+| version_restore | project_id, version_id | 将历史快照恢复为新草稿版本，并保存恢复前状态 |
 
 创建项目：
 

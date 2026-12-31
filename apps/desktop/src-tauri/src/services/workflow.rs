@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs::{self, File},
     io::{copy, Read},
     path::{Path, PathBuf},
@@ -1415,6 +1415,279 @@ fn record_version(
     Ok(())
 }
 
+const RESTORABLE_VERSION_TYPES: &[&str] = &["story", "visual_bible", "shot", "timeline"];
+
+fn validate_version_filter(entity_type: Option<&str>) -> CoreResult<Option<&str>> {
+    match entity_type.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) if !RESTORABLE_VERSION_TYPES.contains(&value) => Err(CoreError::Invalid(
+            format!("版本历史仅支持 story、visual_bible、shot、timeline，收到 {value}"),
+        )),
+        value => Ok(value),
+    }
+}
+
+fn current_board_shot_ids(
+    connection: &Connection,
+    project_id: &str,
+) -> CoreResult<HashSet<String>> {
+    let mut ids = HashSet::new();
+    let mut statement = connection.prepare("SELECT id FROM shots WHERE storyboard_id=(SELECT id FROM storyboards WHERE project_id=?1 ORDER BY version DESC LIMIT 1)")?;
+    for id in statement.query_map(params![project_id], |row| row.get::<_, String>(0))? {
+        ids.insert(id?);
+    }
+    Ok(ids)
+}
+
+pub fn list_versions(
+    state: &AppState,
+    project_id: &str,
+    entity_type: Option<&str>,
+) -> CoreResult<Value> {
+    let filter = validate_version_filter(entity_type)?;
+    let connection = project_connection(state, project_id)?;
+    let current_shot_ids = current_board_shot_ids(&connection, project_id)?;
+    let mut statement = connection.prepare("SELECT id,entity_type,entity_id,version,change_summary,snapshot_json,created_at FROM project_versions WHERE project_id=?1 ORDER BY created_at DESC,rowid DESC")?;
+    let mut versions = Vec::new();
+    for row in statement.query_map(params![project_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, String>(6)?,
+        ))
+    })? {
+        let (id, kind, entity_id, version, summary, raw, created_at) = row?;
+        let belongs_to_current = kind != "shot" || current_shot_ids.contains(&entity_id);
+        if !RESTORABLE_VERSION_TYPES.contains(&kind.as_str())
+            || !belongs_to_current
+            || filter.is_some_and(|value| value != kind)
+        {
+            continue;
+        }
+        let snapshot: Value = serde_json::from_str(&raw)?;
+        versions.push(json!({
+            "id": id,
+            "entity_type": kind,
+            "entity_id": entity_id,
+            "version": version,
+            "change_summary": summary,
+            "snapshot": snapshot,
+            "created_at": created_at
+        }));
+    }
+    Ok(Value::Array(versions))
+}
+
+/// Restore a historical snapshot by creating a new draft version. The state being replaced is
+/// recorded first, so restoration itself never destroys history.
+pub fn restore_version(state: &AppState, project_id: &str, version_id: &str) -> CoreResult<Value> {
+    let mut connection = project_connection(state, project_id)?;
+    let (entity_type, version_entity_id, raw_snapshot): (String, String, String) = connection
+        .query_row(
+            "SELECT entity_type,entity_id,snapshot_json FROM project_versions WHERE id=?1 AND project_id=?2",
+            params![version_id, project_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?
+        .ok_or(CoreError::NotFound)?;
+    let snapshot: Value = serde_json::from_str(&raw_snapshot)?;
+    if !snapshot.is_object() {
+        return Err(CoreError::Storage("历史版本快照不是有效对象".into()));
+    }
+    let now = utc_now();
+    let (current_id, next_version, restored) = match entity_type.as_str() {
+        "story" => {
+            let (current_id, current_version, raw, locked): (String, i64, String, bool) = connection
+                .query_row(
+                    "SELECT id,version,story_json,is_locked FROM stories WHERE project_id=?1 ORDER BY version DESC LIMIT 1",
+                    params![project_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get::<_, i64>(3)? != 0)),
+                )
+                .optional()?
+                .ok_or(CoreError::NotFound)?;
+            if locked {
+                return Err(CoreError::Locked);
+            }
+            let current: Value = serde_json::from_str(&raw)?;
+            let next_version = current_version + 1;
+            record_version(
+                &connection,
+                project_id,
+                "story",
+                &current_id,
+                current_version,
+                &current,
+                "恢复历史版本前自动保存当前故事",
+            )?;
+            let mut restored = snapshot;
+            restored["id"] = json!(current_id);
+            restored["version"] = json!(next_version);
+            restored["status"] = json!("draft");
+            restored["is_locked"] = json!(false);
+            connection.execute("UPDATE stories SET version=?2,title=?3,synopsis=?4,theme=?5,story_json=?6,status='draft',is_locked=0,updated_at=?7 WHERE id=?1", params![current_id, next_version, value_string(&restored,"title"), value_string(&restored,"synopsis"), value_string(&restored,"theme"), restored.to_string(), now])?;
+            (current_id, next_version, restored)
+        }
+        "visual_bible" => {
+            let (current_id, current_version, raw, locked): (String, i64, String, bool) = connection
+                .query_row(
+                    "SELECT id,version,bible_json,is_locked FROM visual_bibles WHERE project_id=?1 ORDER BY version DESC LIMIT 1",
+                    params![project_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get::<_, i64>(3)? != 0)),
+                )
+                .optional()?
+                .ok_or(CoreError::NotFound)?;
+            if locked {
+                return Err(CoreError::Locked);
+            }
+            let current: Value = serde_json::from_str(&raw)?;
+            let next_version = current_version + 1;
+            record_version(
+                &connection,
+                project_id,
+                "visual_bible",
+                &current_id,
+                current_version,
+                &current,
+                "恢复历史版本前自动保存当前视觉规范",
+            )?;
+            let mut restored = snapshot;
+            restored["id"] = json!(current_id);
+            restored["version"] = json!(next_version);
+            restored["status"] = json!("draft");
+            restored["is_locked"] = json!(false);
+            let tx = connection.transaction()?;
+            tx.execute("UPDATE visual_bibles SET version=?2,art_style=?3,color_palette_json=?4,camera_style_json=?5,lighting_style_json=?6,global_prompt=?7,bible_json=?8,status='draft',is_locked=0,updated_at=?9 WHERE id=?1", params![current_id, next_version, restored["art_style"]["primary"].as_str().unwrap_or("cinematic"), restored["color_palette"].to_string(), value_array(restored.get("camera_rules")).to_string(), value_array(restored.get("lighting_rules")).to_string(), value_string(&restored,"global_prompt"), restored.to_string(), now])?;
+            tx.execute("UPDATE characters SET reference_asset_id=NULL,status=CASE WHEN status='reference_ready' THEN 'draft' ELSE status END WHERE project_id=?1", params![project_id])?;
+            tx.execute(
+                "UPDATE locations SET reference_asset_id=NULL WHERE project_id=?1",
+                params![project_id],
+            )?;
+            for (key, table) in [
+                ("character_bibles", "characters"),
+                ("location_bibles", "locations"),
+            ] {
+                for entry in restored[key].as_array().into_iter().flatten() {
+                    let entity_id = value_string(entry, "id");
+                    if !entity_id.is_empty() {
+                        tx.execute(&format!("UPDATE {table} SET reference_asset_id=?1 WHERE id=?2 AND project_id=?3"), params![entry.get("reference_asset_id").and_then(Value::as_str), entity_id, project_id])?;
+                    }
+                }
+            }
+            tx.commit()?;
+            (current_id, next_version, restored)
+        }
+        "shot" => {
+            let (raw, locked): (String, bool) = connection
+                .query_row(
+                    "SELECT shot_json,is_locked FROM shots WHERE id=?1 AND storyboard_id=(SELECT id FROM storyboards WHERE project_id=?2 ORDER BY version DESC LIMIT 1)",
+                    params![version_entity_id, project_id],
+                    |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0)),
+                )
+                .optional()?
+                .ok_or(CoreError::NotFound)?;
+            if locked {
+                return Err(CoreError::Locked);
+            }
+            let current: Value = serde_json::from_str(&raw)?;
+            let next_version: i64 = connection.query_row("SELECT COALESCE(MAX(version),0)+1 FROM project_versions WHERE project_id=?1 AND entity_type='shot' AND entity_id=?2", params![project_id, version_entity_id], |row| row.get(0))?;
+            record_version(
+                &connection,
+                project_id,
+                "shot",
+                &version_entity_id,
+                next_version,
+                &current,
+                "恢复历史版本前自动保存当前镜头",
+            )?;
+            let mut restored = snapshot;
+            restored["id"] = json!(version_entity_id);
+            restored["status"] = json!("draft");
+            restored["is_locked"] = json!(false);
+            let tx = connection.transaction()?;
+            tx.execute("UPDATE shots SET shot_code=?2,title=?3,description=?4,start_time=?5,end_time=?6,shot_type=?7,shot_size=?8,camera_angle=?9,camera_motion=?10,action_json=?11,emotion_json=?12,visual_prompt=?13,video_prompt=?14,generation_strategy=?15,status='draft',is_locked=0,shot_json=?16 WHERE id=?1", params![version_entity_id, value_string(&restored,"shot_code"), value_string(&restored,"title"), value_string(&restored,"description"), restored["start_time"].as_f64().unwrap_or(0.0), restored["end_time"].as_f64().unwrap_or(0.0), value_string(&restored,"shot_type"), value_string(&restored,"shot_size"), value_string(&restored,"camera_angle"), value_string(&restored,"camera_motion"), json!(value_string(&restored,"action")).to_string(), json!(value_string(&restored,"emotion")).to_string(), value_string(&restored,"image_prompt"), value_string(&restored,"video_prompt"), value_string(&restored,"generation_strategy"), restored.to_string()])?;
+            tx.execute(
+                "DELETE FROM shot_characters WHERE shot_id=?1",
+                params![version_entity_id],
+            )?;
+            tx.execute(
+                "DELETE FROM shot_locations WHERE shot_id=?1",
+                params![version_entity_id],
+            )?;
+            for character in restored["characters"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                tx.execute(
+                    "INSERT OR IGNORE INTO shot_characters(shot_id,character_id) VALUES(?1,?2)",
+                    params![version_entity_id, character],
+                )?;
+            }
+            for location in restored["locations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                tx.execute(
+                    "INSERT OR IGNORE INTO shot_locations(shot_id,location_id) VALUES(?1,?2)",
+                    params![version_entity_id, location],
+                )?;
+            }
+            tx.commit()?;
+            (version_entity_id, next_version, restored)
+        }
+        "timeline" => {
+            let (current_id, current_version, raw): (String, i64, String) = connection
+                .query_row(
+                    "SELECT id,version,timeline_json FROM timelines WHERE project_id=?1 ORDER BY version DESC LIMIT 1",
+                    params![project_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?
+                .ok_or(CoreError::NotFound)?;
+            let current: Value = serde_json::from_str(&raw)?;
+            let next_version = current_version + 1;
+            record_version(
+                &connection,
+                project_id,
+                "timeline",
+                &current_id,
+                current_version,
+                &current,
+                "恢复历史版本前自动保存当前时间轴",
+            )?;
+            let mut restored = snapshot;
+            restored["id"] = json!(current_id);
+            restored["project_id"] = json!(project_id);
+            restored["version"] = json!(next_version);
+            restored["status"] = json!("draft");
+            let duration = restored["tracks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|track| track["clips"].as_array().into_iter().flatten())
+                .filter_map(|clip| clip["end_time"].as_f64())
+                .fold(0.0_f64, f64::max);
+            connection.execute("UPDATE timelines SET version=?2,name=?3,duration=?4,fps=?5,width=?6,height=?7,timeline_json=?8,status='draft',updated_at=?9 WHERE id=?1", params![current_id, next_version, value_string(&restored,"name"), duration, restored["fps"].as_f64().unwrap_or(24.0), restored["width"].as_i64().unwrap_or(1920), restored["height"].as_i64().unwrap_or(1080), restored.to_string(), now])?;
+            persist_timeline_children(&mut connection, &current_id, &restored)?;
+            (current_id, next_version, restored)
+        }
+        _ => return Err(CoreError::Invalid("该历史版本类型暂不支持恢复".into())),
+    };
+    Ok(json!({
+        "entity_type": entity_type,
+        "entity_id": current_id,
+        "version": next_version,
+        "restored_from": version_id,
+        "entity": restored
+    }))
+}
+
 fn record_review(
     connection: &Connection,
     project_id: &str,
@@ -1634,11 +1907,11 @@ pub fn update_shot(
     summary: &str,
 ) -> CoreResult<Value> {
     let connection = project_connection(state, project_id)?;
-    let (storyboard_id, order_index, raw): (String, i64, String) = connection
+    let raw: String = connection
         .query_row(
-            "SELECT storyboard_id,order_index,shot_json FROM shots WHERE id=?1",
+            "SELECT shot_json FROM shots WHERE id=?1",
             params![shot_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| row.get(0),
         )
         .optional()?
         .ok_or(CoreError::NotFound)?;
@@ -1691,16 +1964,35 @@ pub fn update_shot(
             params![shot_id, character],
         )?;
     }
+    connection.execute(
+        "DELETE FROM shot_locations WHERE shot_id=?1",
+        params![shot_id],
+    )?;
+    for location in shot["locations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        connection.execute(
+            "INSERT OR IGNORE INTO shot_locations(shot_id,location_id) VALUES(?1,?2)",
+            params![shot_id, location],
+        )?;
+    }
+    let history_version: i64 = connection.query_row(
+        "SELECT COALESCE(MAX(version),0)+1 FROM project_versions WHERE project_id=?1 AND entity_type='shot' AND entity_id=?2",
+        params![project_id, shot_id],
+        |row| row.get(0),
+    )?;
     record_version(
         &connection,
         project_id,
         "shot",
         shot_id,
-        order_index + 1,
+        history_version,
         &serde_json::from_str(&raw)?,
         summary,
     )?;
-    let _ = storyboard_id;
     Ok(shot)
 }
 

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { referenceAssetImportSchema, taskLogSchema, type ProjectDetail } from "@melodystory/shared-types";
+import { projectVersionSchema, referenceAssetImportSchema, taskLogSchema, versionRestoreResultSchema, type ProjectDetail } from "@melodystory/shared-types";
 
 import { computeMockImpactReport, mockInvoke } from "./mock-engine";
 
@@ -78,5 +78,25 @@ describe("browser dependency impact preview", () => {
     const afterRegeneration = await mockInvoke<ProjectDetail>("project_open", { project_id: "project-echo-station" });
     expect(afterRegeneration.data?.visual_bible?.version).toBeGreaterThan(asset.visual_bible_version);
     expect(afterRegeneration.data?.visual_bible?.character_bibles.find((item) => item.id === "character-linxia")?.reference_asset_id).toBe(asset.id);
+  });
+
+  it("lists snapshots and restores a story as a new unlocked draft", async () => {
+    const lockedAttempt = await mockInvoke<unknown>("version_restore", { project_id: "project-echo-station", version_id: "version-seed-story" });
+    expect(lockedAttempt.success).toBe(false);
+    expect(lockedAttempt.error?.code).toBe("TASK_CONFLICT");
+    const unlocked = await mockInvoke<unknown>("story_update", { project_id: "project-echo-station", story_id: "story-echo-001", patch: { is_locked: false }, summary: "解锁故事" });
+    expect(unlocked.success).toBe(true);
+    const listed = await mockInvoke<unknown>("version_list", { project_id: "project-echo-station", entity_type: "story" });
+    const versions = projectVersionSchema.array().parse(listed.data);
+    const original = versions.find((version) => version.id === "version-seed-story");
+    expect(original?.change_summary).toBe("初稿故事提案");
+    const restored = await mockInvoke<unknown>("version_restore", { project_id: "project-echo-station", version_id: "version-seed-story" });
+    const result = versionRestoreResultSchema.parse(restored.data);
+    expect(result.version).toBeGreaterThan(2);
+    expect(result.entity.title).toBe("回声车站 · 初稿");
+    const opened = await mockInvoke<ProjectDetail>("project_open", { project_id: "project-echo-station" });
+    expect(opened.data?.story).toMatchObject({ title: "回声车站 · 初稿", status: "draft", is_locked: false, version: result.version });
+    const history = await mockInvoke<unknown>("version_list", { project_id: "project-echo-station", entity_type: "story" });
+    expect(projectVersionSchema.array().parse(history.data).some((version) => version.change_summary === "恢复历史版本前自动保存当前故事")).toBe(true);
   });
 });

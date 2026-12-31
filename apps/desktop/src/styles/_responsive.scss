@@ -112,6 +112,9 @@
   .impact-action-head, .impact-action-foot { align-items: stretch; flex-direction: column; }
   .impact-action-foot .btn { justify-content: center; }
   .impact-shot-options { grid-template-columns: 1fr; }
+  .version-history-dialog { padding: 20px; }
+  .version-confirm { align-items: stretch; flex-direction: column; }
+  .version-confirm > div { justify-content: flex-end; }
   .service-facts { grid-template-columns: 1fr; }
   .theme-cards { grid-template-columns: 1fr; }
   .timeline-body { grid-template-columns: 86px 1fr; }
