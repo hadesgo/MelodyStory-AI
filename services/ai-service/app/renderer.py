@@ -9,8 +9,10 @@ from .protocol import new_id, terminate_process
 from .schemas import RenderRequest
 
 
-def _format_srt_time(seconds: float) -> str:
+def _format_srt_time(seconds: float, after: float | None = None) -> str:
     millis = int(round(seconds * 1000))
+    if after is not None:
+        millis = max(millis, int(round(after * 1000)) + 1)
     hours, millis = divmod(millis, 3_600_000)
     minutes, millis = divmod(millis, 60_000)
     secs, millis = divmod(millis, 1000)
@@ -54,6 +56,11 @@ async def render_movie(request: RenderRequest, ffmpeg: str, progress) -> dict:
             raise ServiceError("INVALID_REQUEST", "渲染片段不能重叠", 422)
         if clip.start > cursor + 0.02:
             timeline.append(("color", None, clip.start - cursor, "", 0.0))
+        if clip.source_end is not None and (
+            clip.source_end <= clip.source_start
+            or abs((clip.source_end - clip.source_start) - (clip.end - clip.start)) > 0.05
+        ):
+            raise ServiceError("INVALID_REQUEST", "渲染片段的素材源时间与时间轴时长不一致", 422)
         if clip.image_path:
             media = _resolve_inside(root, clip.image_path)
             if not media.is_file():
@@ -70,6 +77,7 @@ async def render_movie(request: RenderRequest, ffmpeg: str, progress) -> dict:
     total = cursor
     srt_path = renders / f"{output.stem}.srt"
     subtitle_entries: list[tuple[float, float, str]] = []
+    previous_subtitle_end = 0.0
     for subtitle in sorted(request.subtitles, key=lambda item: (item.start, item.end)):
         text = subtitle.text.strip()
         if not text:
@@ -78,9 +86,13 @@ async def render_movie(request: RenderRequest, ffmpeg: str, progress) -> dict:
             raise ServiceError("INVALID_REQUEST", "字幕结束时间必须晚于开始时间", 422)
         if subtitle.end > total + 0.05:
             raise ServiceError("INVALID_REQUEST", f"字幕时间 {subtitle.end:.3f}s 超出成片时长 {total:.3f}s", 422)
+        if subtitle.start < previous_subtitle_end - 0.001:
+            raise ServiceError("INVALID_REQUEST", "字幕时间不能重叠", 422)
         subtitle_entries.append((subtitle.start, subtitle.end, text))
-    srt_content = "\n\n".join(f"{index}\n{_format_srt_time(start)} --> {_format_srt_time(end)}\n{text}" for index, (start, end, text) in enumerate(subtitle_entries, 1))
-    srt_path.write_text(srt_content or "", "utf-8")
+        previous_subtitle_end = subtitle.end
+    srt_content = "\n\n".join(f"{index}\n{_format_srt_time(start)} --> {_format_srt_time(end, start)}\n{text}" for index, (start, end, text) in enumerate(subtitle_entries, 1))
+    if subtitle_entries:
+        srt_path.write_text(srt_content, "utf-8")
     command = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1", "-nostats"]
     for kind, media, duration, _, source_start in timeline:
         if kind == "image":
@@ -129,8 +141,12 @@ async def render_movie(request: RenderRequest, ffmpeg: str, progress) -> dict:
         await terminate_process(process)
         stderr_task.cancel()
         await asyncio.gather(stderr_task, return_exceptions=True)
+        output.unlink(missing_ok=True)
+        srt_path.unlink(missing_ok=True)
         raise
     code = await process.wait()
     if code != 0 or not output.is_file():
+        output.unlink(missing_ok=True)
+        srt_path.unlink(missing_ok=True)
         raise ServiceError("MODEL_UNAVAILABLE", stderr.decode("utf-8", errors="replace")[-1000:] or "渲染失败", 500)
     return {"id": new_id(), "asset_type": "video", "relative_path": output.relative_to(root).as_posix(), "subtitle_path": srt_path.relative_to(root).as_posix() if subtitle_entries else None, "mime_type": "video/mp4", "file_size": output.stat().st_size, "duration": round(total, 3), "width": width, "height": height, "fps": request.fps, "video_codec": "h264", "audio_codec": "aac"}

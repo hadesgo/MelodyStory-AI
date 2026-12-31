@@ -29,7 +29,7 @@ from .creative import (
 from .errors import ServiceError
 from .media import analyze_audio, probe_audio
 from .model_registry import ModelRegistry
-from .protocol import fail, new_id, ok, utc_now
+from .protocol import fail, new_id, ok, terminate_process, utc_now
 from .renderer import render_movie
 from .schemas import (
     AnalysisPatch,
@@ -171,6 +171,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         gpu: list[dict[str, Any]] = []
         nvidia_smi = shutil.which("nvidia-smi")
         if nvidia_smi:
+            proc = None
             try:
                 proc = await asyncio.create_subprocess_exec(nvidia_smi, "--query-gpu=name,memory.total,memory.free,utilization.gpu", "--format=csv,noheader,nounits", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
                 stdout, _ = await asyncio.wait_for(proc.communicate(), 3)
@@ -179,7 +180,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     if len(parts) == 4:
                         gpu.append({"name": parts[0], "vram_total": int(float(parts[1])) * 1024 * 1024, "vram_free": int(float(parts[2])) * 1024 * 1024, "utilization": float(parts[3])})
             except Exception:
-                pass
+                if proc is not None:
+                    await terminate_process(proc)
         return ok({"cpu": {"logical_cores": os.cpu_count() or 1, "architecture": platform.machine()}, "memory": memory, "gpu": gpu, "ffmpeg": bool(shutil.which(settings.ffmpeg))}, request)
 
     @app.post("/api/v1/projects/{project_id}/music/analyze", dependencies=[Depends(authorize)])

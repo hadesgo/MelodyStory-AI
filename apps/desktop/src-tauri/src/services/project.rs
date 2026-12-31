@@ -284,6 +284,11 @@ pub fn delete_project(state: &AppState, project_id: &str) -> CoreResult<Value> {
     if source.exists() {
         fs::rename(&source, &archived)?;
     }
-    write_registry(state, &registry)?;
+    if let Err(error) = write_registry(state, &registry) {
+        if archived.exists() && !source.exists() {
+            let _ = fs::rename(&archived, &source);
+        }
+        return Err(error);
+    }
     Ok(json!({"archived_to": archived.to_string_lossy()}))
 }

@@ -30,6 +30,9 @@ impl ServiceClient {
             token,
             http: Client::builder()
                 .timeout(Duration::from_secs(30))
+                // The session token is only valid for the configured loopback service.
+                // Never let an unexpected redirect forward it to another origin.
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .expect("HTTP client"),
         }
@@ -206,4 +209,53 @@ pub fn initialize(data_root: PathBuf) -> AppState {
         }
     }
     state
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn service_client_never_follows_redirects_or_forwards_session_token() {
+        let destination = TcpListener::bind("127.0.0.1:0").expect("destination listener");
+        destination
+            .set_nonblocking(true)
+            .expect("nonblocking destination");
+        let destination_url = format!(
+            "http://127.0.0.1:{}/steal",
+            destination
+                .local_addr()
+                .expect("destination address")
+                .port()
+        );
+        let origin = TcpListener::bind("127.0.0.1:0").expect("origin listener");
+        let origin_url = format!(
+            "http://127.0.0.1:{}",
+            origin.local_addr().expect("origin address").port()
+        );
+        let server = thread::spawn(move || {
+            let (mut stream, _) = origin.accept().expect("accept request");
+            let mut request = [0_u8; 4096];
+            let _ = stream.read(&mut request);
+            let body =
+                r#"{"success":true,"request_id":"test","data":{"redirected":true},"error":null}"#;
+            write!(
+                stream,
+                "HTTP/1.1 302 Found\r\nLocation: {destination_url}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .expect("redirect response");
+        });
+        let client = ServiceClient::new(origin_url, "session-secret".into());
+        let error = tauri::async_runtime::block_on(client.get("/models"))
+            .expect_err("redirect response must not be followed");
+        assert!(matches!(error, CoreError::ServiceUnavailable(_)));
+        server.join().expect("origin server");
+        assert!(
+            destination.accept().is_err(),
+            "redirect target must never receive the session token"
+        );
+    }
 }

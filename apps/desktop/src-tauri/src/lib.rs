@@ -710,6 +710,31 @@ mod tests {
         assert_eq!(art_style, "cinematic_realism");
         assert!(palette.contains("#112233"));
         assert!(lighting.contains("暖主光"));
+        drop(connection);
+        let removed_character = workflow::update_story(
+            &state,
+            &project.id,
+            "story-edit",
+            serde_json::json!({"characters": []}),
+            "尝试删除仍被引用的角色",
+        )
+        .expect_err("stable character IDs cannot be removed");
+        assert!(matches!(
+            removed_character,
+            crate::error::CoreError::Invalid(_)
+        ));
+        let removed_location = workflow::update_visual(
+            &state,
+            &project.id,
+            "bible-edit",
+            serde_json::json!({"location_bibles": []}),
+            "尝试删除仍被引用的场景",
+        )
+        .expect_err("stable location IDs cannot be removed");
+        assert!(matches!(
+            removed_location,
+            crate::error::CoreError::Invalid(_)
+        ));
     }
 
     #[test]
@@ -1131,7 +1156,7 @@ mod tests {
         .expect("create project");
         let stamp = "2026-12-31T00:00:00.000Z";
         let connection = services::project_connection(&state, &project.id).expect("connection");
-        connection.execute("INSERT INTO storyboards(id,project_id,version,title,status,settings_json,storyboard_json,is_locked,created_at,updated_at) VALUES('board-edit',?1,1,'可编辑分镜','draft','{}','{}',0,?2,?2)", rusqlite::params![project.id, stamp]).expect("insert storyboard");
+        connection.execute("INSERT INTO storyboards(id,project_id,version,title,status,settings_json,storyboard_json,is_locked,created_at,updated_at) VALUES('board-edit',?1,1,'可编辑分镜','approved','{}','{}',1,?2,?2)", rusqlite::params![project.id, stamp]).expect("insert storyboard");
         connection.execute("INSERT INTO characters(id,project_id,name,character_json) VALUES('character-1',?1,'角色','{}')", rusqlite::params![project.id]).expect("insert character");
         connection.execute("INSERT INTO locations(id,project_id,name,location_json) VALUES('location-1',?1,'场景','{}')", rusqlite::params![project.id]).expect("insert location");
         for (index, id, start, end, locked) in [
@@ -1158,6 +1183,20 @@ mod tests {
         assert_eq!(shots[2]["start_time"], 4.0);
         assert_eq!(shots[2]["end_time"], 6.0);
         assert_eq!(shots[2]["shot_code"], "S003");
+        let connection = services::project_connection(&state, &project.id).expect("connection");
+        let (status, locked, snapshot): (String, i64, String) = connection
+            .query_row(
+                "SELECT status,is_locked,storyboard_json FROM storyboards WHERE id='board-edit'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("storyboard state");
+        assert_eq!(status, "draft");
+        assert_eq!(locked, 0);
+        let snapshot: serde_json::Value =
+            serde_json::from_str(&snapshot).expect("storyboard snapshot");
+        assert_eq!(snapshot["shots"][0]["id"], "shot-b");
+        drop(connection);
         assert!(matches!(
             workflow::reorder_shot(&state, &project.id, "shot-d", 1),
             Err(crate::error::CoreError::Locked)
@@ -1654,6 +1693,12 @@ mod tests {
                 rusqlite::params![project.id, "2026-01-01T00:00:00Z"],
             )
             .expect("insert failing task");
+        connection
+            .execute(
+                "INSERT INTO generation_tasks(id,project_id,task_type,status,prompt,created_at) VALUES('task-cancelled',?1,'image_generation','cancelled','已取消任务',?2)",
+                rusqlite::params![project.id, "2026-01-01T00:00:00Z"],
+            )
+            .expect("insert cancelled task");
         drop(connection);
         let result = serde_json::json!({"id":"asset-task-ok","asset_type":"image","relative_path":"assets/generated/images/task.png","mime_type":"image/png","width":640,"height":360});
         workflow::apply_task_result(
@@ -1703,6 +1748,21 @@ mod tests {
         assert_eq!(status, "completed");
         assert_eq!(logs, 1);
         assert_eq!(prompt, "原提示词");
+        workflow::mark_failed_value(
+            &state,
+            &root,
+            "task-cancelled",
+            &serde_json::json!({"code":"SERVICE_UNAVAILABLE","message":"迟到错误"}),
+        );
+        let (cancelled_status, cancelled_errors): (String, i64) = connection
+            .query_row(
+                "SELECT g.status,(SELECT COUNT(*) FROM task_logs l WHERE l.task_id='task-cancelled' AND l.level='error') FROM generation_tasks g WHERE g.id='task-cancelled'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("cancelled task remains terminal");
+        assert_eq!(cancelled_status, "cancelled");
+        assert_eq!(cancelled_errors, 0);
         let failed_status: String = connection
             .query_row(
                 "SELECT status FROM generation_tasks WHERE id='task-bad'",
@@ -1781,6 +1841,24 @@ mod tests {
         assert!(matches!(locked_error, crate::error::CoreError::Locked));
 
         let timeline = workflow::build_timeline(&state, &project.id).expect("auto timeline");
+        let mut overlapping_subtitles = timeline.clone();
+        let subtitle_track = overlapping_subtitles["tracks"]
+            .as_array_mut()
+            .expect("tracks")
+            .iter_mut()
+            .find(|track| track["track_type"] == "subtitle")
+            .expect("subtitle track");
+        let subtitle_track_id = subtitle_track["id"]
+            .as_str()
+            .expect("subtitle track id")
+            .to_string();
+        subtitle_track["clips"] = serde_json::json!([
+            {"id":"subtitle-overlap-a","track_id":subtitle_track_id.clone(),"kind":"subtitle","text":"第一句","start_time":0.0,"end_time":2.0,"locked":false},
+            {"id":"subtitle-overlap-b","track_id":subtitle_track_id,"kind":"subtitle","text":"第二句","start_time":1.5,"end_time":3.0,"locked":false}
+        ]);
+        let subtitle_error = workflow::save_timeline(&state, &project.id, overlapping_subtitles)
+            .expect_err("overlapping subtitles must be rejected");
+        assert!(subtitle_error.to_string().contains("不能重叠"));
         let locked_clip = timeline["tracks"][0]["clips"]
             .as_array()
             .expect("clips")
@@ -2038,5 +2116,102 @@ mod tests {
             instruction_error,
             crate::error::CoreError::Invalid(_)
         ));
+    }
+
+    #[test]
+    fn locked_upstream_entities_reject_new_tasks_and_late_task_results() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let state = test_state(directory.path());
+        let project = services::create_project(
+            &state,
+            ProjectCreateInput {
+                name: "上游锁定".into(),
+                description: None,
+                project_path: None,
+                settings: ProjectSettings::default(),
+            },
+        )
+        .expect("create project");
+        let stamp = "2026-01-01T00:00:00Z";
+        let connection = services::project_connection(&state, &project.id).expect("connection");
+        connection.execute("INSERT INTO stories(id,project_id,version,title,synopsis,theme,narrative_mode,story_json,status,is_locked,created_at,updated_at) VALUES('story-locked',?1,1,'锁定故事','','','imagery_expansion','{}','approved',1,?2,?2)", rusqlite::params![project.id, stamp]).expect("story");
+        connection.execute("INSERT INTO visual_bibles(id,project_id,version,art_style,color_palette_json,camera_style_json,lighting_style_json,global_prompt,bible_json,status,is_locked,created_at,updated_at) VALUES('bible-locked',?1,1,'cinematic','[]','[]','[]','','{}','approved',1,?2,?2)", rusqlite::params![project.id, stamp]).expect("bible");
+        connection.execute("INSERT INTO storyboards(id,project_id,version,title,status,settings_json,storyboard_json,is_locked,created_at,updated_at) VALUES('board-locked',?1,1,'锁定分镜','approved','{}','{}',1,?2,?2)", rusqlite::params![project.id, stamp]).expect("board");
+        for task_id in ["task-story-race", "task-visual-race", "task-board-race"] {
+            connection.execute("INSERT INTO generation_tasks(id,project_id,task_type,status,created_at) VALUES(?1,?2,'visual_bible_generation','queued',?3)", rusqlite::params![task_id, project.id, stamp]).expect("task");
+        }
+        drop(connection);
+
+        let story_error = workflow::start_story(
+            &state,
+            &project.id,
+            crate::models::StoryRequest {
+                narrative_mode: None,
+                story_style: None,
+                candidate_count: None,
+                story_options: None,
+                model_id: None,
+            },
+        )
+        .expect_err("locked story task");
+        assert!(matches!(
+            story_error,
+            crate::error::CoreError::TaskConflict(_)
+        ));
+        let visual_error = workflow::start_visual(
+            &state,
+            &project.id,
+            crate::models::VisualRequest {
+                style_primary: None,
+                style_secondary: None,
+                consistency_level: None,
+            },
+        )
+        .expect_err("locked visual task");
+        assert!(matches!(
+            visual_error,
+            crate::error::CoreError::TaskConflict(_)
+        ));
+        let board_error = workflow::start_storyboard(
+            &state,
+            &project.id,
+            crate::models::StoryboardRequest {
+                target_shot_count: None,
+                shot_density: None,
+                music_driven: None,
+            },
+        )
+        .expect_err("locked board task");
+        assert!(matches!(
+            board_error,
+            crate::error::CoreError::TaskConflict(_)
+        ));
+
+        let root = services::project_path(&state, &project.id).expect("root");
+        for (task_id, task_type) in [
+            ("task-story-race", "story_generation"),
+            ("task-visual-race", "visual_bible_generation"),
+            ("task-board-race", "storyboard_generation"),
+        ] {
+            let error = workflow::apply_task_result(
+                &project.id,
+                task_id,
+                &root,
+                task_type,
+                &serde_json::json!({"id": format!("{task_type}-late")}),
+                None,
+            )
+            .expect_err("late result must be rejected after lock");
+            assert!(matches!(error, crate::error::CoreError::Locked));
+        }
+        let connection = services::project_connection(&state, &project.id).expect("connection");
+        let completed: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM generation_tasks WHERE status='completed'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("completed count");
+        assert_eq!(completed, 0);
     }
 }

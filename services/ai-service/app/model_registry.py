@@ -31,7 +31,18 @@ class _RejectRedirects(urllib.request.HTTPRedirectHandler):
 def _validated_endpoint(value: str) -> str:
     endpoint = value.strip().rstrip("/")
     parsed = urllib.parse.urlparse(endpoint)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
+    try:
+        parsed.port
+    except ValueError as exc:
+        raise ServiceError("INVALID_REQUEST", "模型地址端口无效", 422) from exc
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+    ):
         raise ServiceError("INVALID_REQUEST", "模型地址必须是无内嵌凭证的 HTTP(S) 基础地址", 422)
     if parsed.scheme == "http" and parsed.hostname not in {"127.0.0.1", "localhost", "::1"}:
         raise ServiceError("INVALID_REQUEST", "非本机模型地址必须使用 HTTPS", 422)
@@ -104,7 +115,9 @@ class OpenAICompatibleTextAdapter(ModelAdapter):
         try:
             opener = urllib.request.build_opener(_RejectRedirects())
             with opener.open(request, timeout=20) as response:
-                raw = response.read(8_000_000)
+                raw = response.read(8_000_001)
+            if len(raw) > 8_000_000:
+                raise ServiceError("MODEL_UNAVAILABLE", "模型响应超过 8 MB 安全上限", 502)
             return json.loads(raw.decode("utf-8"))
         except urllib.error.HTTPError as exc:
             detail = exc.read(500).decode("utf-8", errors="replace")
@@ -257,16 +270,33 @@ class ModelRegistry:
         if not record:
             raise ServiceError("MODEL_UNAVAILABLE", "只有已注册的外部模型可以修改", 409)
         changes = payload.model_dump(exclude_unset=True)
-        endpoint = changes.get("endpoint", record.endpoint)
+        endpoint = changes.get("endpoint")
+        endpoint = record.endpoint if endpoint is None else endpoint
         credential_env = changes.get("credential_env", record.credential_env) or None
-        name = changes.get("name", record.name)
-        provider = changes.get("provider", record.provider)
-        model_name = changes.get("model_name", record.model_name)
+        name = changes.get("name")
+        name = record.name if name is None else name
+        provider = changes.get("provider")
+        provider = record.provider if provider is None else provider
+        model_name = changes.get("model_name")
+        model_name = record.model_name if model_name is None else model_name
         endpoint, credential_env = self._validate_record_fields(name, provider, model_name, endpoint, credential_env)
+        previous_connection = (
+            record.endpoint,
+            record.model_name,
+            record.deployment_type,
+            record.credential_env,
+        )
         for key, value in changes.items():
             if key not in {"endpoint", "credential_env"} and value is not None:
                 setattr(record, key, value.strip() if isinstance(value, str) else value)
         record.endpoint, record.credential_env, record.updated_at = endpoint, credential_env, utc_now()
+        if not record.enabled or previous_connection != (
+            record.endpoint,
+            record.model_name,
+            record.deployment_type,
+            record.credential_env,
+        ):
+            self._loaded.discard(model_id)
         self._save()
         return await self._public_registered(record)
 

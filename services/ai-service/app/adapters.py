@@ -48,6 +48,20 @@ def _safe_child(root: Path, relative: str) -> Path:
     return target
 
 
+def _integer_parameter(value: Any, default: int, name: str) -> int:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        raise ServiceError("INVALID_REQUEST", f"参数 {name} 必须是整数", 400)
+    try:
+        converted = int(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ServiceError("INVALID_REQUEST", f"参数 {name} 必须是整数", 400) from exc
+    if isinstance(value, float) and not value.is_integer():
+        raise ServiceError("INVALID_REQUEST", f"参数 {name} 必须是整数", 400)
+    return converted
+
+
 def _font(size: int) -> ImageFont.ImageFont:
     candidates = [Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts/msyh.ttc", Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts/simhei.ttf", Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")]
     for candidate in candidates:
@@ -60,13 +74,13 @@ def _font(size: int) -> ImageFont.ImageFont:
 
 
 def create_procedural_keyframe(request: GenerateImageRequest, project_dir: Path) -> dict[str, Any]:
-    width = int(request.parameters.get("width", 1280))
-    height = int(request.parameters.get("height", 720))
+    width = _integer_parameter(request.parameters.get("width"), 1280, "width")
+    height = _integer_parameter(request.parameters.get("height"), 720, "height")
     if not 256 <= width <= 2048 or not 256 <= height <= 2048:
         raise ServiceError("INVALID_REQUEST", "演示适配器仅接受 256–2048 像素画幅", 400)
     width -= width % 2
     height -= height % 2
-    seed = int(request.parameters.get("seed", -1))
+    seed = _integer_parameter(request.parameters.get("seed"), -1, "seed")
     if seed < 0:
         seed = int.from_bytes(hashlib.sha256(f"{request.shot_id}:{request.prompt}".encode()).digest()[:4], "big")
     rng = random.Random(seed)

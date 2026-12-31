@@ -98,6 +98,11 @@ def test_register_test_load_invoke_and_remove_openai_compatible_model(tmp_path, 
             updated = client.patch(f"/api/v1/models/{model_id}", headers=HEADERS, json={"name": "已更新模型", "enabled": False})
             assert updated.json()["data"]["name"] == "已更新模型"
             assert updated.json()["data"]["enabled"] is False
+            assert updated.json()["data"]["loaded"] is False
+            unchanged = client.patch(f"/api/v1/models/{model_id}", headers=HEADERS, json={"name": None, "endpoint": None})
+            assert unchanged.status_code == 200
+            assert unchanged.json()["data"]["name"] == "已更新模型"
+            assert unchanged.json()["data"]["endpoint"] == f"http://127.0.0.1:{server.server_port}/v1"
             assert client.delete(f"/api/v1/models/{model_id}", headers=HEADERS).json()["success"] is True
             assert client.get(f"/api/v1/models/{model_id}", headers=HEADERS).status_code == 404
 
@@ -108,6 +113,13 @@ def test_register_test_load_invoke_and_remove_openai_compatible_model(tmp_path, 
             )
             assert rejected.status_code == 422
             assert rejected.json()["error"]["code"] == "INVALID_REQUEST"
+            queried = client.post(
+                "/api/v1/models/register",
+                headers=HEADERS,
+                json={"name": "bad-query", "provider": "x", "endpoint": "http://127.0.0.1:1/v1?target=other", "model_name": "x"},
+            )
+            assert queried.status_code == 422
+            assert queried.json()["error"]["code"] == "INVALID_REQUEST"
     finally:
         server.shutdown()
         server.server_close()

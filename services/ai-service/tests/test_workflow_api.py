@@ -170,6 +170,21 @@ def test_task_failure_is_structured_and_retryable(tmp_path):
         assert wait_for_task(client, retried["id"])["status"] == "failed"
 
 
+def test_procedural_adapter_maps_invalid_parameters_to_stable_request_errors(tmp_path):
+    app = create_app(Settings("test-session", tmp_path / "state", "ffmpeg", "ffprobe", 1))
+    with TestClient(app) as client:
+        queued = client.post(
+            "/api/v1/shots/shot-invalid/images/generate",
+            headers=HEADERS,
+            json={"project_id":"project-1","project_dir":str(tmp_path),"shot_id":"shot-invalid","shot_code":"S001","prompt":"invalid","parameters":{"width":"not-a-number"}},
+        )
+        assert queued.status_code == 200
+        failed = wait_for_task(client, queued.json()["data"]["task_id"])
+        assert failed["status"] == "failed"
+        assert failed["error"]["code"] == "INVALID_REQUEST"
+        assert "width" in failed["error"]["message"]
+
+
 def test_task_timeout_is_reported_through_the_http_api(tmp_path, audio_fixture):
     project_audio = tmp_path / "source" / "audio" / audio_fixture.name
     project_audio.parent.mkdir(parents=True)

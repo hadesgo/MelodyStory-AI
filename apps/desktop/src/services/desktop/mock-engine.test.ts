@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { analysisSchema, projectVersionSchema, referenceAssetImportSchema, shotSchema, taskLogSchema, versionRestoreResultSchema, type ProjectDetail, type ProjectVersion } from "@melodystory/shared-types";
+import { analysisSchema, projectVersionSchema, referenceAssetImportSchema, shotSchema, taskLogSchema, versionRestoreResultSchema, type ProjectDetail, type ProjectVersion, type Task } from "@melodystory/shared-types";
 
 import { computeMockImpactReport, mockInvoke } from "./mock-engine";
 
@@ -65,6 +65,21 @@ describe("browser dependency impact preview", () => {
     const response = await mockInvoke<unknown>("shot_image_generate", { project_id: "project-echo-station", shot_id: locked!.id, prompt: "ignored" });
     expect(response.success).toBe(false);
     expect(response.error?.code).toBe("TASK_CONFLICT");
+  });
+
+  it("keeps a cancelled browser task terminal even after its delayed timers fire", async () => {
+    const opened = await mockInvoke<ProjectDetail>("project_open", { project_id: "project-echo-station" });
+    const shot = opened.data!.shots.find((item) => !item.is_locked)!;
+    const queued = await mockInvoke<{ task_id: string }>("shot_image_generate", { project_id: "project-echo-station", shot_id: shot.id });
+    expect(queued.success).toBe(true);
+    const cancelled = await mockInvoke<Task>("task_cancel", { project_id: "project-echo-station", task_id: queued.data!.task_id });
+    expect(cancelled.data?.status).toBe("cancelled");
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    const fetched = await mockInvoke<Task>("task_get", { project_id: "project-echo-station", task_id: queued.data!.task_id });
+    expect(fetched.data?.status).toBe("cancelled");
+    const again = await mockInvoke<unknown>("task_cancel", { project_id: "project-echo-station", task_id: queued.data!.task_id });
+    expect(again.success).toBe(false);
+    expect(again.error?.code).toBe("TASK_CONFLICT");
   });
 
   it("versions and registers a reference image only after the visual bible is unlocked", async () => {
@@ -138,6 +153,8 @@ describe("browser dependency impact preview", () => {
     const reopened = await mockInvoke<ProjectDetail>("project_open", { project_id: "project-echo-station" });
     const regenerated = reopened.data!.shots.find((shot) => shot.id === original.id)!;
     expect(regenerated).toMatchObject({ id: original.id, storyboard_id: original.storyboard_id, start_time: original.start_time, end_time: original.end_time, status: "draft", is_locked: false });
+    expect(reopened.data?.storyboard).toMatchObject({ status: "draft", is_locked: false });
+    expect(reopened.data?.storyboard?.shots.find((shot) => shot.id === original.id)?.composition).toBe(regenerated.composition);
     expect(regenerated.composition).not.toBe(original.composition);
     expect(regenerated.action).toContain("低机位并加强雨水反射");
     const versions = await mockInvoke<ProjectVersion[]>("version_list", { project_id: "project-echo-station", entity_type: "shot" });

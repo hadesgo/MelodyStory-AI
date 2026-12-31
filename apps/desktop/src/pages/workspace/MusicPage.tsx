@@ -22,7 +22,7 @@ export function MusicPage() {
   const refresh = () => queryClient.invalidateQueries({ queryKey: queryKeys.project(projectId) });
   const importAudio = useMutation({ mutationFn: (path: string) => api.music.importAudio(projectId, path), onSuccess: (result) => { setMessage(`已复制音频素材：${result.original_name}`); void refresh(); }, onError: (error) => setMessage(error.message) });
   const importLyrics = useMutation({ mutationFn: (path: string) => api.music.importLyrics(projectId, { sourcePath: path }), onSuccess: () => { setMessage("歌词已导入并等待音乐分析对齐"); void refresh(); }, onError: (error) => setMessage(error.message) });
-  const analyze = useMutation({ mutationFn: () => api.music.analyze(projectId), onSuccess: () => { setMessage("分析任务已创建，完成前你可以继续浏览其他页面"); void refresh(); } });
+  const analyze = useMutation({ mutationFn: () => api.music.analyze(projectId), onSuccess: () => { setMessage("分析任务已创建，完成前你可以继续浏览其他页面"); void refresh(); }, onError: (error) => setMessage(error.message) });
   const audioAsset = detail.assets.find((asset) => asset.asset_type === "audio");
   const audioUrl = useResolvedAsset(projectId, audioAsset);
   const playableAudio = Boolean(audioUrl && !audioUrl.startsWith("mock://"));

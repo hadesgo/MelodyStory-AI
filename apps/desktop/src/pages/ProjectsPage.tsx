@@ -22,7 +22,7 @@ export function ProjectsPage() {
   const [creating, setCreating] = useState(false);
   const [restoreMessage, setRestoreMessage] = useState<string | null>(null);
   useEffect(() => { document.documentElement.dataset.theme = theme; }, [theme]);
-  const remove = useMutation({ mutationFn: (id: string) => api.projects.remove(id), onSuccess: () => queryClient.invalidateQueries({ queryKey: queryKeys.projects }) });
+  const remove = useMutation({ mutationFn: (id: string) => api.projects.remove(id), onSuccess: () => queryClient.invalidateQueries({ queryKey: queryKeys.projects }), onError: (reason) => setRestoreMessage(reason instanceof Error ? reason.message : "归档项目失败") });
   const restore = useMutation({ mutationFn: async () => { const path = await chooseNativeFile("backup"); if (!path) return null; return api.projects.restore(path); }, onSuccess: (result) => { if (!result) return; setRestoreMessage("备份已恢复并登记到本机项目库"); void queryClient.invalidateQueries({ queryKey: queryKeys.projects }); navigate(`/projects/${result.project_id}/overview`); }, onError: (reason) => setRestoreMessage(reason instanceof Error ? reason.message : "恢复备份失败") });
   const featured = projects[0];
 
