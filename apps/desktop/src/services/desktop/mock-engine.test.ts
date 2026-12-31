@@ -266,4 +266,48 @@ describe("browser dependency impact preview", () => {
     expect((await mockInvoke("model_remove", { model_id: id })).success).toBe(true);
     expect((await mockInvoke("model_get", { model_id: id })).success).toBe(false);
   });
+
+  it("registers traceable ComfyUI workflows and reviews generated images without losing history", async () => {
+    const invalidVideo = await mockInvoke("model_register", { input: { name: "无工作流视频", provider: "ComfyUI", model_type: "video", adapter_type: "comfyui", endpoint: "http://127.0.0.1:8188", model_name: "video" } });
+    expect(invalidVideo.success).toBe(false);
+    expect(invalidVideo.error?.code).toBe("INVALID_REQUEST");
+    const workflow = { "1": { class_type: "FakeImage", inputs: { text: "{{prompt}}", negative: "{{negative_prompt}}", seed: "{{seed}}" } } };
+    const registered = await mockInvoke<Record<string, unknown>>("model_register", { input: { name: "预览 ComfyUI", provider: "ComfyUI", model_type: "image", adapter_type: "comfyui", endpoint: "http://127.0.0.1:8188", model_name: "preview-workflow", workflow_json: workflow } });
+    expect(registered.success).toBe(true);
+    expect(registered.data).toMatchObject({ adapter_type: "comfyui", model_type: "image", loaded: false, capabilities: { supported_tasks: ["text_to_image"], supports_negative_prompt: true, supports_seed: true } });
+    const comfyId = String(registered.data?.id);
+    const opened = await mockInvoke<ProjectDetail>("project_open", { project_id: "project-echo-station" });
+    const shot = opened.data!.shots.find((item) => !item.is_locked)!;
+    const unavailable = await mockInvoke<unknown>("shot_image_generate", { project_id: "project-echo-station", shot_id: shot.id, model_id: comfyId, prompt: "外部模型" });
+    expect(unavailable.success).toBe(false);
+    expect(unavailable.error?.code).toBe("MODEL_UNAVAILABLE");
+
+    const first = await mockInvoke<{ task_id: string }>("shot_image_generate", { project_id: "project-echo-station", shot_id: shot.id, prompt: "审核候选一", negative_prompt: "水印", width: 1024, height: 576, seed: 7 });
+    expect(first.success).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    const afterFirst = await mockInvoke<ProjectDetail>("project_open", { project_id: "project-echo-station" });
+    const firstAsset = afterFirst.data!.assets.find((asset) => asset.metadata?.prompt === "审核候选一")!;
+    expect(firstAsset).toMatchObject({ review_status: "pending", is_primary: true, metadata: { provider: "local-procedural", model_id: "local-procedural-v1", negative_prompt: "水印", seed: 7 } });
+    const approved = await mockInvoke<ProjectDetail["assets"][number]>("generation_asset_review", { project_id: "project-echo-station", asset_id: firstAsset.id, decision: "approve", comment: "人物与光线一致" });
+    expect(approved.data).toMatchObject({ review_status: "approve", review_comment: "人物与光线一致", is_primary: true });
+
+    const second = await mockInvoke<{ task_id: string }>("shot_image_generate", { project_id: "project-echo-station", shot_id: shot.id, prompt: "审核候选二" });
+    expect(second.success).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    const afterSecond = await mockInvoke<ProjectDetail>("project_open", { project_id: "project-echo-station" });
+    const secondAsset = afterSecond.data!.assets.find((asset) => asset.metadata?.prompt === "审核候选二")!;
+    const rejected = await mockInvoke<ProjectDetail["assets"][number]>("generation_asset_review", { project_id: "project-echo-station", asset_id: secondAsset.id, decision: "reject", comment: "构图不连续" });
+    expect(rejected.data).toMatchObject({ review_status: "reject", is_primary: false });
+    const afterReview = await mockInvoke<ProjectDetail>("project_open", { project_id: "project-echo-station" });
+    expect(afterReview.data!.assets.find((asset) => asset.id === firstAsset.id)?.is_primary).toBe(true);
+    expect(afterReview.data!.assets.find((asset) => asset.id === secondAsset.id)).toMatchObject({ review_status: "reject", is_primary: false });
+  });
+
+  it("rejects unsupported browser video modes without pretending a real model ran", async () => {
+    const opened = await mockInvoke<ProjectDetail>("project_open", { project_id: "project-echo-station" });
+    const shot = opened.data!.shots.find((item) => !item.is_locked && opened.data!.assets.some((asset) => asset.asset_type === "image" && asset.metadata?.shot_id === item.id && asset.review_status !== "reject"))!;
+    const response = await mockInvoke<unknown>("shot_video_generate", { project_id: "project-echo-station", shot_id: shot.id, generation_mode: "text_to_video", prompt: "不应伪造" });
+    expect(response.success).toBe(false);
+    expect(response.error?.code).toBe("MODEL_UNAVAILABLE");
+  });
 });

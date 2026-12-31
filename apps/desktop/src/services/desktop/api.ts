@@ -1,5 +1,6 @@
 import {
   analysisSchema,
+  type Asset,
   assetSchema,
   impactRegenerateResultSchema,
   impactReportSchema,
@@ -87,8 +88,9 @@ export const api = {
     async reorder(projectId: string, shotId: string, targetIndex: number): Promise<Shot[]> { return shotListSchema.parse(await desktopInvoke("shot_reorder", { project_id: projectId, shot_id: shotId, target_index: targetIndex })); },
     async duplicate(projectId: string, shotId: string): Promise<Shot[]> { return shotListSchema.parse(await desktopInvoke("shot_duplicate", { project_id: projectId, shot_id: shotId })); },
     async remove(projectId: string, shotId: string): Promise<Shot[]> { return shotListSchema.parse(await desktopInvoke("shot_delete", { project_id: projectId, shot_id: shotId })); },
-    async generateImage(projectId: string, shotId: string, options: { prompt?: string; width?: number; height?: number; seed?: number } = {}) { return desktopInvoke<{ task_id: string; status: string }>("shot_image_generate", { project_id: projectId, shot_id: shotId, prompt: options.prompt ?? null, width: options.width ?? null, height: options.height ?? null, seed: options.seed ?? null }); },
-    async generateVideo(projectId: string, shotId: string, prompt?: string) { return desktopInvoke<{ task_id: string; status: string }>("shot_video_generate", { project_id: projectId, shot_id: shotId, prompt: prompt ?? null }); },
+    async generateImage(projectId: string, shotId: string, options: { prompt?: string; negativePrompt?: string; width?: number; height?: number; seed?: number; modelId?: string } = {}) { return desktopInvoke<{ task_id: string; status: string }>("shot_image_generate", { project_id: projectId, shot_id: shotId, prompt: options.prompt ?? null, negative_prompt: options.negativePrompt ?? null, width: options.width ?? null, height: options.height ?? null, seed: options.seed ?? null, model_id: options.modelId ?? null }); },
+    async generateVideo(projectId: string, shotId: string, options: { prompt?: string; negativePrompt?: string; generationMode?: "image_to_video" | "text_to_video"; duration?: number; fps?: number; width?: number; height?: number; seed?: number; modelId?: string } = {}) { return desktopInvoke<{ task_id: string; status: string }>("shot_video_generate", { project_id: projectId, shot_id: shotId, prompt: options.prompt ?? null, negative_prompt: options.negativePrompt ?? null, generation_mode: options.generationMode ?? null, duration: options.duration ?? null, fps: options.fps ?? null, width: options.width ?? null, height: options.height ?? null, seed: options.seed ?? null, model_id: options.modelId ?? null }); },
+    async reviewAsset(projectId: string, assetId: string, decision: "approve" | "reject", comment = ""): Promise<Asset> { return assetSchema.parse(await desktopInvoke("generation_asset_review", { project_id: projectId, asset_id: assetId, decision, comment })); },
   },
   timeline: {
     async build(projectId: string): Promise<Timeline> { return timelineSchema.parse(await desktopInvoke("timeline_auto_build", { project_id: projectId })); },
@@ -124,7 +126,7 @@ export const api = {
     async modelRegister(input: Record<string, unknown>) { return desktopInvoke<Record<string, unknown>>("model_register", { input }); },
     async modelUpdate(modelId: string, patch: Record<string, unknown>) { return desktopInvoke<Record<string, unknown>>("model_update", { model_id: modelId, patch }); },
     async modelRemove(modelId: string) { return desktopInvoke<{ removed: string }>("model_remove", { model_id: modelId }); },
-    async modelTest(modelId: string) { return desktopInvoke<{ model_id: string; connected: boolean; visible_models: number }>("model_test", { model_id: modelId }); },
+    async modelTest(modelId: string) { return desktopInvoke<{ model_id: string; connected: boolean; visible_models: number; system?: Record<string, unknown> }>("model_test", { model_id: modelId }); },
     async modelCapabilities(modelId: string) { return desktopInvoke<Record<string, unknown>>("model_capabilities", { model_id: modelId }); },
     async modelLoad(modelId: string) { return desktopInvoke<Record<string, unknown>>("model_load", { model_id: modelId }); },
     async modelUnload(modelId: string) { return desktopInvoke<Record<string, unknown>>("model_unload", { model_id: modelId }); },

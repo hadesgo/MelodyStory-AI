@@ -61,6 +61,7 @@ pub fn run() {
             commands::shot_delete,
             commands::shot_image_generate,
             commands::shot_video_generate,
+            commands::generation_asset_review,
             commands::timeline_auto_build,
             commands::timeline_get,
             commands::timeline_save,
@@ -2213,5 +2214,153 @@ mod tests {
             )
             .expect("completed count");
         assert_eq!(completed, 0);
+    }
+
+    #[test]
+    fn generation_reviews_keep_primary_asset_fallback_and_actual_model_provenance() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let state = test_state(directory.path());
+        let project = services::create_project(
+            &state,
+            ProjectCreateInput {
+                name: "生成审核".into(),
+                description: None,
+                project_path: None,
+                settings: ProjectSettings::default(),
+            },
+        )
+        .expect("create project");
+        let root = services::project_path(&state, &project.id).expect("root");
+        let images = root.join("assets/generated/images");
+        std::fs::create_dir_all(&images).expect("image directory");
+        std::fs::write(images.join("first.png"), b"first").expect("first");
+        std::fs::write(images.join("second.png"), b"second").expect("second");
+        let stamp = "2026-01-01T00:00:00Z";
+        let connection = services::project_connection(&state, &project.id).expect("connection");
+        connection
+            .execute("INSERT INTO storyboards(id,project_id,version,title,status,settings_json,storyboard_json,is_locked,created_at,updated_at) VALUES('board-review',?1,1,'审核','draft','{}','{}',0,?2,?2)", rusqlite::params![project.id, stamp])
+            .expect("board");
+        connection
+            .execute("INSERT INTO shots(id,storyboard_id,shot_code,title,start_time,end_time,shot_json) VALUES('shot-review','board-review','S001','审核镜头',0,4,'{\"id\":\"shot-review\",\"storyboard_id\":\"board-review\",\"shot_code\":\"S001\",\"title\":\"审核镜头\",\"description\":\"\",\"story_event_id\":\"event-1\",\"start_time\":0.0,\"end_time\":4.0,\"action\":\"动作\",\"is_locked\":false}')", [])
+            .expect("shot");
+        connection
+            .execute("INSERT INTO assets(id,project_id,asset_type,relative_path,mime_type,file_size,checksum,metadata_json,created_at) VALUES('audio-review',?1,'audio','source/audio/review.wav','audio/wav',10,'audio','{}',?2)", rusqlite::params![project.id, stamp])
+            .expect("audio asset");
+        connection
+            .execute("INSERT INTO audio_sources(id,project_id,asset_id,duration,sample_rate,channels,format,checksum,created_at) VALUES('audio-source-review',?1,'audio-review',4.0,44100,2,'wav','audio',?2)", rusqlite::params![project.id, stamp])
+            .expect("audio source");
+        for (id, path, checksum) in [
+            ("image-first", "assets/generated/images/first.png", "first"),
+            (
+                "image-second",
+                "assets/generated/images/second.png",
+                "second",
+            ),
+        ] {
+            connection
+                .execute("INSERT INTO assets(id,project_id,asset_type,relative_path,mime_type,file_size,checksum,metadata_json,created_at) VALUES(?1,?2,'image',?3,'image/png',10,?4,'{}',?5)", rusqlite::params![id, project.id, path, checksum, stamp])
+                .expect("asset");
+        }
+        connection
+            .execute("INSERT INTO shot_assets(shot_id,asset_id,role,is_primary,order_index) VALUES('shot-review','image-first','keyframe',0,1)", [])
+            .expect("first link");
+        connection
+            .execute("INSERT INTO shot_assets(shot_id,asset_id,role,is_primary,order_index) VALUES('shot-review','image-second','keyframe',1,2)", [])
+            .expect("second link");
+        connection
+            .execute("INSERT INTO generation_tasks(id,project_id,shot_id,task_type,provider,model_id,model_version,prompt,parameters_json,status,created_at) VALUES('task-review',?1,'shot-review','image_generation','Registered model','comfy-review','registered','p','{}','running',?2)", rusqlite::params![project.id, stamp])
+            .expect("task");
+        drop(connection);
+        let result = serde_json::json!({
+            "id":"image-comfy",
+            "asset_type":"image",
+            "relative_path":"assets/generated/images/second.png",
+            "mime_type":"image/png",
+            "width":1024,
+            "height":576,
+            "provider":"ComfyUI",
+            "model_id":"comfy-review",
+            "model_version":"sdxl-v1",
+            "prompt":"雨夜站台",
+            "parameters":{"seed":41},
+            "workflow_sha256":"abc"
+        });
+        workflow::apply_task_result(
+            &project.id,
+            "task-review",
+            &root,
+            "image_generation",
+            &result,
+            Some("shot-review"),
+        )
+        .expect("register generated asset");
+        let connection = services::project_connection(&state, &project.id).expect("reconnect");
+        let (provider, model_id, model_version): (String, String, String) = connection
+            .query_row(
+                "SELECT provider,model_id,model_version FROM generation_tasks WHERE id='task-review'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("actual provenance");
+        assert_eq!(
+            (provider.as_str(), model_id.as_str(), model_version.as_str()),
+            ("ComfyUI", "comfy-review", "sdxl-v1")
+        );
+        drop(connection);
+        let rejected = workflow::review_generated_asset(
+            &state,
+            &project.id,
+            "image-comfy",
+            "reject",
+            "构图不连续",
+        )
+        .expect("reject generated image");
+        assert_eq!(rejected["review_status"], "reject");
+        assert_eq!(rejected["is_primary"], false);
+        let fallback = workflow::get_project_detail(&state, &project.id).expect("detail");
+        assert_eq!(
+            fallback["assets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|asset| asset["id"] == "image-second")
+                .unwrap()["is_primary"],
+            true
+        );
+        let approved = workflow::review_generated_asset(
+            &state,
+            &project.id,
+            "image-first",
+            "approve",
+            "肤色与服装稳定",
+        )
+        .expect("approve generated image");
+        assert_eq!(approved["review_status"], "approve");
+        assert_eq!(approved["is_primary"], true);
+        let timeline = workflow::build_timeline(&state, &project.id).expect("build timeline");
+        assert_eq!(timeline["tracks"][0]["clips"][0]["asset_id"], "image-first");
+        let connection = services::project_connection(&state, &project.id).expect("connection");
+        connection
+            .execute("UPDATE shots SET is_locked=1 WHERE id='shot-review'", [])
+            .expect("lock shot");
+        drop(connection);
+        let locked = workflow::review_generated_asset(
+            &state,
+            &project.id,
+            "image-first",
+            "reject",
+            "锁定后",
+        )
+        .expect_err("locked asset review must fail");
+        assert!(matches!(locked, crate::error::CoreError::Locked));
+        let reviews: i64 = services::project_connection(&state, &project.id)
+            .expect("connection")
+            .query_row(
+                "SELECT COUNT(*) FROM reviews WHERE project_id=?1 AND entity_type='asset' AND entity_id IN ('image-comfy','image-first')",
+                rusqlite::params![project.id],
+                |row| row.get(0),
+            )
+            .expect("review history");
+        assert_eq!(reviews, 2);
     }
 }

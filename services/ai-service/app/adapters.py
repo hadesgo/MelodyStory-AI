@@ -127,7 +127,7 @@ def create_procedural_keyframe(request: GenerateImageRequest, project_dir: Path)
     output = _safe_child(project_dir, str(relative))
     output.parent.mkdir(parents=True, exist_ok=True)
     image.save(output, "PNG", optimize=True)
-    return {"id": new_id(), "shot_id": request.shot_id, "asset_type": "image", "relative_path": relative.as_posix(), "mime_type": "image/png", "file_size": output.stat().st_size, "width": width, "height": height, "provider": "local-procedural", "model_id": request.model_id, "seed": seed, "parameters": request.parameters, "prompt": request.prompt}
+    return {"id": new_id(), "shot_id": request.shot_id, "asset_type": "image", "relative_path": relative.as_posix(), "mime_type": "image/png", "file_size": output.stat().st_size, "width": width, "height": height, "provider": "local-procedural", "model_id": "local-procedural-v1", "model_version": "1.0.0", "generation_mode": "text_to_image", "seed": seed, "parameters": {**request.parameters, "width": width, "height": height, "seed": seed}, "prompt": request.prompt, "negative_prompt": request.negative_prompt}
 
 
 def uuid_short() -> str:
@@ -146,6 +146,10 @@ class LocalProceduralImageAdapter(ModelAdapter):
 
 
 async def create_procedural_video(request: GenerateVideoRequest, project_dir: Path, ffmpeg: str) -> dict[str, Any]:
+    if request.generation_mode != "image_to_video":
+        raise ServiceError("MODEL_UNAVAILABLE", "local-procedural-v1 只支持图生视频；文生视频请选择已加载的视频模型", 409)
+    if not request.source_image:
+        raise ServiceError("INVALID_REQUEST", "图生视频请求缺少源关键帧", 422)
     root = project_dir.expanduser().resolve()
     source = Path(request.source_image)
     if not source.is_absolute():
@@ -169,7 +173,7 @@ async def create_procedural_video(request: GenerateVideoRequest, project_dir: Pa
         raise
     if process.returncode != 0 or not output.exists():
         raise ServiceError("MODEL_UNAVAILABLE", stderr.decode("utf-8", errors="replace")[-800:] or "FFmpeg 无法合成视频", 500)
-    return {"id": new_id(), "shot_id": request.shot_id, "asset_type": "video", "relative_path": relative.as_posix(), "mime_type": "video/mp4", "file_size": output.stat().st_size, "width": width, "height": height, "duration": request.duration, "fps": request.fps, "provider": "local-procedural", "model_id": request.model_id, "prompt": request.prompt}
+    return {"id": new_id(), "shot_id": request.shot_id, "asset_type": "video", "relative_path": relative.as_posix(), "mime_type": "video/mp4", "file_size": output.stat().st_size, "width": width, "height": height, "duration": request.duration, "fps": request.fps, "provider": "local-procedural", "model_id": "local-procedural-v1", "model_version": "1.0.0", "generation_mode": request.generation_mode, "parameters": {"width": width, "height": height, "duration": request.duration, "fps": request.fps, **request.parameters}, "prompt": request.prompt, "negative_prompt": request.negative_prompt}
 
 
 class LocalProceduralVideoAdapter(ModelAdapter):
@@ -184,3 +188,58 @@ class LocalProceduralVideoAdapter(ModelAdapter):
 
     async def submit(self, request: GenerateVideoRequest) -> dict[str, Any]:
         return await create_procedural_video(request, Path(request.project_dir), self.ffmpeg)
+
+
+async def run_adapter(
+    adapter: ModelAdapter,
+    request: Any,
+    progress: Callable[[float, str, str], Awaitable[None]],
+) -> dict[str, Any]:
+    """Drive the uniform adapter lifecycle without duplicating polling in each media adapter."""
+    await adapter.validate_input(request)
+    submitted = await adapter.submit(request)
+    task_id = submitted.get("task_id") if isinstance(submitted, dict) else None
+    if not task_id:
+        return submitted
+    if submitted.get("status") == "completed":
+        return await adapter.get_result(task_id)
+    provider_terminal = False
+    try:
+        while True:
+            state = await adapter.get_status(task_id)
+            status = state.get("status", "running")
+            if status == "completed":
+                provider_terminal = True
+                await progress(96, "fetching", "正在取回并校验模型输出")
+                return await adapter.get_result(task_id)
+            if status == "failed":
+                provider_terminal = True
+                error = state.get("error") if isinstance(state.get("error"), dict) else {}
+                raise ServiceError(
+                    str(error.get("code") or "MODEL_UNAVAILABLE"),
+                    str(error.get("message") or "模型未能完成生成任务"),
+                    502,
+                    error.get("details") if isinstance(error.get("details"), dict) else {},
+                )
+            if status == "cancelled":
+                provider_terminal = True
+                raise asyncio.CancelledError()
+            value = state.get("progress")
+            if not isinstance(value, (int, float)):
+                value = 55 if status == "running" else 35
+            await progress(max(5.0, min(90.0, float(value))), str(state.get("stage") or status), "模型正在生成" if status == "running" else "等待模型队列")
+            await asyncio.sleep(0.25)
+    except asyncio.CancelledError:
+        if not provider_terminal:
+            try:
+                await adapter.cancel(task_id)
+            except Exception:
+                pass
+        raise
+    except Exception:
+        if not provider_terminal:
+            try:
+                await adapter.cancel(task_id)
+            except Exception:
+                pass
+        raise

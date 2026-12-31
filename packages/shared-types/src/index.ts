@@ -115,7 +115,8 @@ export const visualBibleSchema = z.object({ id: z.string(), story_id: z.string()
 export const shotSchema = z.object({ id: z.string(), storyboard_id: z.string(), shot_code: z.string(), title: z.string(), description: z.string(), story_event_id: z.string(), music_section_id: z.string().nullable().optional(), start_time: z.number(), end_time: z.number(), shot_type: z.string(), shot_size: z.string(), camera_angle: z.string(), camera_motion: z.string(), characters: z.array(z.string()), locations: z.array(z.string()), action: z.string(), emotion: z.string(), composition: z.string().default(""), visual_description: z.string(), image_prompt: z.string(), video_prompt: z.string(), generation_strategy: z.string(), continuity_constraints: z.array(z.string()).default([]), order_index: z.number(), status: z.string(), is_locked: z.boolean() });
 export const storyboardSchema = z.object({ id: z.string(), story_id: z.string(), visual_bible_id: z.string(), version: z.number(), title: z.string(), shots: z.array(shotSchema), status: z.string(), is_locked: z.boolean(), settings: z.record(z.string(), z.unknown()).default({}) });
 
-export const assetSchema = z.object({ id: z.string(), asset_type: z.string(), relative_path: z.string(), mime_type: z.string(), file_size: z.number(), checksum: z.string().optional(), width: z.number().nullable().optional(), height: z.number().nullable().optional(), duration: z.number().nullable().optional(), metadata: z.record(z.string(), z.unknown()).optional(), created_at: z.string().optional() }).passthrough();
+export const assetReviewStatusSchema = z.enum(["pending", "approve", "reject"]);
+export const assetSchema = z.object({ id: z.string(), asset_type: z.string(), relative_path: z.string(), mime_type: z.string(), file_size: z.number(), checksum: z.string().optional(), width: z.number().nullable().optional(), height: z.number().nullable().optional(), duration: z.number().nullable().optional(), metadata: z.record(z.string(), z.unknown()).optional(), created_at: z.string().optional(), review_status: assetReviewStatusSchema.optional(), review_comment: z.string().optional(), is_primary: z.boolean().optional() }).passthrough();
 export const referenceAssetImportSchema = assetSchema.extend({ visual_bible_version: z.number().int().positive() });
 
 export const timelineClipSchema = z.object({ id: z.string(), track_id: z.string(), asset_id: z.string().nullable().optional(), shot_id: z.string().nullable().optional(), kind: z.string().optional(), relative_path: z.string().nullable().optional(), text: z.string().default(""), start_time: z.number(), end_time: z.number(), source_start: z.number().nonnegative().optional(), source_end: z.number().nonnegative().optional(), locked: z.boolean().default(false) }).passthrough();
@@ -180,6 +181,7 @@ export type PropBible = z.infer<typeof propBibleSchema>;
 export type Shot = z.infer<typeof shotSchema>;
 export type Storyboard = z.infer<typeof storyboardSchema>;
 export type Asset = z.infer<typeof assetSchema>;
+export type AssetReviewStatus = z.infer<typeof assetReviewStatusSchema>;
 export type ReferenceAssetImport = z.infer<typeof referenceAssetImportSchema>;
 export type Timeline = z.infer<typeof timelineSchema>;
 export type TimelineTrack = z.infer<typeof timelineTrackSchema>;

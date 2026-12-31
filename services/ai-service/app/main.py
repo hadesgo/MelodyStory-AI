@@ -104,7 +104,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     stores = AnalyticsStore()
     image_adapter = LocalProceduralImageAdapter()
     video_adapter = LocalProceduralVideoAdapter(settings.ffmpeg)
-    model_registry = ModelRegistry(settings.state_dir, [image_adapter, video_adapter])
+    model_registry = ModelRegistry(settings.state_dir, [image_adapter, video_adapter], settings.ffprobe)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -397,7 +397,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         async def work(progress):
             await progress(20, "composing", "构建画面构图与光影")
-            result = await image_adapter.submit(payload)
+            result = await model_registry.generate_image(payload, progress)
             await progress(90, "saving", "写入关键帧与生成记录")
             return result
 
@@ -412,7 +412,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         async def work(progress):
             await progress(15, "animating", "准备关键帧与运镜参数")
-            result = await video_adapter.submit(payload)
+            result = await model_registry.generate_video(payload, progress)
             await progress(94, "verifying", "校验视频文件可播放性")
             return result
 

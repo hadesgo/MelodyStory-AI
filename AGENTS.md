@@ -168,7 +168,7 @@ Node 26（固定为 26.15.1，见 .nvmrc）/ npm 11；Python 3.13 / uv；Rust st
 - Python 媒体逻辑仍在 services/ai-service/app；独立 services/media-service 尚未拆分。拆分时保留协议与测试。
 - Tauri bundle.active=false；Python 运行时打包、签名、更新器和安装包尚未实现。未真实构建安装包验证前不要标记发布完成。
 - 浏览器 mock 仅用于视觉与交互演示；真实桌面回归需 npm run tauri -- dev，后续可加 Tauri driver E2E。
-- 当前没有具体供应商的 SDK 适配器或真实云端账号回归；已实现的 OpenAI 兼容文本适配器只覆盖模型注册、连接测试与显式选择后的故事 `StoryPlan` 路由。仍无 ComfyUI、图像/视频云端适配器、操作系统凭证保险库、模型下载、自动费用路由、双语字幕、虚拟滚动或 4K 验证。
+- 当前没有具体供应商的 SDK 适配器或真实云端账号回归；OpenAI 兼容文本适配器只覆盖模型注册、连接测试与显式选择后的故事 `StoryPlan` 路由，ComfyUI 适配器覆盖外部图像/视频工作流的提交、状态、取消、取回与结果校验，但协议回归使用本地模拟服务，未在真实 Checkpoint/视频节点包和显卡上验证画质或性能。仍无供应商专属云端媒体 SDK、操作系统凭证保险库、模型下载、自动费用路由、双语字幕、虚拟滚动或 4K 验证。
 - 歌词语义 `local-lexical-v1` 是带原文证据的词汇/情绪启发式，必须保留来源标注；不得把它写成生成式模型或音乐学定论。`lyric_understanding` 与 `story.generation_meta` 目前保存在 JSON 内，旧记录缺字段走默认值，不为这类展示/溯源字段发数据库迁移。
 - 注册文本模型只可在用户显式选择 `model_id`、模型已启用且通过 `model_load` 加载后用于故事生成与局部重写；缺失、未加载、停用、凭证缺失、HTTP 重定向、超时、非 JSON 或越界输出必须失败，不得静默回退成 `local-procedural-v1` 并宣称模型成功。模型 HTTP 客户端必须拒绝重定向，不能把 Bearer 凭证交给其他来源。`StoryPlan` 由 Python 做结构校验与 ID/时间分配，Rust 再把完整结果事务落库并记录实际模型来源。
 - 故事局部重写是 `story_rewrite` 后台任务：Rust 请求携带当前故事与完整音乐分析，Python 仅允许改一个白名单部分，Rust 保持同一故事 ID、递增版本、回到草稿并先记录旧快照。人物/事件稳定 ID、时间槽和 `music_mapping` 引用不得被重写破坏；锁定时必须拒绝，解锁后再提交。本地规则引擎没有语义指令执行能力，必须拒绝非空 `instruction`，界面也只在注册文本模型下启用该输入。
@@ -179,6 +179,7 @@ Node 26（固定为 26.15.1，见 .nvmrc）/ npm 11；Python 3.13 / uv；Rust st
 - 增量影响图由 Rust 从项目数据库中的显式 ID 引用计算，浏览器 mock 只用于同形演示。选择性重生成必须拒绝不属于本次影响范围的镜头、跳过锁定镜头，并保持历史素材不变；视频任务缺少主关键帧时应跳过并说明原因。
 - Python 任务超时必须返回 `TASK_TIMEOUT` 并取消实际工作协程，FFmpeg 等子进程要在取消路径终止；任务日志使用稳定 `id` 由 Rust `INSERT OR IGNORE` 同步，不能在轮询时重复追加。`tasks.json` 新字段必须为旧缓存提供默认值。
 - Visual Bible 参考图导入必须先验证 Visual Bible 未锁定并将文件复制到 `assets/references/{characters,locations}`；替换会创建新资产、递增规范版本并写入旧快照，不能覆盖旧文件。当前离线适配器不消费参考图，界面和文档不得把“已登记”表述为“已用于模型生成”。
+- ComfyUI 注册必须区分 `adapter_type` 与 `model_type`；只有显式选择、启用且已加载的对应类型模型可执行，不得回退到 `local-procedural-v1`。工作流只允许 prompt/negative_prompt/seed/width/height/checkpoint/source_image/duration/fps 白名单占位符，HTTP 客户端拒绝重定向；输出必须校验文件头，视频还必须经 FFprobe 验证实际尺寸和时长。任务完成时以结果中的实际 provider/model_id/model_version 覆盖初始估算来源。素材审核只追加 `reviews` 并维护 `shot_assets.is_primary`，不得把审核状态另写进 `assets`；拒绝的素材保留历史文件，但图生视频与自动时间轴都必须排除最新审核为 `reject` 的结果，锁定镜头时拒绝审核变更。
 - 版本恢复必须先把当前状态写入 `project_versions`，再创建新的草稿版本；锁定实体需先解锁，恢复不能删除后续历史。时间轴恢复还要重建 `timeline_tracks/timeline_clips`，镜头恢复要同步角色与场景关联表，视觉规范恢复要同步参考图引用。
 - 分镜重排必须同时移动时间槽并阻止跨越锁定镜头；复制会把原镜头时长对半拆给副本，不复制生成素材；删除必须扩展相邻未锁定镜头以保证歌曲时间连续，至少保留一个镜头，并把现有时间轴标记为待重新构建。
 - 故事、视觉规范与分镜的自动生成任务提交前和结果落库时都必须检查当前版本是否已锁定；用户可能在任务运行期间锁定内容，只做提交前检查不够。任何镜头内容变更都要同步 `storyboard_json` 并把已确认分镜退回草稿，仅切换镜头锁定时保留分镜批准状态。

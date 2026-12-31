@@ -98,7 +98,7 @@
 .page-with-inspector { display: grid; grid-template-columns: minmax(0, 1fr) var(--inspector-width); min-height: 100%; }
 .inspector-closed .page-with-inspector { grid-template-columns: minmax(0, 1fr); }
 .inspector-closed .inspector { display: none; }
-.page-content { min-width: 0; padding: 25px 27px 34px; animation: fadeUp 260ms ease both; }
+.page-content { min-width: 0; padding: 25px 27px 34px; animation: fadeUp 260ms ease; }
 .page-header { display: flex; align-items: flex-end; justify-content: space-between; gap: 24px; margin-bottom: 22px; }
 .page-header h1 { font-size: 25px; letter-spacing: -0.035em; margin: 5px 0 5px; }
 .page-header p { color: var(--muted); font-size: 11px; line-height: 1.55; }

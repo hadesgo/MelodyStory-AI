@@ -1,45 +1,184 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link, useOutletContext } from "react-router-dom";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { ArrowRight, Check, ChevronLeft, ChevronRight, Clock3, Cpu, Film, Image, Layers3, Lightbulb, LoaderCircle, Play, RotateCcw, SlidersHorizontal, Sparkles, Video, WandSparkles, X } from "lucide-react";
+import { ArrowRight, Check, ChevronLeft, ChevronRight, Clock3, Cpu, Film, Image, Layers3, Lightbulb, LoaderCircle, Play, RotateCcw, ShieldCheck, SlidersHorizontal, Sparkles, Video, WandSparkles, X } from "lucide-react";
+import type { Asset } from "@melodystory/shared-types";
 
 import { formatTime, ProgressBar, StatusPill } from "../../components/primitives";
 import { MediaSurface } from "../../components/media-surface";
 import { Inspector, PageHeader, taskTypeLabel, type ProjectOutletContext } from "../../layout/WorkstationShell";
+import { useModels } from "../../hooks/use-project";
 import { api } from "../../services/desktop/api";
 import { queryKeys } from "../../services/query/query-client";
 import { useUiStore } from "../../stores/ui-store";
 
-export function GenerationPage() {
-  const { projectId, detail } = useOutletContext<ProjectOutletContext>(); const shots = detail.shots; const tasks = detail.tasks.filter((task) => task.task_type === "image_generation" || task.task_type === "video_generation"); const queryClient = useQueryClient(); const selectedId = useUiStore((state) => state.selectedShotId); const selectShot = useUiStore((state) => state.selectShot);
-  const [prompt, setPrompt] = useState(""); const [negative, setNegative] = useState("deformed face, inconsistent costume, watermark, text"); const [width, setWidth] = useState(1280); const [height, setHeight] = useState(720); const [seed, setSeed] = useState(-1); const [batch, setBatch] = useState<{ current: number; total: number } | null>(null); const [videoPlaying, setVideoPlaying] = useState(false); const [message, setMessage] = useState<string | null>(null);
-  const refresh = () => queryClient.invalidateQueries({ queryKey: queryKeys.project(projectId) });
-  const selected = shots.find((shot) => shot.id === selectedId) ?? shots[0]; const selectedIndex = selected ? shots.findIndex((shot) => shot.id === selected.id) : 0;
-  useEffect(() => { if (selected) { setPrompt(selected.image_prompt); setVideoPlaying(false); if (!selectedId) selectShot(selected.id); } }, [selected?.id, selectedId, selectShot]);
-  const imageGenerate = useMutation({ mutationFn: () => api.shots.generateImage(projectId, selected!.id, { prompt, width, height, seed }), onSuccess: () => { setMessage("关键帧任务已进入队列，结果会保存为新的素材版本"); void refresh(); }, onError: (error) => setMessage(error.message) });
-  const videoGenerate = useMutation({ mutationFn: () => api.shots.generateVideo(projectId, selected!.id, selected!.video_prompt), onSuccess: () => { setMessage("视频任务已进入队列，将从当前主关键帧生成动态镜头"); void refresh(); }, onError: (error) => setMessage(error.message) });
-  const keyframes = useMemo(() => shots.filter((shot) => detail.assets.some((asset) => asset.metadata?.shot_id === shot.id && asset.asset_type === "image")).length, [detail.assets, shots]);
-  const videos = shots.filter((shot) => detail.assets.some((asset) => asset.metadata?.shot_id === shot.id && asset.asset_type === "video")).length;
-  const shotAsset = selected ? detail.assets.find((asset) => asset.metadata?.shot_id === selected.id && asset.asset_type === "image") : undefined; const shotVideo = selected ? detail.assets.find((asset) => asset.metadata?.shot_id === selected.id && asset.asset_type === "video") : undefined;
-  async function batchGenerate() { const withoutImage = shots.filter((shot) => !detail.assets.some((asset) => asset.metadata?.shot_id === shot.id && asset.asset_type === "image")); const missing = withoutImage.filter((shot) => !shot.is_locked); const lockedSkipped = withoutImage.length - missing.length; if (!missing.length) { setMessage(lockedSkipped ? `缺少关键帧的 ${lockedSkipped} 个镜头均已锁定，请先解锁` : "所有镜头都已有主关键帧，无需批量生成"); return; } setBatch({ current: 0, total: missing.length }); for (let index = 0; index < missing.length; index += 1) { setBatch({ current: index + 1, total: missing.length }); await api.shots.generateImage(projectId, missing[index]!.id, { width: 1280, height: 720, seed: 42 + index }); } setBatch(null); setMessage(`已提交 ${missing.length} 个关键帧任务${lockedSkipped ? `，跳过 ${lockedSkipped} 个锁定镜头` : ""}，可在底部任务队列查看进度`); await refresh(); }
+type ModelRecord = Record<string, unknown>;
+type ImageSize = 720 | 768 | 1024 | 1280;
 
-  if (!selected) return <div className="page-with-inspector"><div className="page-content"><PageHeader eyebrow="GENERATION STUDIO · KEYFRAMES & MOTION" title="画面生成" description="在统一视觉规范下，把分镜变成可直接进入时间轴的素材。" /><div className="empty-generation panel"><div className="generate-orb"><WandSparkles size={28} /></div><h2>还没有可生成的镜头</h2><p>先完成音乐驱动分镜，系统会自动带入每个镜头的角色、场景和连续性提示词。</p><Link to={`/projects/${projectId}/storyboard`} className="btn btn-primary">前往分镜设计<ArrowRight size={15} /></Link></div></div></div>;
-  const activeGeneration = tasks.find((task) => task.status === "running" || task.status === "queued");
-  return <div className="page-with-inspector"><div className="page-content generation-page">
-    <PageHeader eyebrow="GENERATION STUDIO · CONCEPT FRAMES" title="画面生成" description={`${keyframes} / ${shots.length} 主关键帧 · ${videos} 个视频镜头 · 本地离线生成适配器已就绪`} actions={<button className="btn btn-primary" onClick={batchGenerate} disabled={Boolean(batch)}>{batch ? <LoaderCircle size={15} className="spin" /> : <Layers3 size={15} />}{batch ? `正在提交 ${batch.current} / ${batch.total}` : "批量生成缺失关键帧"}</button>} />
-    {message && <div className="inline-message dismissible">{message}<button onClick={() => setMessage(null)}><X size={13} /></button></div>}
-    <div className="generation-stats"><div><span className="stat-icon amber"><Image size={16} /></span><div><strong>{keyframes}<small> / {shots.length}</small></strong><span>主关键帧</span></div><ProgressBar value={keyframes / shots.length * 100} /></div><div><span className="stat-icon teal"><Video size={16} /></span><div><strong>{videos}<small> / {shots.length}</small></strong><span>动态镜头</span></div><ProgressBar value={videos / shots.length * 100} tone="teal" /></div><div><span className="stat-icon blue"><Clock3 size={16} /></span><div><strong>{(tasks.reduce((sum, task) => sum + (task.status === "completed" ? 1 : 0), 0))}</strong><span>已完成任务</span></div><small>结果全部保留</small></div></div>
-    <section className="generation-workbench panel"><div className="generation-canvas"><div className="canvas-frame"><MediaSurface projectId={projectId} asset={shotVideo ?? shotAsset} index={selectedIndex} shot={selected} playing={videoPlaying && Boolean(shotVideo)} compact /><div className="canvas-top"><span><i />{shotAsset ? "主关键帧" : "等待生成"}</span><span>{selected.shot_code} · {formatTime(selected.start_time)} — {formatTime(selected.end_time)}</span></div>{!shotAsset && <div className="canvas-empty"><span><WandSparkles size={22} /></span><strong>这个镜头还没有画面</strong><p>检查右侧提示词与构图，然后生成第一张关键帧。</p></div>}<div className="canvas-bottom"><div><strong>{selected.title}</strong><span>{selected.shot_size.replace("_", " ")} · {selected.emotion}</span></div><button onClick={() => setVideoPlaying((value) => !value)} disabled={!shotVideo} title={shotVideo ? (videoPlaying ? "暂停视频预览" : "播放视频预览") : "生成视频后可预览"}><Play size={15} fill="currentColor" /></button></div></div><div className="shot-filmstrip"><button className="strip-arrow" onClick={() => selectShot(shots[Math.max(0, selectedIndex - 1)]!.id)} disabled={selectedIndex === 0}><ChevronLeft size={16} /></button><div className="strip-track">{shots.map((shot, index) => { const asset = detail.assets.find((item) => item.metadata?.shot_id === shot.id && item.asset_type === "image"); return <button key={shot.id} className={shot.id === selected.id ? "active" : ""} onClick={() => selectShot(shot.id)}><MediaSurface projectId={projectId} asset={asset} index={index} shot={shot} compact /><span>{shot.shot_code}</span>{asset && <i><Check size={9} /></i>}</button>; })}</div><button className="strip-arrow" onClick={() => selectShot(shots[Math.min(shots.length - 1, selectedIndex + 1)]!.id)} disabled={selectedIndex === shots.length - 1}><ChevronRight size={16} /></button></div></div>
-      <div className="generation-history"><div className="panel-head"><div><span className="eyebrow">GENERATION HISTORY</span><h2>生成记录</h2></div><span className="chip">{tasks.length} 条</span></div>{tasks.length === 0 ? <div className="history-empty"><Sparkles size={20} /><span>还没有生成记录</span><small>每次生成都会保留模型、提示词、参数与结果资产，不会覆盖历史。</small></div> : <div className="history-list">{[...tasks].sort((a, b) => b.created_at.localeCompare(a.created_at)).slice(0, 6).map((task) => { const shot = shots.find((item) => item.id === task.shot_id); return <button key={task.id} className={shot?.id === selected.id ? "active" : ""} onClick={() => shot && selectShot(shot.id)}><span className={`history-thumb ${task.task_type === "video_generation" ? "video" : "image"}`}>{task.task_type === "video_generation" ? <Video size={16} /> : <Image size={16} />}</span><div><strong>{shot?.shot_code ?? "项目"} · {taskTypeLabel(task.task_type)}</strong><small>{task.prompt.slice(0, 30)}</small><time>{new Date(task.created_at).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })}</time></div><StatusPill status={task.status} /></button>; })}</div>}</div>
-    </section>
-  </div><Inspector title="生成参数" subtitle={`${selected.shot_code} · ${selected.title}`}>
-    <div className="inspector-nav"><button onClick={() => selectShot(shots[Math.max(0, selectedIndex - 1)]!.id)} disabled={selectedIndex === 0}><ChevronLeft size={15} />上一个</button><button onClick={() => selectShot(shots[Math.min(shots.length - 1, selectedIndex + 1)]!.id)} disabled={selectedIndex === shots.length - 1}>下一个<ChevronRight size={15} /></button></div>
-    <div className="inspector-section"><div className="active-task-card">{activeGeneration ? <><LoaderCircle size={15} className="spin" /><div><strong>{taskTypeLabel(activeGeneration.task_type)} · {activeGeneration.progress.toFixed(0)}%</strong><ProgressBar value={activeGeneration.progress} /></div></> : <><span className={`ready-dot ${shotAsset ? "done" : ""}`}>{shotAsset ? <Check size={13} /> : <WandSparkles size={13} />}</span><div><strong>{shotAsset ? "已有可用关键帧" : "尚未生成关键帧"}</strong><small>{shotAsset ? "可继续生成视频，或重新生成新版本" : "建议先确认提示词"}</small></div></>}</div></div>
-    <div className="inspector-section"><h3 className="inspector-label"><SlidersHorizontal size={14} />生成设置</h3><label className="field compact"><span>图像提示词</span><textarea rows={6} value={prompt} onChange={(event) => setPrompt(event.target.value)} /></label><label className="field compact"><span>反向提示词（当前离线适配器不支持）</span><textarea rows={2} value={negative} disabled title="当前离线适配器不消费反向提示词" onChange={(event) => setNegative(event.target.value)} /></label><div className="field-row"><label className="field compact"><span>宽度</span><select value={width} onChange={(event) => setWidth(Number(event.target.value))}><option value={1280}>1280</option><option value={1024}>1024</option><option value={768}>768</option></select></label><label className="field compact"><span>高度</span><select value={height} onChange={(event) => setHeight(Number(event.target.value))}><option value={720}>720</option><option value={768}>768</option><option value={1024}>1024</option></select></label></div><label className="field compact"><span>随机种子 <small>-1 表示每次变化</small></span><input type="number" value={seed} onChange={(event) => setSeed(Number(event.target.value))} /></label></div>
-    <div className="inspector-section"><h3 className="inspector-label"><Cpu size={14} />模型与策略</h3><div className="model-choice"><span className="model-symbol"><Sparkles size={15} /></span><div><strong>本地离线概念帧引擎</strong><small>local-procedural-v1 · 免费 · 无网络</small></div><i className="available-dot" /></div><p className="model-description">无需 API Key，可生成程序化概念帧与可剪辑动画，用于完整验证创作流程。接入 ComfyUI 或云端模型后，只需替换适配器。</p></div>
-    {message && <div className="inline-message">{message}</div>}<div className="inspector-actions vertical"><button className="btn btn-primary btn-block" onClick={() => imageGenerate.mutate()} disabled={imageGenerate.isPending || selected.is_locked} title={selected.is_locked ? "镜头已锁定，请先在分镜工作台解锁" : undefined}><WandSparkles size={15} />{imageGenerate.isPending ? "正在提交…" : selected.is_locked ? "镜头已锁定" : shotAsset ? "重新生成关键帧" : "生成关键帧"}</button><button className="btn btn-secondary btn-block" onClick={() => videoGenerate.mutate()} disabled={videoGenerate.isPending || !shotAsset || selected.is_locked} title={selected.is_locked ? "镜头已锁定，请先在分镜工作台解锁" : undefined}><Film size={15} />{videoGenerate.isPending ? "正在提交…" : "生成视频镜头"}</button>{taskAssetNeedsRetry(tasks, selected.id) && <button className="btn btn-ghost btn-block" onClick={() => { const fail = tasks.find((task) => task.status === "failed" && task.shot_id === selected.id); if (fail) void api.tasks.retry(projectId, fail.id).then(refresh); }}><RotateCcw size={14} />重试失败任务</button>}</div>
-    <div className="inspector-tip"><Lightbulb size={15} /><p>当前为离线演示适配器：生成结果可播放、可渲染，但不代表真实 AI 模型的画面质量。模型边界与业务层已经解耦。</p></div>
-  </Inspector></div>;
+function capabilities(model: ModelRecord | undefined): Record<string, unknown> {
+  return model?.capabilities && typeof model.capabilities === "object" ? model.capabilities as Record<string, unknown> : {};
 }
 
-function taskAssetNeedsRetry(tasks: ProjectOutletContext["detail"]["tasks"], shotId: string) { return tasks.some((task) => task.status === "failed" && task.shot_id === shotId); }
+function supportedTasks(model: ModelRecord | undefined): string[] {
+  const tasks = capabilities(model).supported_tasks;
+  return Array.isArray(tasks) ? tasks.map(String) : [];
+}
+
+function requestModelId(model: ModelRecord | undefined) {
+  return model?.registered ? String(model.id) : String(model?.model_id ?? "local-procedural-v1");
+}
+
+function activeAsset(assets: Asset[]) {
+  const candidates = assets.filter((asset) => asset.review_status !== "reject");
+  return candidates.find((asset) => asset.is_primary) ?? candidates.find((asset) => asset.review_status === "approve") ?? candidates[0];
+}
+
+function reviewLabel(asset: Asset) {
+  return asset.review_status === "approve" ? "已通过" : asset.review_status === "reject" ? "已拒绝" : "待审核";
+}
+
+function traceValue(value: unknown, fallback = "—") {
+  if (value == null || value === "") return fallback;
+  return typeof value === "object" ? JSON.stringify(value) : String(value);
+}
+
+export function GenerationPage() {
+  const { projectId, detail } = useOutletContext<ProjectOutletContext>();
+  const shots = detail.shots;
+  const tasks = detail.tasks.filter((task) => task.task_type === "image_generation" || task.task_type === "video_generation");
+  const queryClient = useQueryClient();
+  const models = useModels();
+  const selectedId = useUiStore((state) => state.selectedShotId);
+  const selectShot = useUiStore((state) => state.selectShot);
+  const [prompt, setPrompt] = useState("");
+  const [videoPrompt, setVideoPrompt] = useState("");
+  const [imageNegative, setImageNegative] = useState("deformed face, inconsistent costume, watermark, text");
+  const [videoNegative, setVideoNegative] = useState("flicker, deformed face, watermark, text");
+  const [width, setWidth] = useState<ImageSize>(1280);
+  const [height, setHeight] = useState<ImageSize>(720);
+  const [seed, setSeed] = useState(-1);
+  const [imageModelId, setImageModelId] = useState("local-procedural-v1");
+  const [videoModelId, setVideoModelId] = useState("local-procedural-v1");
+  const [generationMode, setGenerationMode] = useState<"image_to_video" | "text_to_video">("image_to_video");
+  const [duration, setDuration] = useState(4);
+  const [fps, setFps] = useState(24);
+  const [videoWidth, setVideoWidth] = useState(960);
+  const [videoHeight, setVideoHeight] = useState(540);
+  const [videoSeed, setVideoSeed] = useState(-1);
+  const [selectedAssetId, setSelectedAssetId] = useState<string | null>(null);
+  const [reviewComment, setReviewComment] = useState("");
+  const [batch, setBatch] = useState<{ current: number; total: number } | null>(null);
+  const [videoPlaying, setVideoPlaying] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
+  const refresh = () => queryClient.invalidateQueries({ queryKey: queryKeys.project(projectId) });
+  const selected = shots.find((shot) => shot.id === selectedId) ?? shots[0];
+  const selectedIndex = selected ? shots.findIndex((shot) => shot.id === selected.id) : 0;
+
+  useEffect(() => {
+    if (!selected) return;
+    setPrompt(selected.image_prompt);
+    setVideoPrompt(selected.video_prompt);
+    setDuration(Math.max(1, Math.min(30, Math.round((selected.end_time - selected.start_time) * 10) / 10)));
+    setVideoPlaying(false);
+    setSelectedAssetId(null);
+    if (!selectedId) selectShot(selected.id);
+  }, [selected?.id, selectedId, selectShot]);
+
+  const allModels = models.data ?? [];
+  const imageModels = allModels.filter((model) => String(model.model_type) === "image" && model.enabled !== false);
+  const videoModels = allModels.filter((model) => String(model.model_type) === "video" && model.enabled !== false);
+  const imageModel = imageModels.find((model) => requestModelId(model) === imageModelId);
+  const videoModel = videoModels.find((model) => requestModelId(model) === videoModelId);
+  const imageLoaded = Boolean(imageModel?.loaded);
+  const videoLoaded = Boolean(videoModel?.loaded);
+  const videoTasks = supportedTasks(videoModel);
+  const imageSupportsNegative = Boolean(capabilities(imageModel).supports_negative_prompt);
+  const videoSupportsNegative = Boolean(capabilities(videoModel).supports_negative_prompt);
+
+  useEffect(() => {
+    if (!videoModel) return;
+    if (!videoTasks.includes(generationMode)) {
+      if (videoTasks.includes("image_to_video")) setGenerationMode("image_to_video");
+      else if (videoTasks.includes("text_to_video")) setGenerationMode("text_to_video");
+    }
+  }, [videoModel?.id, generationMode, videoTasks.join("|")]);
+
+  const keyframes = useMemo(() => shots.filter((shot) => detail.assets.some((asset) => asset.metadata?.shot_id === shot.id && asset.asset_type === "image")).length, [detail.assets, shots]);
+  const videos = shots.filter((shot) => detail.assets.some((asset) => asset.metadata?.shot_id === shot.id && asset.asset_type === "video")).length;
+  const shotAssets = selected ? detail.assets.filter((asset) => asset.metadata?.shot_id === selected.id && (asset.asset_type === "image" || asset.asset_type === "video")) : [];
+  const imageCandidates = shotAssets.filter((asset) => asset.asset_type === "image");
+  const videoCandidates = shotAssets.filter((asset) => asset.asset_type === "video");
+  const activeKeyframe = activeAsset(imageCandidates);
+  const activeVideo = activeAsset(videoCandidates);
+  const displayAsset = shotAssets.find((asset) => asset.id === selectedAssetId) ?? activeVideo ?? activeKeyframe;
+  const activeGeneration = tasks.find((task) => task.status === "running" || task.status === "queued");
+  const imageMetadata = displayAsset?.metadata ?? {};
+
+  useEffect(() => setReviewComment(displayAsset?.review_comment ?? ""), [displayAsset?.id, displayAsset?.review_comment]);
+
+  const imageGenerate = useMutation({
+    mutationFn: () => api.shots.generateImage(projectId, selected!.id, { prompt, negativePrompt: imageSupportsNegative ? imageNegative : "", width, height, seed, modelId: requestModelId(imageModel) }),
+    onSuccess: () => { setMessage(`关键帧任务已使用 ${String(imageModel?.name ?? "所选模型")} 进入队列，结果会保存为新的素材版本`); void refresh(); },
+    onError: (error) => setMessage(error.message),
+  });
+  const videoGenerate = useMutation({
+    mutationFn: () => api.shots.generateVideo(projectId, selected!.id, { prompt: videoPrompt, negativePrompt: videoSupportsNegative ? videoNegative : "", generationMode, duration, fps, width: videoWidth, height: videoHeight, seed: videoSeed, modelId: requestModelId(videoModel) }),
+    onSuccess: () => { setMessage(`视频任务已使用 ${String(videoModel?.name ?? "所选模型")} 进入队列，模式：${generationMode === "image_to_video" ? "图生视频" : "文生视频"}`); void refresh(); },
+    onError: (error) => setMessage(error.message),
+  });
+  const review = useMutation({
+    mutationFn: (decision: "approve" | "reject") => api.shots.reviewAsset(projectId, displayAsset!.id, decision, reviewComment),
+    onSuccess: (asset) => { setMessage(`${asset.asset_type === "image" ? "关键帧" : "视频"}已${asset.review_status === "approve" ? "通过并设为主素材" : "拒绝，后续生成与自动剪辑将跳过它"}`); void refresh(); },
+    onError: (error) => setMessage(error.message),
+  });
+  const retry = useMutation({
+    mutationFn: (taskId: string) => api.tasks.retry(projectId, taskId),
+    onSuccess: () => { setMessage("失败任务已按原提示词、模型和参数重新进入队列"); void refresh(); },
+    onError: (error) => setMessage(error.message),
+  });
+
+  function chooseShot(shotId: string, assetId: string | null = null) { selectShot(shotId); setSelectedAssetId(assetId); setVideoPlaying(false); }
+
+  async function batchGenerate() {
+    if (!imageLoaded) { setMessage("请先在模型管理中加载所选图像模型"); return; }
+    const withoutImage = shots.filter((shot) => !activeAsset(detail.assets.filter((asset) => asset.metadata?.shot_id === shot.id && asset.asset_type === "image")));
+    const missing = withoutImage.filter((shot) => !shot.is_locked);
+    const lockedSkipped = withoutImage.length - missing.length;
+    if (!missing.length) { setMessage(lockedSkipped ? `缺少可用关键帧的 ${lockedSkipped} 个镜头均已锁定，请先解锁` : "所有镜头都已有可用主关键帧，无需批量生成"); return; }
+    setBatch({ current: 0, total: missing.length });
+    try {
+      for (let index = 0; index < missing.length; index += 1) {
+        setBatch({ current: index + 1, total: missing.length });
+        await api.shots.generateImage(projectId, missing[index]!.id, { width, height, seed: seed < 0 ? -1 : seed + index, negativePrompt: imageSupportsNegative ? imageNegative : "", modelId: requestModelId(imageModel) });
+      }
+      setMessage(`已提交 ${missing.length} 个关键帧任务${lockedSkipped ? `，跳过 ${lockedSkipped} 个锁定镜头` : ""}，可在底部任务队列查看进度`);
+      await refresh();
+    } catch (error) { setMessage(error instanceof Error ? error.message : "批量生成提交失败"); }
+    setBatch(null);
+  }
+
+  if (!selected) return <div className="page-with-inspector"><div className="page-content"><PageHeader eyebrow="GENERATION STUDIO · KEYFRAMES & MOTION" title="画面生成" description="在统一视觉规范下，把分镜变成可直接进入时间轴的素材。" /><div className="empty-generation panel"><div className="generate-orb"><WandSparkles size={28} /></div><h2>还没有可生成的镜头</h2><p>先完成音乐驱动分镜，系统会自动带入每个镜头的角色、场景和连续性提示词。</p><Link to={`/projects/${projectId}/storyboard`} className="btn btn-primary">前往分镜设计<ArrowRight size={15} /></Link></div></div></div>;
+
+  const latestFailed = tasks.find((task) => task.status === "failed" && task.shot_id === selected.id);
+  return <div className="page-with-inspector"><div className="page-content generation-page">
+    <PageHeader eyebrow="GENERATION STUDIO · IMAGE & VIDEO MODELS" title="画面生成" description={`${keyframes} / ${shots.length} 个镜头已有主关键帧 · ${videos} 个视频镜头 · 显式选择已加载模型`} actions={<button className="btn btn-primary" onClick={() => void batchGenerate()} disabled={Boolean(batch) || !imageLoaded}>{batch ? <LoaderCircle size={15} className="spin" /> : <Layers3 size={15} />}{batch ? `正在提交 ${batch.current} / ${batch.total}` : "批量生成缺失关键帧"}</button>} />
+    {message && <div className="inline-message dismissible">{message}<button onClick={() => setMessage(null)}><X size={13} /></button></div>}
+    <div className="generation-stats"><div><span className="stat-icon amber"><Image size={16} /></span><div><strong>{keyframes}<small> / {shots.length}</small></strong><span>已有可用关键帧</span></div><ProgressBar value={keyframes / shots.length * 100} /></div><div><span className="stat-icon teal"><Video size={16} /></span><div><strong>{videos}<small> / {shots.length}</small></strong><span>动态镜头</span></div><ProgressBar value={videos / shots.length * 100} tone="teal" /></div><div><span className="stat-icon blue"><Clock3 size={16} /></span><div><strong>{tasks.filter((task) => task.status === "completed").length}</strong><span>已完成任务</span></div><small>模型与参数全部保留</small></div></div>
+    <section className="generation-workbench panel"><div className="generation-canvas"><div className="canvas-frame"><MediaSurface projectId={projectId} asset={displayAsset} index={selectedIndex} shot={selected} playing={videoPlaying && displayAsset?.asset_type === "video"} compact /><div className="canvas-top"><span><i />{displayAsset ? (displayAsset.asset_type === "video" ? "视频素材" : "关键帧") : "等待生成"}</span><span>{selected.shot_code} · {formatTime(selected.start_time)} — {formatTime(selected.end_time)}</span></div>{!displayAsset && <div className="canvas-empty"><span><WandSparkles size={22} /></span><strong>这个镜头还没有画面</strong><p>选择图像模型与参数，然后生成第一张关键帧。</p></div>}<div className="canvas-bottom"><div><strong>{selected.title}</strong><span>{selected.shot_size.replace("_", " ")} · {selected.emotion}</span></div><button onClick={() => setVideoPlaying((value) => !value)} disabled={displayAsset?.asset_type !== "video"} title={displayAsset?.asset_type === "video" ? (videoPlaying ? "暂停视频预览" : "播放视频预览") : "选择视频素材后可预览"}><Play size={15} fill="currentColor" /></button></div></div><div className="shot-filmstrip"><button className="strip-arrow" onClick={() => chooseShot(shots[Math.max(0, selectedIndex - 1)]!.id)} disabled={selectedIndex === 0}><ChevronLeft size={16} /></button><div className="strip-track">{shots.map((shot, index) => { const asset = activeAsset(detail.assets.filter((item) => item.metadata?.shot_id === shot.id && item.asset_type === "image")); return <button key={shot.id} className={shot.id === selected.id ? "active" : ""} onClick={() => chooseShot(shot.id)}><MediaSurface projectId={projectId} asset={asset} index={index} shot={shot} compact /><span>{shot.shot_code}</span>{asset && <i><Check size={9} /></i>}</button>; })}</div><button className="strip-arrow" onClick={() => chooseShot(shots[Math.min(shots.length - 1, selectedIndex + 1)]!.id)} disabled={selectedIndex === shots.length - 1}><ChevronRight size={16} /></button></div></div>
+      <div className="generation-history"><div className="panel-head"><div><span className="eyebrow">GENERATION HISTORY</span><h2>生成记录</h2></div><span className="chip">{tasks.length} 条</span></div>{tasks.length === 0 ? <div className="history-empty"><Sparkles size={20} /><span>还没有生成记录</span><small>每次生成都会保留模型、提示词、参数与结果资产，不会覆盖历史。</small></div> : <div className="history-list">{[...tasks].sort((left, right) => right.created_at.localeCompare(left.created_at)).slice(0, 8).map((task) => { const shot = shots.find((item) => item.id === task.shot_id); const output = (task as typeof task & { output_assets?: Array<{ id: string }> }).output_assets?.[0]?.id ?? null; return <button key={task.id} className={shot?.id === selected.id && (!selectedAssetId || output === selectedAssetId) ? "active" : ""} onClick={() => shot && chooseShot(shot.id, output)}><span className={`history-thumb ${task.task_type === "video_generation" ? "video" : "image"}`}>{task.task_type === "video_generation" ? <Video size={16} /> : <Image size={16} />}</span><div><strong>{shot?.shot_code ?? "项目"} · {taskTypeLabel(task.task_type)}</strong><small>{task.prompt.slice(0, 32)} · {task.provider} / {task.model_id}</small><time>{new Date(task.created_at).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })}</time></div><StatusPill status={task.status} /></button>; })}</div>}</div>
+    </section>
+  </div><Inspector title="生成与审核" subtitle={`${selected.shot_code} · ${selected.title}`}>
+    <div className="inspector-nav"><button onClick={() => chooseShot(shots[Math.max(0, selectedIndex - 1)]!.id)} disabled={selectedIndex === 0}><ChevronLeft size={15} />上一个</button><button onClick={() => chooseShot(shots[Math.min(shots.length - 1, selectedIndex + 1)]!.id)} disabled={selectedIndex === shots.length - 1}>下一个<ChevronRight size={15} /></button></div>
+    <div className="inspector-section"><div className="active-task-card">{activeGeneration ? <><LoaderCircle size={15} className="spin" /><div><strong>{taskTypeLabel(activeGeneration.task_type)} · {activeGeneration.progress.toFixed(0)}%</strong><ProgressBar value={activeGeneration.progress} /></div></> : <><span className={`ready-dot ${activeKeyframe ? "done" : ""}`}>{activeKeyframe ? <Check size={13} /> : <WandSparkles size={13} />}</span><div><strong>{activeKeyframe ? "已有可用主关键帧" : "尚未生成关键帧"}</strong><small>{activeKeyframe ? "可生成视频，或继续生成新版本" : "请选择已加载的图像模型"}</small></div></>}</div></div>
+
+    <div className="inspector-section"><h3 className="inspector-label"><Image size={14} />图像生成</h3><label className="field compact"><span>图像提示词</span><textarea rows={5} value={prompt} onChange={(event) => setPrompt(event.target.value)} /></label><label className="field compact"><span>反向提示词{imageSupportsNegative ? "" : "（所选适配器不支持）"}</span><textarea rows={2} value={imageNegative} disabled={!imageSupportsNegative} onChange={(event) => setImageNegative(event.target.value)} /></label><div className="field-row"><label className="field compact"><span>宽度</span><select value={width} onChange={(event) => setWidth(Number(event.target.value) as ImageSize)}><option value={1280}>1280</option><option value={1024}>1024</option><option value={768}>768</option></select></label><label className="field compact"><span>高度</span><select value={height} onChange={(event) => setHeight(Number(event.target.value) as ImageSize)}><option value={720}>720</option><option value={768}>768</option><option value={1024}>1024</option></select></label></div><label className="field compact"><span>随机种子 <small>-1 表示每次变化</small></span><input type="number" value={seed} onChange={(event) => setSeed(Number(event.target.value))} /></label><label className="field compact"><span>图像模型</span><select value={imageModelId} onChange={(event) => setImageModelId(event.target.value)}>{imageModels.map((model) => <option key={String(model.id)} value={requestModelId(model)} disabled={!model.loaded}>{String(model.name)} · {model.loaded ? "已加载" : "未加载"}</option>)}</select></label><p className="model-description">{imageModel ? `${String(imageModel.provider)} / ${String(imageModel.model_id ?? imageModel.id)}` : "没有启用的图像模型"}</p></div>
+
+    <div className="inspector-section"><h3 className="inspector-label"><Film size={14} />视频生成</h3><label className="field compact"><span>视频提示词</span><textarea rows={4} value={videoPrompt} onChange={(event) => setVideoPrompt(event.target.value)} /></label><label className="field compact"><span>反向提示词{videoSupportsNegative ? "" : "（所选适配器不支持）"}</span><textarea rows={2} value={videoNegative} disabled={!videoSupportsNegative} onChange={(event) => setVideoNegative(event.target.value)} /></label><label className="field compact"><span>生成模式</span><select value={generationMode} onChange={(event) => setGenerationMode(event.target.value as typeof generationMode)}><option value="image_to_video" disabled={!videoTasks.includes("image_to_video")}>图生视频 · 从主关键帧出发</option><option value="text_to_video" disabled={!videoTasks.includes("text_to_video")}>文生视频 · 直接使用提示词</option></select></label><div className="field-row"><label className="field compact"><span>时长（秒）</span><input type="number" min={1} max={30} step={0.5} value={duration} onChange={(event) => setDuration(Number(event.target.value))} /></label><label className="field compact"><span>帧率</span><select value={fps} onChange={(event) => setFps(Number(event.target.value))}><option value={24}>24</option><option value={25}>25</option><option value={30}>30</option></select></label></div><div className="field-row"><label className="field compact"><span>宽度</span><select value={videoWidth} onChange={(event) => setVideoWidth(Number(event.target.value))}><option value={960}>960</option><option value={1280}>1280</option><option value={1920}>1920</option></select></label><label className="field compact"><span>高度</span><select value={videoHeight} onChange={(event) => setVideoHeight(Number(event.target.value))}><option value={540}>540</option><option value={720}>720</option><option value={1080}>1080</option></select></label></div><label className="field compact"><span>视频随机种子 <small>-1 表示每次变化</small></span><input type="number" value={videoSeed} onChange={(event) => setVideoSeed(Number(event.target.value))} /></label><label className="field compact"><span>视频模型</span><select value={videoModelId} onChange={(event) => setVideoModelId(event.target.value)}>{videoModels.map((model) => <option key={String(model.id)} value={requestModelId(model)} disabled={!model.loaded}>{String(model.name)} · {model.loaded ? "已加载" : "未加载"}</option>)}</select></label><p className="model-description">{videoModel ? `${String(videoModel.provider)} / ${String(videoModel.model_id ?? videoModel.id)} · ${videoTasks.join(" / ")}` : "没有启用的视频模型"}</p></div>
+
+    {displayAsset && <div className="inspector-section"><h3 className="inspector-label"><ShieldCheck size={14} />生成结果审核</h3><div className="field-row">{[...imageCandidates, ...videoCandidates].map((asset, index) => <button key={asset.id} className={asset.id === displayAsset.id ? "btn btn-primary btn-small" : "btn btn-ghost btn-small"} onClick={() => { setSelectedAssetId(asset.id); setVideoPlaying(false); }}>{asset.asset_type === "image" ? "关键帧" : "视频"} {index + 1} · {reviewLabel(asset)}</button>)}</div><dl className="property-list"><div><dt>审核状态</dt><dd>{reviewLabel(displayAsset)}{displayAsset.is_primary ? " · 主素材" : ""}</dd></div><div><dt>提供方 / 模型</dt><dd>{traceValue(imageMetadata.provider)} / {traceValue(imageMetadata.model_id)}</dd></div><div><dt>模式</dt><dd>{traceValue(imageMetadata.generation_mode)}</dd></div><div><dt>实际尺寸</dt><dd>{displayAsset.width ?? "—"} × {displayAsset.height ?? "—"}</dd></div><div><dt>参数</dt><dd>{traceValue(imageMetadata.parameters ?? { seed: imageMetadata.seed })}</dd></div><div><dt>工作流摘要</dt><dd title={traceValue(imageMetadata.workflow_sha256)}>{String(imageMetadata.workflow_sha256 ?? "本地程序化").slice(0, 16)}</dd></div></dl><label className="field compact"><span>审核意见</span><textarea rows={2} value={reviewComment} onChange={(event) => setReviewComment(event.target.value)} disabled={selected.is_locked} placeholder="记录通过或拒绝的原因" /></label><div className="field-row"><button className="btn btn-primary btn-small" onClick={() => review.mutate("approve")} disabled={review.isPending || selected.is_locked || displayAsset.review_status === "approve"}><Check size={13} />通过并设为主素材</button><button className="btn btn-ghost btn-small" onClick={() => review.mutate("reject")} disabled={review.isPending || selected.is_locked || displayAsset.review_status === "reject"}><X size={13} />拒绝</button></div><p className="model-description">审核写入项目历史。拒绝的素材保留文件，但不会再用于图生视频或自动剪辑；镜头锁定时需先解锁。</p></div>}
+
+    <div className="inspector-section"><h3 className="inspector-label"><SlidersHorizontal size={14} />模型与策略</h3><div className="model-choice"><span className="model-symbol"><Cpu size={15} /></span><div><strong>{String(imageModel?.name ?? "未选择图像模型")}</strong><small>{imageLoaded ? "图像模型已加载" : "请先在模型管理页加载"} · {videoLoaded ? "视频模型已加载" : "视频模型未加载"}</small></div><i className={imageLoaded || videoLoaded ? "available-dot" : ""} /></div><p className="model-description">外部 ComfyUI 模型不会自动替换本地引擎。加载状态、连接或输出校验失败时，任务会明确失败并保留重试入口。</p></div>
+    {message && <div className="inline-message">{message}</div>}<div className="inspector-actions vertical"><button className="btn btn-primary btn-block" onClick={() => imageGenerate.mutate()} disabled={imageGenerate.isPending || selected.is_locked || !imageLoaded} title={selected.is_locked ? "镜头已锁定，请先在分镜工作台解锁" : !imageLoaded ? "请先加载图像模型" : undefined}><WandSparkles size={15} />{imageGenerate.isPending ? "正在提交…" : selected.is_locked ? "镜头已锁定" : activeKeyframe ? "生成新关键帧版本" : "生成关键帧"}</button><button className="btn btn-secondary btn-block" onClick={() => videoGenerate.mutate()} disabled={videoGenerate.isPending || selected.is_locked || !videoLoaded || !videoTasks.includes(generationMode) || (generationMode === "image_to_video" && !activeKeyframe)} title={selected.is_locked ? "镜头已锁定，请先在分镜工作台解锁" : !videoLoaded ? "请先加载视频模型" : generationMode === "image_to_video" && !activeKeyframe ? "图生视频需要一个未被拒绝的关键帧" : undefined}><Film size={15} />{videoGenerate.isPending ? "正在提交…" : generationMode === "image_to_video" ? "从主关键帧生成视频" : "从提示词生成视频"}</button>{latestFailed && <button className="btn btn-ghost btn-block" onClick={() => retry.mutate(latestFailed.id)} disabled={retry.isPending}><RotateCcw size={14} />{retry.isPending ? "正在重试…" : "按原参数重试失败任务"}</button>}</div>
+    <div className="inspector-tip"><Lightbulb size={15} /><p>{Boolean(imageModel?.registered) || Boolean(videoModel?.registered) ? "ComfyUI 输出会校验文件头与元数据；不会把无法解码的文件登记为可用素材。" : "当前选择的是离线程序化适配器，用于无模型环境下验证完整创作链路。"}</p></div>
+  </Inspector></div>;
+}

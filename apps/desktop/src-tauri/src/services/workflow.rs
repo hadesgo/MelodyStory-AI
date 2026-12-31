@@ -107,10 +107,10 @@ pub fn get_project_detail(state: &AppState, project_id: &str) -> CoreResult<Valu
 }
 
 fn list_assets(connection: &Connection, project_id: &str) -> CoreResult<Vec<Value>> {
-    let mut statement = connection.prepare("SELECT id,asset_type,relative_path,mime_type,file_size,checksum,width,height,duration,metadata_json,created_at FROM assets WHERE project_id=?1 ORDER BY created_at DESC")?;
+    let mut statement = connection.prepare("SELECT a.id,a.asset_type,a.relative_path,a.mime_type,a.file_size,a.checksum,a.width,a.height,a.duration,a.metadata_json,a.created_at,COALESCE((SELECT r.decision FROM reviews r WHERE r.project_id=a.project_id AND r.entity_type='asset' AND r.entity_id=a.id ORDER BY r.reviewed_at DESC,r.rowid DESC LIMIT 1),'pending'),COALESCE((SELECT r.comment FROM reviews r WHERE r.project_id=a.project_id AND r.entity_type='asset' AND r.entity_id=a.id ORDER BY r.reviewed_at DESC,r.rowid DESC LIMIT 1),''),EXISTS(SELECT 1 FROM shot_assets sa WHERE sa.asset_id=a.id AND sa.is_primary=1) FROM assets a WHERE a.project_id=?1 ORDER BY a.created_at DESC")?;
     let rows = statement.query_map(params![project_id], |row| {
         let metadata: String = row.get(9)?;
-        Ok(json!({"id":row.get::<_,String>(0)?,"project_id":project_id,"asset_type":row.get::<_,String>(1)?,"relative_path":row.get::<_,String>(2)?,"mime_type":row.get::<_,String>(3)?,"file_size":row.get::<_,i64>(4)?,"checksum":row.get::<_,String>(5)?,"width":row.get::<_,Option<i64>>(6)?,"height":row.get::<_,Option<i64>>(7)?,"duration":row.get::<_,Option<f64>>(8)?,"metadata":serde_json::from_str::<Value>(&metadata).unwrap_or_else(|_|json!({})),"created_at":row.get::<_,String>(10)?}))
+        Ok(json!({"id":row.get::<_,String>(0)?,"project_id":project_id,"asset_type":row.get::<_,String>(1)?,"relative_path":row.get::<_,String>(2)?,"mime_type":row.get::<_,String>(3)?,"file_size":row.get::<_,i64>(4)?,"checksum":row.get::<_,String>(5)?,"width":row.get::<_,Option<i64>>(6)?,"height":row.get::<_,Option<i64>>(7)?,"duration":row.get::<_,Option<f64>>(8)?,"metadata":serde_json::from_str::<Value>(&metadata).unwrap_or_else(|_|json!({})),"created_at":row.get::<_,String>(10)?,"review_status":row.get::<_,String>(11)?,"review_comment":row.get::<_,String>(12)?,"is_primary":row.get::<_,i64>(13)? != 0}))
     })?;
     Ok(rows.filter_map(Result::ok).collect())
 }
@@ -524,6 +524,16 @@ fn task_provenance(task_type: &str, parameters: &Value) -> (String, String, Stri
         "storyboard_generation" => ("MelodyStory", "local-storyboard-rules-v1", "1.0.0"),
         "shot_regeneration" => ("MelodyStory", "local-shot-rules-v1", "1.0.0"),
         "final_render" => ("MelodyStory", "ffmpeg", "system"),
+        "image_generation" | "video_generation" => {
+            if let Some(model_id) = parameters["model_id"]
+                .as_str()
+                .filter(|value| !value.is_empty() && *value != "local-procedural-v1")
+            {
+                ("Registered model", model_id, "registered")
+            } else {
+                ("MelodyStory", "local-procedural-v1", "1.0.0")
+            }
+        }
         _ => (
             "MelodyStory",
             parameters["model_id"]
@@ -547,7 +557,8 @@ fn insert_local_task(
 ) -> CoreResult<String> {
     let id = Uuid::new_v4().to_string();
     let (provider, model_id, model_version) = task_provenance(task.task_type, task.parameters);
-    connection.execute("INSERT INTO generation_tasks(id,project_id,parent_task_id,shot_id,task_type,provider,model_id,model_version,prompt,parameters_json,input_assets_json,output_assets_json,status,progress,retry_count,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'[]','queued',0,?12,?13)", params![id, project_id, task.parent, task.shot_id, task.task_type, provider, model_id, model_version, task.prompt, task.parameters.to_string(), task.input_assets.to_string(), task.retry_count, utc_now()])?;
+    let negative_prompt = task.parameters["negative_prompt"].as_str().unwrap_or("");
+    connection.execute("INSERT INTO generation_tasks(id,project_id,parent_task_id,shot_id,task_type,provider,model_id,model_version,prompt,negative_prompt,parameters_json,input_assets_json,output_assets_json,status,progress,retry_count,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'[]','queued',0,?13,?14)", params![id, project_id, task.parent, task.shot_id, task.task_type, provider, model_id, model_version, task.prompt, negative_prompt, task.parameters.to_string(), task.input_assets.to_string(), task.retry_count, utc_now()])?;
     connection.execute("INSERT INTO task_logs(id,task_id,level,message,created_at) VALUES(?1,?2,'info','任务已创建并持久化',?3)", params![Uuid::new_v4().to_string(), id, utc_now()])?;
     Ok(id)
 }
@@ -1009,9 +1020,18 @@ pub(crate) fn apply_task_result(
             ],
         )?;
     }
+    let result_provider = normalized_result["provider"]
+        .as_str()
+        .filter(|value| !value.trim().is_empty());
+    let result_model = normalized_result["model_id"]
+        .as_str()
+        .filter(|value| !value.trim().is_empty());
+    let result_version = normalized_result["model_version"]
+        .as_str()
+        .filter(|value| !value.trim().is_empty());
     let updated = tx.execute(
-        "UPDATE generation_tasks SET status='completed',progress=100,result_json=?2,output_assets_json=?3,error_json=NULL,finished_at=?4 WHERE id=?1 AND status IN ('created','queued','running')",
-        params![local_id, normalized_result.to_string(), outputs.to_string(), now],
+        "UPDATE generation_tasks SET status='completed',progress=100,result_json=?2,output_assets_json=?3,error_json=NULL,finished_at=?4,provider=COALESCE(?5,provider),model_id=COALESCE(?6,model_id),model_version=COALESCE(?7,model_version) WHERE id=?1 AND status IN ('created','queued','running')",
+        params![local_id, normalized_result.to_string(), outputs.to_string(), now, result_provider, result_model, result_version],
     )?;
     if updated != 1 {
         return Err(CoreError::TaskConflict("任务状态已变化".into()));
@@ -1861,6 +1881,97 @@ fn register_generated_asset(
     )
 }
 
+/// Record an explicit visual review and keep the primary shot asset consistent with it.
+/// Rejected files remain in history, while future video generation and timeline builds skip them.
+pub fn review_generated_asset(
+    state: &AppState,
+    project_id: &str,
+    asset_id: &str,
+    decision: &str,
+    comment: &str,
+) -> CoreResult<Value> {
+    if !matches!(decision, "approve" | "reject") {
+        return Err(CoreError::Invalid(
+            "素材审核结论仅支持 approve 或 reject".into(),
+        ));
+    }
+    let comment = comment.trim();
+    if comment.chars().count() > 1000 {
+        return Err(CoreError::Invalid("审核意见不能超过 1000 个字符".into()));
+    }
+    let mut connection = project_connection(state, project_id)?;
+    let target: Option<(String, String, String, bool)> = connection
+        .query_row(
+            "SELECT a.asset_type,sa.shot_id,sa.role,s.is_locked FROM assets a JOIN shot_assets sa ON sa.asset_id=a.id JOIN shots s ON s.id=sa.shot_id WHERE a.id=?1 AND a.project_id=?2 AND a.asset_type IN ('image','video') LIMIT 1",
+            params![asset_id, project_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get::<_, i64>(3)? != 0,
+                ))
+            },
+        )
+        .optional()?;
+    let (asset_type, shot_id, role, locked) = target.ok_or(CoreError::NotFound)?;
+    let expected_role = if asset_type == "image" {
+        "keyframe"
+    } else {
+        "video"
+    };
+    if role != expected_role {
+        return Err(CoreError::Invalid("素材角色与审核阶段不匹配".into()));
+    }
+    if locked {
+        return Err(CoreError::Locked);
+    }
+    let tx = connection.transaction()?;
+    record_review(
+        &tx,
+        project_id,
+        "asset",
+        asset_id,
+        if asset_type == "image" {
+            "image_review"
+        } else {
+            "video_review"
+        },
+        decision,
+        comment,
+    )?;
+    if decision == "approve" {
+        tx.execute(
+            "UPDATE shot_assets SET is_primary=CASE WHEN asset_id=?2 THEN 1 ELSE 0 END WHERE shot_id=?1 AND role=?3",
+            params![shot_id, asset_id, role],
+        )?;
+    } else {
+        tx.execute(
+            "UPDATE shot_assets SET is_primary=0 WHERE shot_id=?1 AND role=?2 AND asset_id=?3",
+            params![shot_id, role, asset_id],
+        )?;
+        let fallback: Option<String> = tx
+            .query_row(
+                "SELECT sa.asset_id FROM shot_assets sa WHERE sa.shot_id=?1 AND sa.role=?2 AND sa.asset_id<>?3 AND COALESCE((SELECT r.decision FROM reviews r WHERE r.project_id=?4 AND r.entity_type='asset' AND r.entity_id=sa.asset_id ORDER BY r.reviewed_at DESC,r.rowid DESC LIMIT 1),'pending')!='reject' ORDER BY CASE COALESCE((SELECT r.decision FROM reviews r WHERE r.project_id=?4 AND r.entity_type='asset' AND r.entity_id=sa.asset_id ORDER BY r.reviewed_at DESC,r.rowid DESC LIMIT 1),'pending') WHEN 'approve' THEN 0 ELSE 1 END,sa.order_index DESC LIMIT 1",
+                params![shot_id, role, asset_id, project_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(fallback_id) = fallback {
+            tx.execute(
+                "UPDATE shot_assets SET is_primary=CASE WHEN asset_id=?3 THEN 1 ELSE 0 END WHERE shot_id=?1 AND role=?2",
+                params![shot_id, role, fallback_id],
+            )?;
+        }
+    }
+    tx.commit()?;
+    let assets = list_assets(&connection, project_id)?;
+    assets
+        .into_iter()
+        .find(|asset| value_string(asset, "id") == asset_id)
+        .ok_or(CoreError::NotFound)
+}
+
 fn latest_json(connection: &Connection, sql: &str, project_id: &str) -> CoreResult<Value> {
     let raw: String = connection
         .query_row(sql, params![project_id], |row| row.get(0))
@@ -2415,6 +2526,23 @@ pub fn generate_shot_image(
     height: Option<u32>,
     seed: Option<i64>,
 ) -> CoreResult<Value> {
+    generate_shot_image_with_options(
+        state, project_id, shot_id, prompt, None, width, height, seed, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn generate_shot_image_with_options(
+    state: &AppState,
+    project_id: &str,
+    shot_id: &str,
+    prompt: Option<String>,
+    negative_prompt: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    seed: Option<i64>,
+    model_id: Option<String>,
+) -> CoreResult<Value> {
     let connection = project_connection(state, project_id)?;
     let root = project_path(state, project_id)?;
     let shot = get_shot(&connection, shot_id)?;
@@ -2424,7 +2552,17 @@ pub fn generate_shot_image(
     let selected_prompt = prompt
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| value_string(&shot, "image_prompt"));
-    let body = json!({"project_id":project_id,"project_dir":root.to_string_lossy(),"shot_id":shot_id,"shot_code":value_string(&shot,"shot_code"),"prompt":selected_prompt,"negative_prompt":"deformed face, inconsistent costume, watermark, random text","parameters":{"width":width.unwrap_or(1280),"height":height.unwrap_or(720),"seed":seed.unwrap_or(-1)},"model_id":"local-procedural-v1"});
+    let selected_negative = negative_prompt
+        .unwrap_or_else(|| "deformed face, inconsistent costume, watermark, random text".into());
+    let selected_model = model_id
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "local-procedural-v1".into());
+    let width = width.unwrap_or(1280);
+    let height = height.unwrap_or(720);
+    if !(256..=4096).contains(&width) || !(256..=4096).contains(&height) {
+        return Err(CoreError::Invalid("图像尺寸必须在 256 到 4096 之间".into()));
+    }
+    let body = json!({"project_id":project_id,"project_dir":root.to_string_lossy(),"shot_id":shot_id,"shot_code":value_string(&shot,"shot_code"),"prompt":selected_prompt,"negative_prompt":selected_negative,"parameters":{"width":width,"height":height,"seed":seed.unwrap_or(-1)},"model_id":selected_model});
     let local_id = insert_local_task(
         &connection,
         project_id,
@@ -2457,22 +2595,73 @@ pub fn generate_shot_video(
     shot_id: &str,
     prompt: Option<String>,
 ) -> CoreResult<Value> {
+    generate_shot_video_with_options(
+        state, project_id, shot_id, prompt, None, None, None, None, None, None, None, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn generate_shot_video_with_options(
+    state: &AppState,
+    project_id: &str,
+    shot_id: &str,
+    prompt: Option<String>,
+    negative_prompt: Option<String>,
+    generation_mode: Option<String>,
+    duration: Option<f64>,
+    fps: Option<u32>,
+    width: Option<u32>,
+    height: Option<u32>,
+    seed: Option<i64>,
+    model_id: Option<String>,
+) -> CoreResult<Value> {
     let connection = project_connection(state, project_id)?;
     let root = project_path(state, project_id)?;
     let shot = get_shot(&connection, shot_id)?;
     if shot["is_locked"].as_bool().unwrap_or(false) {
         return Err(CoreError::Locked);
     }
-    let source: Option<(String, String)> = connection.query_row("SELECT a.id,a.relative_path FROM shot_assets sa JOIN assets a ON a.id=sa.asset_id WHERE sa.shot_id=?1 AND sa.role='keyframe' ORDER BY sa.is_primary DESC,sa.order_index DESC LIMIT 1", params![shot_id], |row| Ok((row.get(0)?,row.get(1)?))).optional()?;
-    let (source_asset_id, source) =
-        source.ok_or_else(|| CoreError::Invalid("请先为该镜头生成关键帧".into()))?;
-    let duration = (shot["end_time"].as_f64().unwrap_or(4.0)
-        - shot["start_time"].as_f64().unwrap_or(0.0))
-    .clamp(1.0, 30.0);
+    let mode = generation_mode.unwrap_or_else(|| "image_to_video".into());
+    if !matches!(mode.as_str(), "image_to_video" | "text_to_video") {
+        return Err(CoreError::Invalid(
+            "视频生成模式仅支持 image_to_video 或 text_to_video".into(),
+        ));
+    }
+    let source: Option<(String, String)> = connection.query_row("SELECT a.id,a.relative_path FROM shot_assets sa JOIN assets a ON a.id=sa.asset_id WHERE sa.shot_id=?1 AND sa.role='keyframe' AND COALESCE((SELECT r.decision FROM reviews r WHERE r.project_id=?2 AND r.entity_type='asset' AND r.entity_id=a.id ORDER BY r.reviewed_at DESC,r.rowid DESC LIMIT 1),'pending')!='reject' ORDER BY sa.is_primary DESC,sa.order_index DESC LIMIT 1", params![shot_id, project_id], |row| Ok((row.get(0)?,row.get(1)?))).optional()?;
+    if mode == "image_to_video" && source.is_none() {
+        return Err(CoreError::Invalid(
+            "请先为该镜头批准或生成一个可用关键帧".into(),
+        ));
+    }
+    let source_asset_id = source.as_ref().map(|(id, _)| id.clone());
+    let source = source.map(|(_, path)| path);
+    let duration = duration.unwrap_or_else(|| {
+        (shot["end_time"].as_f64().unwrap_or(4.0) - shot["start_time"].as_f64().unwrap_or(0.0))
+            .clamp(1.0, 30.0)
+    });
+    if !duration.is_finite() || !(1.0..=30.0).contains(&duration) {
+        return Err(CoreError::Invalid("视频时长必须在 1 到 30 秒之间".into()));
+    }
+    let fps = fps.unwrap_or(24);
+    if !(12..=60).contains(&fps) {
+        return Err(CoreError::Invalid("视频帧率必须在 12 到 60 之间".into()));
+    }
+    let width = width.unwrap_or(960);
+    let height = height.unwrap_or(540);
+    if !(320..=3840).contains(&width) || !(180..=2160).contains(&height) {
+        return Err(CoreError::Invalid("视频尺寸超出支持范围".into()));
+    }
     let selected_prompt = prompt
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| value_string(&shot, "video_prompt"));
-    let body = json!({"project_id":project_id,"project_dir":root.to_string_lossy(),"shot_id":shot_id,"shot_code":value_string(&shot,"shot_code"),"prompt":selected_prompt,"source_image":source,"duration":duration,"fps":24,"width":960,"height":540,"model_id":"local-procedural-v1"});
+    let selected_negative = negative_prompt.unwrap_or_default();
+    let selected_model = model_id
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "local-procedural-v1".into());
+    let body = json!({"project_id":project_id,"project_dir":root.to_string_lossy(),"shot_id":shot_id,"shot_code":value_string(&shot,"shot_code"),"prompt":selected_prompt,"negative_prompt":selected_negative,"source_image":source,"generation_mode":mode,"duration":duration,"fps":fps,"width":width,"height":height,"parameters":{"seed":seed.unwrap_or(-1)},"model_id":selected_model});
+    let input_assets = source_asset_id
+        .map(|id| json!([{"id": id, "role": "keyframe"}]))
+        .unwrap_or_else(|| json!([]));
     let local_id = insert_local_task(
         &connection,
         project_id,
@@ -2483,7 +2672,7 @@ pub fn generate_shot_video(
             parameters: &body,
             parent: None,
             retry_count: 0,
-            input_assets: json!([{"id": source_asset_id, "role": "keyframe"}]),
+            input_assets,
         },
     )?;
     spawn_remote(
@@ -4336,7 +4525,7 @@ pub fn build_timeline(state: &AppState, project_id: &str) -> CoreResult<Value> {
         let shot_id = value_string(shot, "id");
         let start = shot["start_time"].as_f64().unwrap_or(0.0);
         let end = shot["end_time"].as_f64().unwrap_or(start + 4.0);
-        let selected: Option<(String,String,String)> = connection.query_row("SELECT a.id,a.relative_path,sa.role FROM shot_assets sa JOIN assets a ON a.id=sa.asset_id WHERE sa.shot_id=?1 AND sa.role IN ('video','keyframe') ORDER BY CASE sa.role WHEN 'video' THEN 0 ELSE 1 END,sa.is_primary DESC,sa.order_index DESC LIMIT 1", params![shot_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?;
+        let selected: Option<(String,String,String)> = connection.query_row("SELECT a.id,a.relative_path,sa.role FROM shot_assets sa JOIN assets a ON a.id=sa.asset_id WHERE sa.shot_id=?1 AND sa.role IN ('video','keyframe') AND COALESCE((SELECT r.decision FROM reviews r WHERE r.project_id=?2 AND r.entity_type='asset' AND r.entity_id=a.id ORDER BY r.reviewed_at DESC,r.rowid DESC LIMIT 1),'pending')!='reject' ORDER BY CASE sa.role WHEN 'video' THEN 0 ELSE 1 END,sa.is_primary DESC,sa.order_index DESC LIMIT 1", params![shot_id, project_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?;
         let (asset_id, relative, kind) = match selected {
             Some((id, path, role)) => (
                 Some(id),

@@ -12,10 +12,11 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from .adapters import ModelAdapter
+from .adapters import ModelAdapter, run_adapter
+from .comfy import ComfyUIAdapter, default_image_workflow, validate_workflow
 from .errors import ServiceError
 from .protocol import new_id, utc_now
-from .schemas import ModelRegisterRequest, ModelUpdateRequest
+from .schemas import GenerateImageRequest, GenerateVideoRequest, ModelRegisterRequest, ModelUpdateRequest
 
 
 _ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
@@ -63,6 +64,8 @@ class RegisteredModel:
     enabled: bool
     created_at: str
     updated_at: str
+    adapter_type: str = "openai_compatible"
+    workflow_json: dict[str, Any] | None = None
 
 
 class OpenAICompatibleTextAdapter(ModelAdapter):
@@ -176,11 +179,13 @@ class OpenAICompatibleTextAdapter(ModelAdapter):
 
 
 class ModelRegistry:
-    def __init__(self, state_dir: Path, builtins: list[ModelAdapter]):
+    def __init__(self, state_dir: Path, builtins: list[ModelAdapter], ffprobe: str = "ffprobe"):
         self.path = state_dir / "models.json"
         self.builtins = {f"{adapter.model_id}:{adapter.model_type}": adapter for adapter in builtins}
         self._records: dict[str, RegisteredModel] = {}
         self._loaded: set[str] = set(self.builtins)
+        self._adapters: dict[str, ModelAdapter] = {}
+        self.ffprobe = ffprobe
         self._load()
 
     def _load(self) -> None:
@@ -206,8 +211,12 @@ class ModelRegistry:
             raise ServiceError("INVALID_REQUEST", "credential_env 必须是环境变量名，不能填写真实密钥", 422)
         return _validated_endpoint(endpoint), credential_env
 
-    def _adapter(self, record: RegisteredModel) -> OpenAICompatibleTextAdapter:
-        return OpenAICompatibleTextAdapter(record)
+    def _adapter(self, record: RegisteredModel) -> ModelAdapter:
+        adapter = self._adapters.get(record.id)
+        if adapter is None:
+            adapter = ComfyUIAdapter(record, self.ffprobe) if record.adapter_type == "comfyui" else OpenAICompatibleTextAdapter(record)
+            self._adapters[record.id] = adapter
+        return adapter
 
     async def _public_registered(self, record: RegisteredModel) -> dict[str, Any]:
         capability = await self._adapter(record).get_capabilities()
@@ -254,12 +263,17 @@ class ModelRegistry:
 
     async def register(self, payload: ModelRegisterRequest) -> dict[str, Any]:
         endpoint, credential_env = self._validate_record_fields(payload.name, payload.provider, payload.model_name, payload.endpoint, payload.credential_env)
+        workflow = payload.workflow_json
+        if payload.adapter_type == "comfyui":
+            workflow = workflow if workflow is not None else default_image_workflow()
+            validate_workflow(workflow)
         stamp = utc_now()
         record = RegisteredModel(
-            id=f"http-llm-{new_id()[:8]}", name=payload.name.strip(), provider=payload.provider.strip(),
-            model_type="text", model_version=payload.model_version.strip(), deployment_type=payload.deployment_type,
+            id=f"{'comfy' if payload.adapter_type == 'comfyui' else 'http-llm'}-{new_id()[:8]}", name=payload.name.strip(), provider=payload.provider.strip(),
+            model_type=payload.model_type, model_version=payload.model_version.strip(), deployment_type=payload.deployment_type,
             endpoint=endpoint, model_name=payload.model_name.strip(), credential_env=credential_env,
             enabled=payload.enabled, created_at=stamp, updated_at=stamp,
+            adapter_type=payload.adapter_type, workflow_json=workflow,
         )
         self._records[record.id] = record
         self._save()
@@ -280,23 +294,37 @@ class ModelRegistry:
         model_name = changes.get("model_name")
         model_name = record.model_name if model_name is None else model_name
         endpoint, credential_env = self._validate_record_fields(name, provider, model_name, endpoint, credential_env)
+        next_workflow = changes["workflow_json"] if changes.get("workflow_json") is not None else record.workflow_json
+        if record.adapter_type == "comfyui" and next_workflow is None:
+            if record.model_type == "video":
+                raise ServiceError("INVALID_REQUEST", "视频模型必须保留 workflow_json", 422)
+            next_workflow = default_image_workflow()
+        if next_workflow is not None:
+            validate_workflow(next_workflow)
         previous_connection = (
             record.endpoint,
             record.model_name,
             record.deployment_type,
             record.credential_env,
+            record.adapter_type,
+            json.dumps(record.workflow_json, ensure_ascii=False, sort_keys=True) if record.workflow_json is not None else None,
         )
         for key, value in changes.items():
             if key not in {"endpoint", "credential_env"} and value is not None:
                 setattr(record, key, value.strip() if isinstance(value, str) else value)
         record.endpoint, record.credential_env, record.updated_at = endpoint, credential_env, utc_now()
+        if next_workflow is not None and record.workflow_json is None:
+            record.workflow_json = next_workflow
         if not record.enabled or previous_connection != (
             record.endpoint,
             record.model_name,
             record.deployment_type,
             record.credential_env,
+            record.adapter_type,
+            json.dumps(record.workflow_json, ensure_ascii=False, sort_keys=True) if record.workflow_json is not None else None,
         ):
             self._loaded.discard(model_id)
+        self._adapters.pop(model_id, None)
         self._save()
         return await self._public_registered(record)
 
@@ -305,6 +333,7 @@ class ModelRegistry:
             raise ServiceError("MODEL_UNAVAILABLE", "内置模型不可移除或模型不存在", 409)
         del self._records[model_id]
         self._loaded.discard(model_id)
+        self._adapters.pop(model_id, None)
         self._save()
         return {"removed": model_id}
 
@@ -359,3 +388,27 @@ class ModelRegistry:
         if not isinstance(text, str) or not text.strip():
             raise ServiceError("MODEL_UNAVAILABLE", "文本模型返回了空内容", 502)
         return text
+
+    def _generation_adapter(self, model_id: str, expected_type: str) -> ModelAdapter:
+        record = self._records.get(model_id)
+        if record is not None:
+            if record.model_type != expected_type:
+                raise ServiceError("INVALID_REQUEST", f"所选模型不是{('图像' if expected_type == 'image' else '视频')}模型", 422)
+            if not record.enabled:
+                raise ServiceError("MODEL_UNAVAILABLE", "所选模型已停用", 409)
+            if record.id not in self._loaded:
+                raise ServiceError("MODEL_UNAVAILABLE", "所选模型尚未加载，请先在模型管理中加载", 409)
+            return self._adapter(record)
+        plain_id = model_id.split(":", 1)[0] if ":" in model_id else model_id
+        for adapter in self.builtins.values():
+            if adapter.model_type == expected_type and adapter.model_id == plain_id:
+                return adapter
+        raise ServiceError("MODEL_UNAVAILABLE", "所选生成模型不存在或未注册", 404)
+
+    async def generate_image(self, request: GenerateImageRequest, progress: Any) -> dict[str, Any]:
+        adapter = self._generation_adapter(request.model_id, "image")
+        return await run_adapter(adapter, request, progress)
+
+    async def generate_video(self, request: GenerateVideoRequest, progress: Any) -> dict[str, Any]:
+        adapter = self._generation_adapter(request.model_id, "video")
+        return await run_adapter(adapter, request, progress)

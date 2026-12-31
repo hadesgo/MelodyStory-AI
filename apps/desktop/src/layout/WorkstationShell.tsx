@@ -73,7 +73,7 @@ export function WorkstationShell() {
             return <NavLink key={item.id} to={`/projects/${projectId}/${item.id}`} className={({ isActive }) => `nav-item ${isActive ? "active" : ""}`} title={sidebarCollapsed ? item.label : undefined}><Icon size={17} strokeWidth={1.7} /><span>{item.label}</span>{complete && <i className="nav-complete" />}</NavLink>;
           })}</div>)}
         </nav>
-        {!sidebarCollapsed && <div className="sidebar-foot"><div className="local-note"><span className="local-icon"><Layers3 size={15} /></span><div><strong>本地工程</strong><span>数据保存在此设备</span></div><i /></div><span className="version">MelodyStory AI · v0.3</span></div>}
+        {!sidebarCollapsed && <div className="sidebar-foot"><div className="local-note"><span className="local-icon"><Layers3 size={15} /></span><div><strong>本地工程</strong><span>数据保存在此设备</span></div><i /></div><span className="version">MelodyStory AI · v0.4</span></div>}
       </aside>
 
       <section className="workspace-center">

@@ -448,6 +448,8 @@ task_id
 | metadata_json | TEXT | 扩展元数据 |
 | created_at | TEXT | 创建时间 |
 
+V0.4 生成图像/视频的 `metadata_json` 保存适配器标准化结果，包含实际 `provider`、`model_id`、`model_version`、`generation_mode`、`prompt`、`negative_prompt`、尺寸、时长、种子、通用参数，以及 ComfyUI 任务的 `workflow_sha256` 和 `provider_prompt_id`。这些字段用于追溯，不改变资产类型或路径不变量。项目详情中的 `review_status`、`review_comment` 与 `is_primary` 是从 `reviews` 和 `shot_assets` 实时派生的读取字段，不重复持久化到 `assets`，因此不需要 V0.4 数据库迁移。
+
 ## 5.18 shot_assets
 
 镜头和资产关联表。
@@ -489,6 +491,8 @@ AI 生成任务表。
 | started_at | TEXT | 开始时间 |
 | finished_at | TEXT | 结束时间 |
 | created_at | TEXT | 创建时间 |
+
+图像和视频任务在提交时记录请求参数与所选 `model_id`；完成事务会把适配器结果中的实际 `provider`、`model_id`、`model_version` 回写任务投影列，并把同一规范化结果保存到 `result_json`。`negative_prompt` 与 `parameters_json` 保留用户输入，失败或取消不会登记输出资产，也不会修改旧素材。
 
 ## 5.20 timelines
 
@@ -554,6 +558,8 @@ AI 生成任务表。
 | decision | TEXT | approve/reject/revise |
 | comment | TEXT | 审核意见 |
 | reviewed_at | TEXT | 审核时间 |
+
+V0.4 生成素材审核使用 `entity_type = asset`、`entity_id = asset_id`，`stage` 为 `image_review` 或 `video_review`，`decision` 为 `approve` 或 `reject`。审核只追加记录；素材当前审核状态取同一资产按 `reviewed_at,rowid` 倒序的最新一条。`shot_assets.is_primary` 随之更新，拒绝主素材时按“已通过优先、其次未拒绝、最新排序优先”回退。锁定镜头拒绝审核变更。
 
 ## 5.24 project_versions
 

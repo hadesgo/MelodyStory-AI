@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -435,6 +436,7 @@ class GenerateImageRequest(StrictModel):
     negative_prompt: str = ""
     parameters: dict[str, Any] = Field(default_factory=dict)
     model_id: str = "local-procedural-v1"
+    generation_mode: Literal["text_to_image"] = "text_to_image"
 
 
 class GenerateVideoRequest(StrictModel):
@@ -443,7 +445,10 @@ class GenerateVideoRequest(StrictModel):
     shot_id: str
     shot_code: str
     prompt: str
-    source_image: str
+    source_image: str | None = None
+    generation_mode: Literal["image_to_video", "text_to_video"] = "image_to_video"
+    negative_prompt: str = ""
+    parameters: dict[str, Any] = Field(default_factory=dict)
     duration: float = Field(default=4, gt=0, le=30)
     fps: int = Field(default=24, ge=12, le=60)
     width: int = Field(default=960, ge=320, le=3840)
@@ -510,13 +515,30 @@ class TaskView(StrictModel):
 class ModelRegisterRequest(StrictModel):
     name: str = Field(min_length=1, max_length=80)
     provider: str = Field(min_length=1, max_length=80)
-    model_type: Literal["text"] = "text"
+    model_type: Literal["text", "image", "video"] = "text"
+    adapter_type: Literal["openai_compatible", "comfyui"] = "openai_compatible"
     model_version: str = Field(default="", max_length=80)
     deployment_type: Literal["cloud", "local"] = "cloud"
     endpoint: str = Field(min_length=4, max_length=500)
     model_name: str = Field(min_length=1, max_length=160)
     credential_env: str | None = Field(default=None, max_length=128)
     enabled: bool = True
+    workflow_json: dict[str, Any] | None = None
+
+    @model_validator(mode="after")
+    def validate_adapter(self):
+        if self.adapter_type == "openai_compatible" and self.model_type != "text":
+            raise ValueError("OpenAI 兼容协议当前只支持文本模型")
+        if self.adapter_type == "comfyui" and self.model_type == "text":
+            raise ValueError("ComfyUI 适配器只支持图像和视频模型")
+        if self.workflow_json is not None:
+            if self.adapter_type != "comfyui":
+                raise ValueError("workflow_json 只适用于 ComfyUI 适配器")
+            if len(json.dumps(self.workflow_json, ensure_ascii=False).encode("utf-8")) > 1_000_000:
+                raise ValueError("workflow_json 不能超过 1 MB")
+        if self.adapter_type == "comfyui" and self.model_type == "video" and not self.workflow_json:
+            raise ValueError("视频工作流必须显式注册 workflow_json")
+        return self
 
 
 class ModelUpdateRequest(StrictModel):
@@ -528,3 +550,4 @@ class ModelUpdateRequest(StrictModel):
     model_name: str | None = Field(default=None, min_length=1, max_length=160)
     credential_env: str | None = Field(default=None, max_length=128)
     enabled: bool | None = None
+    workflow_json: dict[str, Any] | None = None

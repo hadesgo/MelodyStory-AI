@@ -393,18 +393,22 @@ pub fn shot_image_generate(
     project_id: String,
     shot_id: String,
     prompt: Option<String>,
+    negative_prompt: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
     seed: Option<i64>,
+    model_id: Option<String>,
 ) -> ApiResponse<Value> {
-    envelope(workflow::generate_shot_image(
+    envelope(workflow::generate_shot_image_with_options(
         &state,
         &project_id,
         &shot_id,
         prompt,
+        negative_prompt,
         width,
         height,
         seed,
+        model_id,
     ))
 }
 
@@ -414,12 +418,45 @@ pub fn shot_video_generate(
     project_id: String,
     shot_id: String,
     prompt: Option<String>,
+    negative_prompt: Option<String>,
+    generation_mode: Option<String>,
+    duration: Option<f64>,
+    fps: Option<u32>,
+    width: Option<u32>,
+    height: Option<u32>,
+    seed: Option<i64>,
+    model_id: Option<String>,
 ) -> ApiResponse<Value> {
-    envelope(workflow::generate_shot_video(
+    envelope(workflow::generate_shot_video_with_options(
         &state,
         &project_id,
         &shot_id,
         prompt,
+        negative_prompt,
+        generation_mode,
+        duration,
+        fps,
+        width,
+        height,
+        seed,
+        model_id,
+    ))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn generation_asset_review(
+    state: State<'_, AppState>,
+    project_id: String,
+    asset_id: String,
+    decision: String,
+    comment: Option<String>,
+) -> ApiResponse<Value> {
+    envelope(workflow::review_generated_asset(
+        &state,
+        &project_id,
+        &asset_id,
+        &decision,
+        comment.as_deref().unwrap_or(""),
     ))
 }
 

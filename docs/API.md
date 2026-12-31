@@ -205,6 +205,9 @@ interface ProjectSettings {
 | shot_get | 获取镜头 |
 | shot_update | 修改镜头 |
 | shot_regenerate | 提交单镜头重生成任务；保持镜头 ID、顺序和时间槽，锁定镜头拒绝 |
+| shot_image_generate | 提交关键帧任务；可指定已加载图像模型、提示词、反向提示词、尺寸与种子 |
+| shot_video_generate | 提交视频任务；可指定已加载视频模型、图生/文生模式、时长、帧率、尺寸与种子 |
+| generation_asset_review | 审核生成素材；通过并设为主素材或拒绝，拒绝项保留文件但从后续选择排除 |
 | shot_reorder | 重排镜头并把内容移动到目标时间槽 |
 | shot_duplicate | 复制镜头并拆分原镜头时长 |
 | shot_delete | 删除未锁定镜头并扩展相邻镜头保持覆盖 |
@@ -319,7 +322,7 @@ interface ProjectSettings {
 
 创建音乐分析任务。
 
-请求：
+请求（Rust 内部还会补充 `project_dir`、`shot_id` 与 `shot_code`）：
 
 ```json
 {
@@ -534,10 +537,10 @@ interface ProjectSettings {
 
 ```json
 {
-  "model_id": "uuid",
-  "prompt": "",
-  "negative_prompt": "",
-  "reference_assets": [],
+  "model_id": "comfy-uuid 或 local-procedural-v1",
+  "generation_mode": "text_to_image",
+  "prompt": "雨夜站台，暖色逆光",
+  "negative_prompt": "水印, 文字",
   "parameters": {
     "width": 1024,
     "height": 1024,
@@ -546,7 +549,7 @@ interface ProjectSettings {
 }
 ```
 
-返回任务 ID。
+返回任务 ID。`model_id` 指向注册模型时，模型必须已启用并已加载；未注册、未加载、停用、凭证缺失、服务失败或输出无效都会使任务失败，不会改用 `local-procedural-v1`。结果同时写入任务 `result_json` 与资产 `metadata_json`，包含实际 `provider`、`model_id`、`model_version`、尺寸、种子、提示词、参数和 ComfyUI `workflow_sha256`。
 
 ## 5.7 视频生成接口
 
@@ -556,19 +559,22 @@ interface ProjectSettings {
 
 ```json
 {
-  "model_id": "uuid",
+  "model_id": "comfy-uuid 或 local-procedural-v1",
   "generation_mode": "image_to_video",
-  "prompt": "",
-  "reference_assets": [],
+  "source_image": "assets/generated/images/S001_abcd.png",
+  "prompt": "镜头缓慢推进，雨滴在光里闪烁",
+  "negative_prompt": "闪烁, 文字",
+  "duration": 4,
+  "fps": 24,
+  "width": 960,
+  "height": 540,
   "parameters": {
-    "duration": 5,
-    "fps": 24,
-    "resolution": "720p"
+    "seed": 42
   }
 }
 ```
 
-具体参数由模型适配器根据模型能力进行验证和转换。
+`generation_mode` 为 `image_to_video` 时 `source_image` 必填，Rust 只选择当前主关键帧且跳过已拒绝素材；为 `text_to_video` 时可省略 `source_image`。`local-procedural-v1` 仅支持图生视频并会明确拒绝文生视频。ComfyUI 视频工作流必须由 `/models/register` 显式注册；结果必须含 MP4/WebM 容器头，并通过 FFprobe 读取实际尺寸和时长后才返回成功。
 
 ## 5.8 模型管理接口
 
@@ -582,7 +588,25 @@ interface ProjectSettings {
 
 ### POST /models/register
 
-注册模型。
+注册外部模型。文本模型使用 `adapter_type = "openai_compatible"`、`model_type = "text"`；图像与视频模型使用 `adapter_type = "comfyui"`、`model_type = "image" | "video"`。ComfyUI 示例：
+
+```json
+{
+  "name": "本地 SDXL 图像工作流",
+  "provider": "ComfyUI",
+  "model_type": "image",
+  "adapter_type": "comfyui",
+  "model_version": "sdxl-base-1.0",
+  "deployment_type": "local",
+  "endpoint": "http://127.0.0.1:8188",
+  "model_name": "sdxl_base_1.0.safetensors",
+  "credential_env": null,
+  "workflow_json": null,
+  "enabled": true
+}
+```
+
+`workflow_json` 使用 ComfyUI API 的 `{节点ID: {class_type, inputs}}` 格式。图像模型省略时服务构造标准 Checkpoint 工作流，`model_name` 作为 `{{checkpoint}}`；视频模型必须显式提供工作流。允许的占位符仅为 `{{prompt}}`、`{{negative_prompt}}`、`{{seed}}`、`{{width}}`、`{{height}}`、`{{checkpoint}}`、`{{source_image}}`、`{{duration}}`、`{{fps}}`；未知占位符、非对象节点或超过 1 MB 的工作流会被拒绝。凭证字段只允许环境变量名，不能填写真实密钥。
 
 ### POST /models/{model_id}/test
 
@@ -590,13 +614,13 @@ interface ProjectSettings {
 
 ### POST /models/{model_id}/load
 
-通过 `/models` 验证地址与凭证，并把外部文本模型标记为已加载。注册模型不会自动加载；故事生成和局部重写只接受已加载且启用的模型。每次 Python 服务重启后需要重新加载外部模型，避免在未验证连接状态时静默调用。
+文本模型通过 `/models`、ComfyUI 模型通过 `/system_stats` 验证地址与凭证，并标记为已加载。注册模型不会自动加载；故事生成、局部重写、图像和视频生成都只接受对应类型、已加载且启用的模型。每次 Python 服务重启后需要重新加载外部模型，避免在未验证连接状态时静默调用。
 
 ### POST /models/{model_id}/unload
 
 卸载外部模型。后续新提交的后台任务会返回 `MODEL_UNAVAILABLE`；卸载前已经进入模型适配器的 HTTP 调用可能最多运行到适配器超时，并按其正常结果或错误结束。
 
-模型适配器不跟随 HTTP 重定向。注册、测试、加载和故事调用只要收到 `3xx` 就按 `MODEL_UNAVAILABLE` 失败，Bearer 凭证不会发送到重定向目标。
+模型适配器不跟随 HTTP 重定向。注册、测试、加载、文本调用以及 ComfyUI 的工作流提交、上传、轮询和结果下载只要收到 `3xx` 就按 `MODEL_UNAVAILABLE` 失败，Bearer 凭证不会发送到重定向目标。ComfyUI 取消会调用 `/interrupt` 并把该 `prompt_id` 从 `/queue` 删除；取消失败不会伪造完成结果。
 
 ### GET /models/{model_id}/capabilities
 
@@ -628,6 +652,23 @@ interface ProjectSettings {
 - task_type
 - status
 - model_id
+
+## 5.10 生成素材审核
+
+### Tauri `generation_asset_review`
+
+参数：
+
+```json
+{
+  "project_id": "uuid",
+  "asset_id": "uuid",
+  "decision": "approve",
+  "comment": "人物面部与服装颜色保持连续"
+}
+```
+
+`decision` 只接受 `approve` 或 `reject`。Rust 验证素材属于当前项目、是关联镜头的 `keyframe` 或 `video`，并在镜头未锁定时写入 `reviews`（`entity_type = asset`、阶段为 `image_review` 或 `video_review`）。`approve` 把该结果设为对应角色主素材；`reject` 保留文件和历史，清除该结果的主素材标记，并优先回退到已通过版本，其次回退到未拒绝版本。项目详情的素材会增加 `review_status`、`review_comment` 与 `is_primary`。后续图生视频选择和自动时间轴构建都会排除最新审核为 `reject` 的素材。
 
 # 6. WebSocket 事件协议
 
