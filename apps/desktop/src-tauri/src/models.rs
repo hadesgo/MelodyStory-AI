@@ -83,6 +83,8 @@ pub struct StoryRequest {
     pub candidate_count: Option<u32>,
     pub story_options: Option<StoryOptionsRequest>,
     pub model_id: Option<String>,
+    pub quality_tier: Option<String>,
+    pub max_cost_usd: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]

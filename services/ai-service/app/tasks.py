@@ -57,6 +57,7 @@ class TaskManager:
         self._by_idempotency: dict[str, str] = {}
         self._futures: dict[str, asyncio.Task[Any]] = {}
         self._work: dict[str, TaskWork] = {}
+        self._cancel_requested: set[str] = set()
         self._semaphore = asyncio.Semaphore(max_workers)
         self._lock = asyncio.Lock()
         self._default_timeout_seconds = float(default_timeout_seconds)
@@ -186,7 +187,7 @@ class TaskManager:
             except TimeoutError:
                 task.status, task.stage = "failed", "timeout"
                 message = f"任务执行超过 {task.timeout_seconds:g} 秒，已终止"
-                task.error = {"code": "TASK_TIMEOUT", "message": message, "details": {"timeout_seconds": task.timeout_seconds}}
+                task.error = {"code": "TASK_TIMEOUT", "message": message, "details": {"timeout_seconds": task.timeout_seconds, "cancellation_confirmed": True}}
                 task.message, task.finished_at = message, utc_now()
                 self._log(task, "error", message)
             except asyncio.CancelledError:
@@ -201,16 +202,37 @@ class TaskManager:
                     task.finished_at = utc_now()
                     self._log(task, "info", "任务已取消")
             except ServiceError as exc:
-                task.status, task.stage = "failed", "failed"
-                task.error = {"code": exc.code, "message": exc.message, "details": exc.details}
-                task.message, task.finished_at = exc.message, utc_now()
-                self._log(task, "error", f"{exc.code}: {exc.message}")
+                if exc.code == "TASK_CANCEL_FAILED" and self._shutting_down:
+                    task.status, task.stage = "failed", "interrupted"
+                    task.error = {"code": "TASK_INTERRUPTED", "message": "服务关闭，任务等待重试", "details": {"cleanup_error": exc.message}}
+                    task.message, task.finished_at = str(task.error["message"]), utc_now()
+                    self._log(task, "error", f"TASK_INTERRUPTED: {task.message}")
+                elif exc.code == "TASK_CANCEL_FAILED" and task_id not in self._cancel_requested:
+                    task.status, task.stage = "failed", "timeout"
+                    message = f"任务执行超过 {task.timeout_seconds:g} 秒；远端停止未能确认"
+                    task.error = {
+                        "code": "TASK_TIMEOUT",
+                        "message": message,
+                        "details": {
+                            "timeout_seconds": task.timeout_seconds,
+                            "cancellation_confirmed": False,
+                            "cleanup_error": exc.message,
+                        },
+                    }
+                    task.message, task.finished_at = message, utc_now()
+                    self._log(task, "error", message)
+                else:
+                    task.status, task.stage = "failed", "failed"
+                    task.error = {"code": exc.code, "message": exc.message, "details": exc.details}
+                    task.message, task.finished_at = exc.message, utc_now()
+                    self._log(task, "error", f"{exc.code}: {exc.message}")
             except Exception as exc:  # defensive boundary around adapter output
                 task.status, task.stage = "failed", "failed"
                 task.error = {"code": "INTERNAL_ERROR", "message": str(exc)}
                 task.message, task.finished_at = str(exc), utc_now()
                 self._log(task, "error", str(exc))
             finally:
+                self._cancel_requested.discard(task_id)
                 self._save()
                 self._notify(task)
 
@@ -251,6 +273,7 @@ class TaskManager:
         elif future and not future.done():
             # Let the running coroutine unwind and ask its provider to stop.
             # Only the adapter can confirm whether remote execution actually stopped.
+            self._cancel_requested.add(task_id)
             future.cancel()
             await asyncio.gather(future, return_exceptions=True)
         if task.status == "running":

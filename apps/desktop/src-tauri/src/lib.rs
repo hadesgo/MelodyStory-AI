@@ -301,11 +301,15 @@ mod tests {
                 "endingType": "hopeful",
                 "characterCount": "auto",
                 "allowDialogue": false
-            }
+            },
+            "qualityTier": "standard",
+            "maxCostUsd": 0.25
         }))
         .expect("story request");
         assert_eq!(story.narrative_mode.as_deref(), Some("imagery_expansion"));
         assert_eq!(story.candidate_count, Some(1));
+        assert_eq!(story.quality_tier.as_deref(), Some("standard"));
+        assert_eq!(story.max_cost_usd, Some(0.25));
         assert_eq!(
             story
                 .story_options
@@ -332,6 +336,92 @@ mod tests {
         }))
         .expect("render options");
         assert_eq!(render.output_name.as_deref(), Some("mv.mp4"));
+    }
+
+    #[test]
+    fn generation_routing_request_is_validated_and_persisted_for_recovery() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let state = test_state(directory.path());
+        let project = services::create_project(
+            &state,
+            ProjectCreateInput {
+                name: "路由参数".into(),
+                description: None,
+                project_path: None,
+                settings: ProjectSettings::default(),
+            },
+        )
+        .expect("create project");
+        let connection = services::project_connection(&state, &project.id).expect("connection");
+        connection
+            .execute(
+                "INSERT INTO audio_analyses(id,project_id,version,bpm,duration,analysis_json,status,created_at) VALUES('analysis-routing',?1,1,120,4,'{\"id\":\"analysis-routing\"}','ready','2026-12-31T00:00:00Z')",
+                rusqlite::params![project.id],
+            )
+            .expect("analysis");
+        drop(connection);
+
+        let accepted = workflow::start_story(
+            &state,
+            &project.id,
+            crate::models::StoryRequest {
+                narrative_mode: None,
+                story_style: None,
+                candidate_count: None,
+                story_options: None,
+                model_id: None,
+                quality_tier: Some("Standard".into()),
+                max_cost_usd: Some(0.25),
+            },
+        )
+        .expect("routed story task");
+        let task_id = accepted["task_id"].as_str().expect("task id");
+        let connection = services::project_connection(&state, &project.id).expect("connection");
+        let (provider, model_id, parameters): (String, String, String) = connection
+            .query_row(
+                "SELECT provider,model_id,parameters_json FROM generation_tasks WHERE id=?1",
+                rusqlite::params![task_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("persisted parameters");
+        assert_eq!(provider, "Model Router");
+        assert_eq!(model_id, "auto:standard");
+        let parameters: serde_json::Value = serde_json::from_str(&parameters).expect("json");
+        assert_eq!(parameters["quality_tier"], "standard");
+        assert_eq!(parameters["max_cost_usd"], 0.25);
+        assert!(parameters["model_id"].is_null());
+
+        let invalid_tier = workflow::start_story(
+            &state,
+            &project.id,
+            crate::models::StoryRequest {
+                narrative_mode: None,
+                story_style: None,
+                candidate_count: None,
+                story_options: None,
+                model_id: None,
+                quality_tier: Some("ultra".into()),
+                max_cost_usd: None,
+            },
+        )
+        .expect_err("unknown quality tier");
+        assert!(matches!(invalid_tier, crate::error::CoreError::Invalid(_)));
+
+        let invalid_cost = workflow::start_story(
+            &state,
+            &project.id,
+            crate::models::StoryRequest {
+                narrative_mode: None,
+                story_style: None,
+                candidate_count: None,
+                story_options: None,
+                model_id: None,
+                quality_tier: Some("draft".into()),
+                max_cost_usd: Some(-0.01),
+            },
+        )
+        .expect_err("negative cost cap");
+        assert!(matches!(invalid_cost, crate::error::CoreError::Invalid(_)));
     }
 
     #[test]
@@ -2258,6 +2348,8 @@ mod tests {
                 candidate_count: None,
                 story_options: None,
                 model_id: None,
+                quality_tier: None,
+                max_cost_usd: None,
             },
         )
         .expect_err("locked story task");

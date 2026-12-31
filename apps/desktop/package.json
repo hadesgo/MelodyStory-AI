@@ -1,6 +1,6 @@
 {
   "name": "@melodystory/desktop",
-  "version": "0.5.0",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -11,8 +11,8 @@
     "tauri": "tauri"
   },
   "dependencies": {
-    "@melodystory/shared-types": "0.5.0",
-    "@melodystory/timeline-engine": "0.5.0",
+    "@melodystory/shared-types": "1.0.0",
+    "@melodystory/timeline-engine": "1.0.0",
     "@tanstack/react-query": "^5.109.0",
     "@tauri-apps/api": "^2.13.0",
     "@tauri-apps/plugin-dialog": "^2.9.0",

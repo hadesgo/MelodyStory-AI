@@ -244,7 +244,7 @@ def test_registered_text_model_generates_and_rewrites_only_the_selected_story_se
         with TestClient(app) as client:
             registered = client.post(
                 "/api/v1/models/register", headers=HEADERS,
-                json={"name": "故事测试模型", "provider": "本地测试", "model_type": "text", "deployment_type": "local", "endpoint": f"http://127.0.0.1:{server.server_port}/v1", "model_name": "test-chat"},
+                json={"name": "故事测试模型", "provider": "本地测试", "model_type": "text", "deployment_type": "local", "endpoint": f"http://127.0.0.1:{server.server_port}/v1", "model_name": "test-chat", "estimated_cost_usd": 0},
             ).json()["data"]
             model_id = registered["id"]
             loaded = client.post(f"/api/v1/models/{model_id}/load", headers=HEADERS).json()["data"]
@@ -280,6 +280,19 @@ def test_registered_text_model_generates_and_rewrites_only_the_selected_story_se
             ).json()
             failed = _wait(client, missing["data"]["task_id"])
             assert failed["status"] == "failed" and failed["error"]["code"] == "MODEL_UNAVAILABLE"
+
+            auto_started = client.post(
+                "/api/v1/projects/project-model/stories/generate", headers=HEADERS,
+                json={"analysis": analysis, "quality_tier": "standard", "max_cost_usd": 0.25},
+            ).json()
+            assert auto_started["success"], auto_started
+            auto_task = _wait(client, auto_started["data"]["task_id"])
+            assert auto_task["status"] == "completed", auto_task
+            auto_routing = auto_task["result"]["generation_meta"]["routing"]
+            assert auto_routing["policy"] == "auto"
+            assert auto_routing["selected_model_record_id"] == model_id
+            assert auto_routing["requested_tier"] == "standard"
+            assert auto_routing["max_cost_usd"] == 0.25
 
             client.post(f"/api/v1/models/{model_id}/unload", headers=HEADERS)
             unloaded = client.post(

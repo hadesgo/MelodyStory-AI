@@ -4,13 +4,15 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import socket
+import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .adapters import ModelAdapter, run_adapter
 from .comfy import ComfyUIAdapter, default_image_workflow, validate_workflow
@@ -20,6 +22,26 @@ from .schemas import GenerateImageRequest, GenerateVideoRequest, ModelRegisterRe
 
 
 _ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
+_QUALITY_RANK = {"draft": 0, "standard": 1, "cinematic": 2}
+
+
+def available_vram_gb() -> float:
+    """Return the largest detected GPU memory capacity without assuming CUDA is present."""
+    executable = shutil.which("nvidia-smi")
+    if not executable:
+        return 0.0
+    try:
+        completed = subprocess.run(
+            [executable, "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=True,
+        )
+        values = [float(line.strip()) / 1024 for line in completed.stdout.splitlines() if line.strip()]
+        return max(values, default=0.0)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return 0.0
 
 
 class _RejectRedirects(urllib.request.HTTPRedirectHandler):
@@ -66,6 +88,11 @@ class RegisteredModel:
     updated_at: str
     adapter_type: str = "openai_compatible"
     workflow_json: dict[str, Any] | None = None
+    quality_tier: str = "standard"
+    estimated_cost_usd: float | None = None
+    expected_latency_seconds: float = 0.0
+    min_vram_gb: float = 0.0
+    license_name: str = ""
 
 
 class OpenAICompatibleTextAdapter(ModelAdapter):
@@ -91,6 +118,11 @@ class OpenAICompatibleTextAdapter(ModelAdapter):
             "supports_seed": False,
             "deployment": self.record.deployment_type,
             "cost": "provider-dependent",
+            "quality_tier": self.record.quality_tier,
+            "estimated_cost_usd": self.record.estimated_cost_usd,
+            "expected_latency_seconds": self.record.expected_latency_seconds,
+            "min_vram_gb": self.record.min_vram_gb,
+            "license_name": self.record.license_name,
             "description": f"OpenAI 兼容文本模型 · {self.record.model_name}",
         }
 
@@ -179,13 +211,15 @@ class OpenAICompatibleTextAdapter(ModelAdapter):
 
 
 class ModelRegistry:
-    def __init__(self, state_dir: Path, builtins: list[ModelAdapter], ffprobe: str = "ffprobe"):
+    def __init__(self, state_dir: Path, builtins: list[ModelAdapter], ffprobe: str = "ffprobe", vram_probe: Callable[[], float] | None = None):
         self.path = state_dir / "models.json"
         self.builtins = {f"{adapter.model_id}:{adapter.model_type}": adapter for adapter in builtins}
         self._records: dict[str, RegisteredModel] = {}
         self._loaded: set[str] = set(self.builtins)
         self._adapters: dict[str, ModelAdapter] = {}
         self.ffprobe = ffprobe
+        self._vram_probe = vram_probe or available_vram_gb
+        self._available_vram: float | None = None
         self._load()
 
     def _load(self) -> None:
@@ -248,6 +282,11 @@ class ModelRegistry:
                 "status": "available",
                 "loaded": True,
                 "registered": False,
+                "quality_tier": "draft",
+                "estimated_cost_usd": 0.0,
+                "expected_latency_seconds": 2.0 if capability["model_type"] == "image" else 4.0,
+                "min_vram_gb": 0.0,
+                "license_name": "内置组件",
                 "capabilities": capability,
             })
         for record in self._records.values():
@@ -276,6 +315,9 @@ class ModelRegistry:
             endpoint=endpoint, model_name=payload.model_name.strip(), credential_env=credential_env,
             enabled=payload.enabled, created_at=stamp, updated_at=stamp,
             adapter_type=payload.adapter_type, workflow_json=workflow,
+            quality_tier=payload.quality_tier, estimated_cost_usd=payload.estimated_cost_usd,
+            expected_latency_seconds=payload.expected_latency_seconds,
+            min_vram_gb=payload.min_vram_gb, license_name=payload.license_name,
         )
         self._records[record.id] = record
         self._save()
@@ -376,6 +418,186 @@ class ModelRegistry:
         model = await self.get_model(model_id)
         return {"model_id": model_id, "status": model["status"], "loaded": model.get("loaded", False)}
 
+    async def _vram_capacity(self) -> float:
+        if self._available_vram is None:
+            self._available_vram = max(0.0, await asyncio.to_thread(self._vram_probe))
+        return self._available_vram
+
+    @staticmethod
+    def _resolution(value: Any) -> tuple[int, int] | None:
+        if not isinstance(value, str):
+            return None
+        match = re.fullmatch(r"\s*(\d+)\s*[x×]\s*(\d+)\s*", value.lower())
+        return (int(match.group(1)), int(match.group(2))) if match else None
+
+    @staticmethod
+    def _routing_reason(model: dict[str, Any], requested_tier: str, max_cost_usd: float | None) -> str:
+        deployment = "本地" if model.get("deployment_type") == "local" else "云端"
+        cost = ModelRegistry._estimated_cost(model)
+        budget = f"、单任务费用不超过 ${max_cost_usd:.2f}" if max_cost_usd is not None and cost is not None else ""
+        return f"自动路由选择{deployment}模型「{model.get('name')}」：满足{requested_tier}档能力要求{budget}"
+
+    @staticmethod
+    def _estimated_cost(model: dict[str, Any]) -> float | None:
+        value = model.get("estimated_cost_usd")
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            cost = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return cost if cost >= 0 and cost <= 1000 else None
+
+    async def route_model(
+        self,
+        task_type: str,
+        quality_tier: str,
+        max_cost_usd: float | None = None,
+        requirements: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Resolve one ready model without silently falling back to a lower tier or local engine."""
+        if task_type not in {"text", "image", "video"} or quality_tier not in _QUALITY_RANK:
+            raise ServiceError("INVALID_REQUEST", "模型路由需要有效的任务类型与质量档位", 422)
+        requirements = requirements or {}
+        models = await self.list_models()
+        expected_task = {"text": "chat_completions", "image": "text_to_image"}.get(task_type)
+        needed_width = requirements.get("width")
+        needed_height = requirements.get("height")
+        needed_duration = requirements.get("duration")
+        selected_task = requirements.get("generation_mode") if task_type == "video" else expected_task
+        if task_type == "video" and not selected_task:
+            selected_task = "image_to_video"
+
+        capable: list[dict[str, Any]] = []
+        for model in models:
+            if model.get("model_type") != task_type or not model.get("enabled") or not model.get("loaded"):
+                continue
+            capabilities = model.get("capabilities") if isinstance(model.get("capabilities"), dict) else {}
+            supported_tasks = capabilities.get("supported_tasks") if isinstance(capabilities.get("supported_tasks"), list) else []
+            if selected_task not in supported_tasks:
+                continue
+            if requirements.get("negative_prompt_required") and capabilities.get("supports_negative_prompt") is not True:
+                continue
+            if requirements.get("seed_required") and capabilities.get("supports_seed") is not True:
+                continue
+            maximum = self._resolution(capabilities.get("max_resolution"))
+            if maximum and isinstance(needed_width, (int, float)) and isinstance(needed_height, (int, float)):
+                if float(needed_width) > maximum[0] or float(needed_height) > maximum[1]:
+                    continue
+            max_duration = capabilities.get("max_duration")
+            if task_type == "video" and isinstance(max_duration, (int, float)) and isinstance(needed_duration, (int, float)):
+                if float(needed_duration) > float(max_duration):
+                    continue
+            local_vram_requirement = float(model.get("min_vram_gb") or 0) if model.get("deployment_type") == "local" else 0.0
+            if local_vram_requirement > 0 and local_vram_requirement > await self._vram_capacity():
+                continue
+            if _QUALITY_RANK.get(str(model.get("quality_tier") or "standard"), -1) < _QUALITY_RANK[quality_tier]:
+                continue
+            capable.append(model)
+        if not capable:
+            raise ServiceError(
+                "MODEL_UNAVAILABLE",
+                f"没有已启用并加载的模型满足 {task_type}/{quality_tier} 档要求，请检查模型能力、显存和加载状态",
+                409,
+            )
+        affordable = [
+            model
+            for model in capable
+            if max_cost_usd is None
+            or ((cost := self._estimated_cost(model)) is not None and cost <= max_cost_usd)
+        ]
+        if not affordable:
+            known_costs = [
+                (cost, model)
+                for model in capable
+                if (cost := self._estimated_cost(model)) is not None
+            ]
+            required = min((cost for cost, _ in known_costs), default=None)
+            unknown_models = [
+                str(model.get("id"))
+                for model in capable
+                if self._estimated_cost(model) is None
+            ]
+            detail = "缺少费用估价或因估价超过上限而无法证明合规"
+            if required is not None:
+                detail = f"最低单任务估价为 ${required:.2f}"
+            error_details: dict[str, Any] = {
+                "required_cost_usd": required,
+                "max_cost_usd": max_cost_usd,
+            }
+            if unknown_models:
+                error_details["unregistered_cost_models"] = unknown_models
+            raise ServiceError(
+                "MODEL_BUDGET_EXCEEDED",
+                f"满足{quality_tier}档的候选{detail}，不符合费用上限 ${max_cost_usd:.2f}",
+                409,
+                error_details,
+            )
+        local = [model for model in affordable if model.get("deployment_type") == "local"]
+        candidates = local or affordable
+        selected = min(
+            candidates,
+            key=lambda item: (
+                _QUALITY_RANK[str(item.get("quality_tier") or "standard")] - _QUALITY_RANK[quality_tier],
+                self._estimated_cost(item) if self._estimated_cost(item) is not None else float("inf"),
+                float(item.get("expected_latency_seconds") or 0),
+                str(item.get("id")),
+            ),
+        )
+        routing = {
+            "policy": "auto",
+            "task_type": task_type,
+            "requested_tier": quality_tier,
+            "selected_model_id": selected.get("model_id") or selected.get("id"),
+            "selected_model_record_id": selected.get("id"),
+            "selected_quality_tier": selected.get("quality_tier"),
+            "deployment_type": selected.get("deployment_type"),
+            "estimated_cost_usd": self._estimated_cost(selected),
+            "max_cost_usd": max_cost_usd,
+            "reason": self._routing_reason(selected, quality_tier, max_cost_usd),
+        }
+        return {"model": selected, "routing": routing}
+
+    async def routing_for_model(self, model_id: str, task_type: str, max_cost_usd: float | None = None) -> dict[str, Any]:
+        record = self._records.get(model_id)
+        model: dict[str, Any] | None = None
+        if record is not None:
+            if record.model_type != task_type:
+                raise ServiceError("INVALID_REQUEST", f"所选模型不是 {task_type} 模型", 422)
+            model = await self._public_registered(record)
+        else:
+            for candidate in await self.list_models():
+                if candidate.get("model_type") == task_type and model_id in {candidate.get("id"), candidate.get("model_id")}:
+                    model = candidate
+                    break
+        if model is None:
+            raise ServiceError("MODEL_UNAVAILABLE", "所选模型不存在或未注册", 404)
+        cost = self._estimated_cost(model)
+        if max_cost_usd is not None and (cost is None or cost > max_cost_usd):
+            message = (
+                "所选模型未登记费用估价，无法确认其符合单任务费用上限"
+                if cost is None
+                else f"所选模型单任务估价 ${cost:.2f} 超过费用上限 ${max_cost_usd:.2f}"
+            )
+            raise ServiceError(
+                "MODEL_BUDGET_EXCEEDED",
+                message,
+                409,
+                {"required_cost_usd": cost, "max_cost_usd": max_cost_usd},
+            )
+        return {
+            "policy": "explicit",
+            "task_type": task_type,
+            "requested_tier": None,
+            "selected_model_id": model.get("model_id") or model.get("id"),
+            "selected_model_record_id": model.get("id"),
+            "selected_quality_tier": model.get("quality_tier", "draft"),
+            "deployment_type": model.get("deployment_type", "local"),
+            "estimated_cost_usd": cost,
+            "max_cost_usd": max_cost_usd,
+            "reason": "用户显式指定模型；费用上限通过后执行",
+        }
+
     async def complete_text(self, model_id: str, messages: list[dict[str, str]]) -> str:
         """Invoke an explicitly selected registered text model without fallback."""
         record = self._records.get(model_id)
@@ -408,9 +630,50 @@ class ModelRegistry:
         raise ServiceError("MODEL_UNAVAILABLE", "所选生成模型不存在或未注册", 404)
 
     async def generate_image(self, request: GenerateImageRequest, progress: Any) -> dict[str, Any]:
-        adapter = self._generation_adapter(request.model_id, "image")
-        return await run_adapter(adapter, request, progress)
+        adapter, routing = await self._resolve_generation(request, "image")
+        result = await run_adapter(adapter, request, progress)
+        result["routing"] = routing
+        return result
 
     async def generate_video(self, request: GenerateVideoRequest, progress: Any) -> dict[str, Any]:
-        adapter = self._generation_adapter(request.model_id, "video")
-        return await run_adapter(adapter, request, progress)
+        adapter, routing = await self._resolve_generation(request, "video")
+        result = await run_adapter(adapter, request, progress)
+        result["routing"] = routing
+        return result
+
+    async def _resolve_generation(self, request: GenerateImageRequest | GenerateVideoRequest, expected_type: str) -> tuple[ModelAdapter, dict[str, Any]]:
+        if request.model_id:
+            adapter = self._generation_adapter(request.model_id, expected_type)
+            return adapter, await self.routing_for_model(request.model_id, expected_type, request.max_cost_usd)
+        if request.quality_tier:
+            raw_seed = request.parameters.get("seed") if isinstance(request.parameters, dict) else None
+            seed_required = False
+            if raw_seed is not None and not isinstance(raw_seed, bool):
+                try:
+                    seed_required = int(raw_seed) >= 0 and float(raw_seed).is_integer()
+                except (TypeError, ValueError, OverflowError):
+                    seed_required = False
+            requirements: dict[str, Any] = {
+                "width": request.width if expected_type == "video" else request.parameters.get("width"),
+                "height": request.height if expected_type == "video" else request.parameters.get("height"),
+                "negative_prompt_required": bool(request.negative_prompt.strip()),
+                "seed_required": seed_required,
+            }
+            if expected_type == "video":
+                requirements.update({"duration": request.duration, "generation_mode": request.generation_mode})
+            routed = await self.route_model(expected_type, request.quality_tier, request.max_cost_usd, requirements)
+            record_id = str(routed["model"]["id"])
+            return self._generation_adapter(record_id, expected_type), routed["routing"]
+        adapter = self._generation_adapter("local-procedural-v1", expected_type)
+        return adapter, {
+            "policy": "default-local",
+            "task_type": expected_type,
+            "requested_tier": None,
+            "selected_model_id": "local-procedural-v1",
+            "selected_model_record_id": f"local-procedural-v1:{expected_type}",
+            "selected_quality_tier": "draft",
+            "deployment_type": "local",
+            "estimated_cost_usd": 0.0,
+            "max_cost_usd": request.max_cost_usd,
+            "reason": "未指定模型或质量档位，沿用离线程序化适配器",
+        }

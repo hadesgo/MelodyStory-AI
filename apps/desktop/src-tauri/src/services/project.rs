@@ -63,7 +63,7 @@ pub(crate) fn read_registry(state: &AppState) -> CoreResult<BTreeMap<String, Str
     };
     if primary.exists() {
         match parse(&primary) {
-            Ok(registry) => return Ok(registry),
+            Ok(registry) => Ok(registry),
             Err(primary_error) if backup.exists() => parse(&backup).or(Err(primary_error)),
             Err(error) => Err(error),
         }

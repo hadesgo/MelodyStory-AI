@@ -302,6 +302,11 @@ class ComfyUIAdapter(ModelAdapter):
             "supports_seed": "seed" in markers,
             "deployment": self.record.deployment_type,
             "cost": "provider-dependent",
+            "quality_tier": self.record.quality_tier,
+            "estimated_cost_usd": self.record.estimated_cost_usd,
+            "expected_latency_seconds": self.record.expected_latency_seconds,
+            "min_vram_gb": self.record.min_vram_gb,
+            "license_name": self.record.license_name,
             "description": f"ComfyUI 工作流适配器 · {self.record.model_name}",
         }
 
@@ -310,32 +315,37 @@ class ComfyUIAdapter(ModelAdapter):
         return {"connected": True, "visible_models": 0, "system": system if isinstance(system, dict) else {}}
 
     async def validate_input(self, request: Any) -> None:
+        markers = set(_PLACEHOLDER.findall(json.dumps(self._workflow(), ensure_ascii=False)))
         if self.model_type == "image":
             if not isinstance(request, GenerateImageRequest):
                 raise ServiceError("INVALID_REQUEST", "图像模型需要图像生成请求", 422)
             if len(request.prompt) > 8000 or len(request.negative_prompt) > 4000:
                 raise ServiceError("INVALID_REQUEST", "提示词超过 ComfyUI 适配器安全上限", 422)
-            return
-        if not isinstance(request, GenerateVideoRequest):
-            raise ServiceError("INVALID_REQUEST", "视频模型需要视频生成请求", 422)
-        if len(request.prompt) > 8000 or len(request.negative_prompt) > 4000:
-            raise ServiceError("INVALID_REQUEST", "提示词超过 ComfyUI 适配器安全上限", 422)
-        markers = set(_PLACEHOLDER.findall(json.dumps(self._workflow(), ensure_ascii=False)))
-        requires_source = "source_image" in markers
-        if request.generation_mode == "image_to_video" and not requires_source:
-            raise ServiceError("INVALID_REQUEST", "所选工作流未声明 source_image，不能执行图生视频", 422)
-        if request.generation_mode == "text_to_video" and requires_source:
-            raise ServiceError("INVALID_REQUEST", "所选工作流要求 source_image，只能执行图生视频", 422)
-        if request.generation_mode == "image_to_video":
-            if not request.source_image:
-                raise ServiceError("INVALID_REQUEST", "图生视频请求缺少源关键帧", 422)
-            root = Path(request.project_dir).expanduser().resolve()
-            source = Path(request.source_image)
-            if not source.is_absolute():
-                source = root / source
-            source = source.resolve()
-            if not source.is_file() or not source.is_relative_to(root):
-                raise ServiceError("FILE_NOT_FOUND", "源关键帧不存在或不在项目目录内", 404)
+        else:
+            if not isinstance(request, GenerateVideoRequest):
+                raise ServiceError("INVALID_REQUEST", "视频模型需要视频生成请求", 422)
+            if len(request.prompt) > 8000 or len(request.negative_prompt) > 4000:
+                raise ServiceError("INVALID_REQUEST", "提示词超过 ComfyUI 适配器安全上限", 422)
+            requires_source = "source_image" in markers
+            if request.generation_mode == "image_to_video" and not requires_source:
+                raise ServiceError("INVALID_REQUEST", "所选工作流未声明 source_image，不能执行图生视频", 422)
+            if request.generation_mode == "text_to_video" and requires_source:
+                raise ServiceError("INVALID_REQUEST", "所选工作流要求 source_image，只能执行图生视频", 422)
+            if request.generation_mode == "image_to_video":
+                if not request.source_image:
+                    raise ServiceError("INVALID_REQUEST", "图生视频请求缺少源关键帧", 422)
+                root = Path(request.project_dir).expanduser().resolve()
+                source = Path(request.source_image)
+                if not source.is_absolute():
+                    source = root / source
+                source = source.resolve()
+                if not source.is_file() or not source.is_relative_to(root):
+                    raise ServiceError("FILE_NOT_FOUND", "源关键帧不存在或不在项目目录内", 404)
+        if request.negative_prompt.strip() and "negative_prompt" not in markers:
+            raise ServiceError("INVALID_REQUEST", "所选 ComfyUI 工作流未声明 negative_prompt，不能接收反向提示词", 422)
+        seed = _integer(request.parameters.get("seed"), -1, "seed", -(2**31), 2**32 - 1)
+        if seed >= 0 and "seed" not in markers:
+            raise ServiceError("INVALID_REQUEST", "所选 ComfyUI 工作流未声明 seed，不能固定随机种子", 422)
 
     async def submit(self, request: Any) -> dict[str, Any]:
         await self.validate_input(request)

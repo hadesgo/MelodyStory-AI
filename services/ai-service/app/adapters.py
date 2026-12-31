@@ -141,6 +141,10 @@ class LocalProceduralImageAdapter(ModelAdapter):
     async def get_capabilities(self) -> dict[str, Any]:
         return {"model_id": self.model_id, "model_type": self.model_type, "supported_tasks": ["text_to_image"], "supported_inputs": ["text"], "supported_outputs": ["image/png"], "max_resolution": "2048x2048", "supports_reference_images": False, "supports_character_reference": False, "supports_negative_prompt": False, "supports_seed": True, "deployment": "local", "cost": "free", "description": "离线程序化概念帧适配器；用于无模型环境下验证完整创作链路"}
 
+    async def validate_input(self, request: GenerateImageRequest) -> None:
+        if request.negative_prompt.strip():
+            raise ServiceError("INVALID_REQUEST", "local-procedural-v1 不消费反向提示词；请留空或选择声明支持的工作流", 422)
+
     async def submit(self, request: GenerateImageRequest) -> dict[str, Any]:
         return await asyncio.to_thread(create_procedural_keyframe, request, Path(request.project_dir))
 
@@ -187,6 +191,13 @@ class LocalProceduralVideoAdapter(ModelAdapter):
 
     async def get_capabilities(self) -> dict[str, Any]:
         return {"model_id": self.model_id, "model_type": self.model_type, "supported_tasks": ["image_to_video"], "supported_inputs": ["image/png", "image/jpeg"], "supported_outputs": ["video/mp4"], "max_resolution": "1920x1080", "max_duration": 30, "supports_reference_images": True, "supports_character_reference": False, "supports_negative_prompt": False, "supports_seed": False, "deployment": "local", "cost": "free", "description": "离线关键帧动画适配器，使用 FFmpeg 生成可渲染镜头"}
+
+    async def validate_input(self, request: GenerateVideoRequest) -> None:
+        if request.negative_prompt.strip():
+            raise ServiceError("INVALID_REQUEST", "local-procedural-v1 不消费反向提示词；请留空或选择声明支持的工作流", 422)
+        seed = _integer_parameter(request.parameters.get("seed"), -1, "seed")
+        if seed >= 0:
+            raise ServiceError("INVALID_REQUEST", "local-procedural-v1 不支持固定随机种子；请使用 -1 或选择声明支持的模型", 422)
 
     async def submit(self, request: GenerateVideoRequest) -> dict[str, Any]:
         return await create_procedural_video(request, Path(request.project_dir), self.ffmpeg)

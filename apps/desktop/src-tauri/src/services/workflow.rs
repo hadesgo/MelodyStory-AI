@@ -523,6 +523,10 @@ struct NewTask<'a> {
 }
 
 fn task_provenance(task_type: &str, parameters: &Value) -> (String, String, String) {
+    let auto_route = parameters["quality_tier"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .map(|tier| format!("auto:{tier}"));
     let (provider, model_id, model_version) = match task_type {
         "music_analysis" => ("MelodyStory", "melodystory-signal-v2", "2.0.0"),
         "story_generation" | "story_rewrite" => {
@@ -531,6 +535,8 @@ fn task_provenance(task_type: &str, parameters: &Value) -> (String, String, Stri
                 .filter(|value| !value.is_empty())
             {
                 ("Registered text model", model_id, "registered")
+            } else if let Some(model_id) = auto_route.as_deref() {
+                ("Model Router", model_id, "pending")
             } else {
                 ("MelodyStory", "local-story-rules-v1", "1.0.0")
             }
@@ -546,6 +552,8 @@ fn task_provenance(task_type: &str, parameters: &Value) -> (String, String, Stri
                     && !value.starts_with("local-procedural-v1:")
             }) {
                 ("Registered model", model_id, "registered")
+            } else if let Some(model_id) = auto_route.as_deref() {
+                ("Model Router", model_id, "pending")
             } else {
                 ("MelodyStory", "local-procedural-v1", "1.0.0")
             }
@@ -658,6 +666,10 @@ pub fn spawn_remote(
     spawn_remote_with_id(
         state, project_id, local_id, task_type, endpoint, body, shot_id, prompt, None,
     );
+}
+
+fn should_retry_poll_error(error: &CoreError, deadline: Instant) -> bool {
+    matches!(error, CoreError::ServiceUnavailable(_)) && Instant::now() < deadline
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -838,6 +850,11 @@ fn spawn_remote_with_id(
                             }
                         }
                     }
+                }
+                Err(error) if should_retry_poll_error(&error, deadline) => {
+                    // A transient loopback outage must not abandon a task that the
+                    // service may still be executing. Keep polling until the same
+                    // deadline as a running task, preserving the last real status.
                 }
                 Err(error) => {
                     mark_failed(&state, &project_id, &local_id, &error);
@@ -2109,6 +2126,31 @@ pub fn start_analysis(
     Ok(json!({"task_id":local_id,"status":"queued"}))
 }
 
+fn validated_quality_tier(value: Option<String>) -> CoreResult<Option<String>> {
+    let normalized = value
+        .map(|item| item.trim().to_ascii_lowercase())
+        .filter(|item| !item.is_empty());
+    if let Some(tier) = normalized.as_deref() {
+        if !matches!(tier, "draft" | "standard" | "cinematic") {
+            return Err(CoreError::Invalid(
+                "质量档位仅支持 draft、standard 或 cinematic".into(),
+            ));
+        }
+    }
+    Ok(normalized)
+}
+
+fn validated_max_cost(value: Option<f64>) -> CoreResult<Option<f64>> {
+    if let Some(cost) = value {
+        if !cost.is_finite() || !(0.0..=1000.0).contains(&cost) {
+            return Err(CoreError::Invalid(
+                "单任务费用上限必须在 0 到 1000 美元之间".into(),
+            ));
+        }
+    }
+    Ok(value)
+}
+
 pub fn start_story(state: &AppState, project_id: &str, request: StoryRequest) -> CoreResult<Value> {
     let _guard = project_io_guard(state)?;
     let connection = project_connection(state, project_id)?;
@@ -2124,6 +2166,8 @@ pub fn start_story(state: &AppState, project_id: &str, request: StoryRequest) ->
             "当前故事已锁定，请先解锁再重新生成".into(),
         ));
     }
+    let quality_tier = validated_quality_tier(request.quality_tier)?;
+    let max_cost_usd = validated_max_cost(request.max_cost_usd)?;
     let analysis = latest_json(&connection, "SELECT analysis_json FROM audio_analyses WHERE project_id=?1 ORDER BY created_at DESC LIMIT 1", project_id)?;
     let candidate_count = request.candidate_count.unwrap_or(1);
     if candidate_count != 1 {
@@ -2142,7 +2186,7 @@ pub fn start_story(state: &AppState, project_id: &str, request: StoryRequest) ->
         ),
         None => ("flexible".into(), json!("auto"), false),
     };
-    let body = json!({"analysis_id":analysis["id"],"analysis":analysis,"narrative_mode":request.narrative_mode.unwrap_or_else(||"imagery_expansion".into()),"story_style":request.story_style.unwrap_or_else(||"cinematic".into()),"story_options":{"ending_type":ending_type,"character_count":character_count,"allow_dialogue":allow_dialogue},"candidate_count":candidate_count,"model_id":request.model_id.filter(|value| !value.trim().is_empty())});
+    let body = json!({"analysis_id":analysis["id"],"analysis":analysis,"narrative_mode":request.narrative_mode.unwrap_or_else(||"imagery_expansion".into()),"story_style":request.story_style.unwrap_or_else(||"cinematic".into()),"story_options":{"ending_type":ending_type,"character_count":character_count,"allow_dialogue":allow_dialogue},"candidate_count":candidate_count,"model_id":request.model_id.filter(|value| !value.trim().is_empty()),"quality_tier":quality_tier,"max_cost_usd":max_cost_usd});
     let local_id = insert_local_task(
         &connection,
         project_id,
@@ -2622,7 +2666,7 @@ pub fn generate_shot_image(
     seed: Option<i64>,
 ) -> CoreResult<Value> {
     generate_shot_image_with_options(
-        state, project_id, shot_id, prompt, None, width, height, seed, None,
+        state, project_id, shot_id, prompt, None, width, height, seed, None, None, None,
     )
 }
 
@@ -2637,6 +2681,8 @@ pub fn generate_shot_image_with_options(
     height: Option<u32>,
     seed: Option<i64>,
     model_id: Option<String>,
+    quality_tier: Option<String>,
+    max_cost_usd: Option<f64>,
 ) -> CoreResult<Value> {
     let _guard = project_io_guard(state)?;
     let connection = project_connection(state, project_id)?;
@@ -2648,22 +2694,33 @@ pub fn generate_shot_image_with_options(
     let selected_prompt = prompt
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| value_string(&shot, "image_prompt"));
-    let selected_negative = negative_prompt
-        .unwrap_or_else(|| "deformed face, inconsistent costume, watermark, random text".into());
+    let quality_tier = validated_quality_tier(quality_tier)?;
+    let max_cost_usd = validated_max_cost(max_cost_usd)?;
+    let explicit_model = model_id.filter(|value| !value.trim().is_empty());
+    let selected_model = match explicit_model {
+        Some(id) => Some(id),
+        None if quality_tier.is_some() => None,
+        None => Some("local-procedural-v1".into()),
+    };
+    let selected_negative = negative_prompt.unwrap_or_else(|| match selected_model.as_deref() {
+        Some(model)
+            if model != "local-procedural-v1" && !model.starts_with("local-procedural-v1:") =>
+        {
+            "deformed face, inconsistent costume, watermark, random text".into()
+        }
+        _ => String::new(),
+    });
     if selected_prompt.chars().count() > 8000 || selected_negative.chars().count() > 4000 {
         return Err(CoreError::Invalid(
             "图像提示词不能超过 8000 字符，反向提示词不能超过 4000 字符".into(),
         ));
     }
-    let selected_model = model_id
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| "local-procedural-v1".into());
     let width = width.unwrap_or(1280);
     let height = height.unwrap_or(720);
     if !(256..=4096).contains(&width) || !(256..=4096).contains(&height) {
         return Err(CoreError::Invalid("图像尺寸必须在 256 到 4096 之间".into()));
     }
-    let body = json!({"project_id":project_id,"project_dir":root.to_string_lossy(),"shot_id":shot_id,"shot_code":value_string(&shot,"shot_code"),"prompt":selected_prompt,"negative_prompt":selected_negative,"parameters":{"width":width,"height":height,"seed":seed.unwrap_or(-1)},"model_id":selected_model});
+    let body = json!({"project_id":project_id,"project_dir":root.to_string_lossy(),"shot_id":shot_id,"shot_code":value_string(&shot,"shot_code"),"prompt":selected_prompt,"negative_prompt":selected_negative,"parameters":{"width":width,"height":height,"seed":seed.unwrap_or(-1)},"model_id":selected_model,"quality_tier":quality_tier,"max_cost_usd":max_cost_usd});
     let local_id = insert_local_task(
         &connection,
         project_id,
@@ -2697,7 +2754,8 @@ pub fn generate_shot_video(
     prompt: Option<String>,
 ) -> CoreResult<Value> {
     generate_shot_video_with_options(
-        state, project_id, shot_id, prompt, None, None, None, None, None, None, None, None,
+        state, project_id, shot_id, prompt, None, None, None, None, None, None, None, None, None,
+        None,
     )
 }
 
@@ -2715,6 +2773,8 @@ pub fn generate_shot_video_with_options(
     height: Option<u32>,
     seed: Option<i64>,
     model_id: Option<String>,
+    quality_tier: Option<String>,
+    max_cost_usd: Option<f64>,
 ) -> CoreResult<Value> {
     let _guard = project_io_guard(state)?;
     let connection = project_connection(state, project_id)?;
@@ -2762,10 +2822,15 @@ pub fn generate_shot_video_with_options(
             "视频提示词不能超过 8000 字符，反向提示词不能超过 4000 字符".into(),
         ));
     }
-    let selected_model = model_id
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| "local-procedural-v1".into());
-    let body = json!({"project_id":project_id,"project_dir":root.to_string_lossy(),"shot_id":shot_id,"shot_code":value_string(&shot,"shot_code"),"prompt":selected_prompt,"negative_prompt":selected_negative,"source_image":source,"generation_mode":mode,"duration":duration,"fps":fps,"width":width,"height":height,"parameters":{"seed":seed.unwrap_or(-1)},"model_id":selected_model});
+    let quality_tier = validated_quality_tier(quality_tier)?;
+    let max_cost_usd = validated_max_cost(max_cost_usd)?;
+    let explicit_model = model_id.filter(|value| !value.trim().is_empty());
+    let selected_model = match explicit_model {
+        Some(id) => Some(id),
+        None if quality_tier.is_some() => None,
+        None => Some("local-procedural-v1".into()),
+    };
+    let body = json!({"project_id":project_id,"project_dir":root.to_string_lossy(),"shot_id":shot_id,"shot_code":value_string(&shot,"shot_code"),"prompt":selected_prompt,"negative_prompt":selected_negative,"source_image":source,"generation_mode":mode,"duration":duration,"fps":fps,"width":width,"height":height,"parameters":{"seed":seed.unwrap_or(-1)},"model_id":selected_model,"quality_tier":quality_tier,"max_cost_usd":max_cost_usd});
     let input_assets = source_asset_id
         .map(|id| json!([{"id": id, "role": "keyframe"}]))
         .unwrap_or_else(|| json!([]));
@@ -5636,5 +5701,30 @@ pub fn restore_project(state: &AppState, backup_path: &str) -> CoreResult<Value>
             let _ = fs::remove_dir_all(&id);
             Err(error)
         }
+    }
+}
+
+#[cfg(test)]
+mod poll_recovery_tests {
+    use super::*;
+
+    #[test]
+    fn only_transient_unavailability_before_the_deadline_is_retried() {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        assert!(should_retry_poll_error(
+            &CoreError::ServiceUnavailable("loopback restarting".into()),
+            deadline
+        ));
+        assert!(!should_retry_poll_error(
+            &CoreError::Remote {
+                code: "TASK_NOT_FOUND".into(),
+                message: "missing".into(),
+            },
+            deadline
+        ));
+        assert!(!should_retry_poll_error(
+            &CoreError::ServiceUnavailable("expired".into()),
+            Instant::now() - Duration::from_secs(1)
+        ));
     }
 }

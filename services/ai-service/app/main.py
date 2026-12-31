@@ -244,9 +244,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if analysis is None:
                 stored = _find_model(stores.analyses, payload.analysis_id or "", "PROJECT_NOT_FOUND", tasks)
                 analysis = stored if isinstance(stored, MusicAnalysis) else MusicAnalysis.model_validate(stored)
-            if payload.model_id:
+            selected_model_id = payload.model_id
+            routing: dict[str, Any] | None = None
+            if selected_model_id:
+                routing = await model_registry.routing_for_model(selected_model_id, "text", payload.max_cost_usd)
+            elif payload.quality_tier:
+                await progress(28, "routing", f"按 {payload.quality_tier} 档筛选已加载的文本模型")
+                routed = await model_registry.route_model("text", payload.quality_tier, payload.max_cost_usd)
+                selected_model_id = str(routed["model"]["id"])
+                routing = routed["routing"]
+            if selected_model_id:
                 await progress(38, "model", "调用已选择的文本模型生成故事")
-                story = await generate_story_with_model(analysis, payload, model_registry, payload.model_id)
+                story = await generate_story_with_model(analysis, payload, model_registry, selected_model_id)
+                if payload.quality_tier or payload.max_cost_usd is not None:
+                    story.generation_meta["routing"] = routing
             else:
                 story = generate_story(analysis, payload)
             await progress(85, "validating", "校验故事结构与音乐映射")

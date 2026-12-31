@@ -10,6 +10,9 @@ class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
 
+QualityTier = Literal["draft", "standard", "cinematic"]
+
+
 class AnalyzeOptions(StrictModel):
     detect_structure: bool = True
     detect_beats: bool = True
@@ -129,6 +132,8 @@ class StoryGenerateRequest(StrictModel):
     story_options: StoryOptions = Field(default_factory=StoryOptions)
     candidate_count: int = Field(default=1, ge=1, le=4)
     model_id: str | None = None
+    quality_tier: QualityTier | None = None
+    max_cost_usd: float | None = Field(default=None, ge=0, le=1000)
 
     @model_validator(mode="after")
     def needs_analysis(self):
@@ -435,7 +440,9 @@ class GenerateImageRequest(StrictModel):
     prompt: str = Field(max_length=8000)
     negative_prompt: str = Field(default="", max_length=4000)
     parameters: dict[str, Any] = Field(default_factory=dict)
-    model_id: str = "local-procedural-v1"
+    model_id: str | None = None
+    quality_tier: QualityTier | None = None
+    max_cost_usd: float | None = Field(default=None, ge=0, le=1000)
     generation_mode: Literal["text_to_image"] = "text_to_image"
 
 
@@ -453,7 +460,9 @@ class GenerateVideoRequest(StrictModel):
     fps: int = Field(default=24, ge=12, le=60)
     width: int = Field(default=960, ge=320, le=3840)
     height: int = Field(default=540, ge=180, le=2160)
-    model_id: str = "local-procedural-v1"
+    model_id: str | None = None
+    quality_tier: QualityTier | None = None
+    max_cost_usd: float | None = Field(default=None, ge=0, le=1000)
 
 
 class RenderClip(StrictModel):
@@ -535,6 +544,11 @@ class ModelRegisterRequest(StrictModel):
     credential_env: str | None = Field(default=None, max_length=128)
     enabled: bool = True
     workflow_json: dict[str, Any] | None = None
+    quality_tier: QualityTier = "standard"
+    estimated_cost_usd: float | None = Field(default=None, ge=0, le=1000)
+    expected_latency_seconds: float = Field(default=0, ge=0, le=86400)
+    min_vram_gb: float = Field(default=0, ge=0, le=512)
+    license_name: str = Field(default="", max_length=120)
 
     @model_validator(mode="after")
     def validate_adapter(self):
@@ -562,3 +576,8 @@ class ModelUpdateRequest(StrictModel):
     credential_env: str | None = Field(default=None, max_length=128)
     enabled: bool | None = None
     workflow_json: dict[str, Any] | None = None
+    quality_tier: QualityTier | None = None
+    estimated_cost_usd: float | None = Field(default=None, ge=0, le=1000)
+    expected_latency_seconds: float | None = Field(default=None, ge=0, le=86400)
+    min_vram_gb: float | None = Field(default=None, ge=0, le=512)
+    license_name: str | None = Field(default=None, max_length=120)

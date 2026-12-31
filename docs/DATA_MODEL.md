@@ -580,7 +580,7 @@ V0.4 生成素材审核使用 `entity_type = asset`、`entity_id = asset_id`，`
 
 ## 5.25 model_configs
 
-模型配置表。
+模型配置的契约结构。当前运行实现由 Python 服务状态目录中的 `models.json` 原子持久化，不把供应商凭证或项目业务数据写入此表；项目任务、实际模型来源和路由结果仍由 Rust 写入项目数据库。
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
@@ -596,6 +596,8 @@ V0.4 生成素材审核使用 `entity_type = asset`、`entity_id = asset_id`，`
 | config_json | TEXT | 配置 |
 | enabled | INTEGER | 是否启用 |
 | created_at | TEXT | 创建时间 |
+
+运行期注册模型在通用配置外保留 `quality_tier`（`draft` / `standard` / `cinematic`）、`estimated_cost_usd`、`expected_latency_seconds`、`min_vram_gb` 和 `license_name`。它们是解释路由策略的用户登记元数据；旧记录缺少字段时按 `standard`、估价未知（`null`）、0、0、空字符串读取，不需要项目数据库迁移。估价未知不会当作 0，预算上限下必须拒绝或排除。`generation_tasks.parameters_json` 保存本次请求的 `quality_tier`、`max_cost_usd` 和显式/空 `model_id`，`result_json.routing` 保存实际选择、估价、预算上限和理由，以便任务恢复和生成追溯。
 
 密钥不能以明文形式保存在此表中。
 

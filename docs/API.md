@@ -123,10 +123,11 @@ Model Adapters
 | TASK_CONFLICT | 任务状态冲突 |
 | TASK_CANCELLED | 任务已取消 |
 | TASK_CANCEL_FAILED | 执行器或模型服务未能确认任务已经停止 |
-| TASK_TIMEOUT | 任务执行超过配置时限，已终止并释放媒体子进程 |
+| TASK_TIMEOUT | 任务执行超过配置时限；`details.cancellation_confirmed` 表示远端停止是否得到确认 |
 | TASK_INTERRUPTED | 服务关闭或重启中断了未完成任务，可重新创建或重试 |
 | MODEL_UNAVAILABLE | 模型不可用 |
 | MODEL_TIMEOUT | 模型调用超时 |
+| MODEL_BUDGET_EXCEEDED | 满足质量档位的模型缺少估价或估价超过单任务上限；显式模型也执行相同检查 |
 | RESOURCE_INSUFFICIENT | 资源不足 |
 | FILE_NOT_FOUND | 文件不存在 |
 | FILE_INVALID | 文件格式错误 |
@@ -397,11 +398,13 @@ interface ProjectSettings {
     "allow_dialogue": false
   },
   "candidate_count": 1,
-  "model_id": null
+  "model_id": null,
+  "quality_tier": null,
+  "max_cost_usd": null
 }
 ```
 
-`candidate_count` 当前只接受 `1`。`model_id` 为 `null`/省略时明确使用本地可复现规则引擎 `local-procedural-v1`；传入已注册文本模型 ID 时，模型必须已通过 `model_load` 连接并加载。服务发送完整歌词原文、音乐结构与歌词理解上下文，并要求模型返回受控 `StoryPlan`。服务负责分配人物、事件 ID 与音乐时间槽。模型缺失、未加载、停用、凭证缺失、HTTP 重定向、请求失败、非 JSON 或结构越界会令任务失败，不会回退到本地结果。任务结果中的 `generation_meta` 记录 `engine`、`model_id` 与提示词/输出契约版本。
+`candidate_count` 当前只接受 `1`。`model_id`、`quality_tier` 均为空时明确使用本地可复现规则引擎 `local-procedural-v1`；传入已注册文本模型 ID 时，模型必须已通过 `model_load` 连接并加载。只传 `quality_tier`（`draft`、`standard`、`cinematic`）时，服务只从已启用并加载、质量不低于目标档的注册文本模型中选择，优先本地模型，再比较档位接近度、估价和延迟；没有合格模型时任务失败，不会退回本地规则或降低档位。`max_cost_usd` 范围为 0–1000，对自动路由和显式模型都生效，超过时返回 `MODEL_BUDGET_EXCEEDED`。服务发送完整歌词原文、音乐结构与歌词理解上下文，并要求模型返回受控 `StoryPlan`。服务负责分配人物、事件 ID 与音乐时间槽。模型缺失、未加载、停用、凭证缺失、HTTP 重定向、请求失败、非 JSON 或结构越界会令任务失败，不会回退到本地结果。任务结果中的 `generation_meta` 记录 `engine`、`model_id` 与提示词/输出契约版本；使用自动路由或费用上限时还保存 `routing`。
 
 返回：
 
@@ -547,7 +550,9 @@ interface ProjectSettings {
 
 ```json
 {
-  "model_id": "comfy-uuid 或 local-procedural-v1",
+  "model_id": "comfy-uuid、local-procedural-v1，或 null 以启用质量档位路由",
+  "quality_tier": "standard",
+  "max_cost_usd": 0.25,
   "generation_mode": "text_to_image",
   "prompt": "雨夜站台，暖色逆光",
   "negative_prompt": "水印, 文字",
@@ -559,7 +564,7 @@ interface ProjectSettings {
 }
 ```
 
-返回任务 ID。`model_id` 指向注册模型时，模型必须已启用并已加载；未注册、未加载、停用、凭证缺失、服务失败或输出无效都会使任务失败，不会改用 `local-procedural-v1`。结果同时写入任务 `result_json` 与资产 `metadata_json`，包含实际 `provider`、`model_id`、`model_version`、尺寸、种子、提示词、参数和 ComfyUI `workflow_sha256`。
+返回任务 ID。`model_id` 指向注册模型时，模型必须已启用并已加载；`model_id` 为空且给出 `quality_tier` 时，服务检查任务类型、`text_to_image`、请求宽高、注册最低显存和费用上限，只选择质量不低于目标档的模型。本地合格模型优先；候选为空时失败，不会把高成本档降为草稿档或静默改用 `local-procedural-v1`。未注册、未加载、停用、凭证缺失、预算超限、服务失败或输出无效都会使任务失败。结果同时写入任务 `result_json` 与资产 `metadata_json`，包含实际 `provider`、`model_id`、`model_version`、尺寸、种子、提示词、参数和 ComfyUI `workflow_sha256`；`result_json.routing` 保存 `policy`、请求档位、选中档位、部署类型、估价、上限和选择理由。
 
 ## 5.7 视频生成接口
 
@@ -569,7 +574,9 @@ interface ProjectSettings {
 
 ```json
 {
-  "model_id": "comfy-uuid 或 local-procedural-v1",
+  "model_id": "comfy-uuid、local-procedural-v1，或 null 以启用质量档位路由",
+  "quality_tier": "cinematic",
+  "max_cost_usd": 1.5,
   "generation_mode": "image_to_video",
   "source_image": "assets/generated/images/S001_abcd.png",
   "prompt": "镜头缓慢推进，雨滴在光里闪烁",
@@ -584,7 +591,7 @@ interface ProjectSettings {
 }
 ```
 
-`generation_mode` 为 `image_to_video` 时 `source_image` 必填，Rust 只选择当前主关键帧且跳过已拒绝素材；为 `text_to_video` 时可省略 `source_image`。`local-procedural-v1` 仅支持图生视频并会明确拒绝文生视频。ComfyUI 视频工作流必须由 `/models/register` 显式注册；包含 `{{source_image}}` 的工作流只能执行图生视频，不包含该占位符的工作流只能执行文生视频，能力查询与提交校验保持一致。结果必须含 MP4/WebM 容器头，并通过 FFprobe 读取实际尺寸、时长、帧率与编码；仅接受可播放编码白名单（MP4：H.264/AV1，WebM：VP8/VP9/AV1）。
+`generation_mode` 为 `image_to_video` 时 `source_image` 必填，Rust 只选择当前主关键帧且跳过已拒绝素材；为 `text_to_video` 时可省略 `source_image`。`local-procedural-v1` 仅支持图生视频并会明确拒绝文生视频。自动路由还会校验视频工作流声明的 `supported_tasks`、最大时长和最大分辨率，因此仅声明图生视频的工作流不会被文生视频任务选中。ComfyUI 视频工作流必须由 `/models/register` 显式注册；包含 `{{source_image}}` 的工作流只能执行图生视频，不包含该占位符的工作流只能执行文生视频，能力查询与提交校验保持一致。结果必须含 MP4/WebM 容器头，并通过 FFprobe 读取实际尺寸、时长、帧率与编码；仅接受可播放编码白名单（MP4：H.264/AV1，WebM：VP8/VP9/AV1），并在 `routing` 中记录自动选模依据。
 
 ## 5.8 模型管理接口
 
@@ -612,11 +619,18 @@ interface ProjectSettings {
   "model_name": "sdxl_base_1.0.safetensors",
   "credential_env": null,
   "workflow_json": null,
-  "enabled": true
+  "enabled": true,
+  "quality_tier": "standard",
+  "estimated_cost_usd": 0,
+  "expected_latency_seconds": 8,
+  "min_vram_gb": 6,
+  "license_name": "按模型权重许可证填写"
 }
 ```
 
 `workflow_json` 使用 ComfyUI API 的 `{节点ID: {class_type, inputs}}` 格式。图像模型省略时服务构造标准 Checkpoint 工作流，`model_name` 作为 `{{checkpoint}}`；视频模型必须显式提供工作流。图像工作流仅允许 `{{prompt}}`、`{{negative_prompt}}`、`{{seed}}`、`{{width}}`、`{{height}}`、`{{checkpoint}}`；视频工作流额外允许 `{{source_image}}`、`{{duration}}`、`{{fps}}`。未知、大小写错误、未闭合或非对象节点的工作流会被拒绝。凭证字段只允许环境变量名，不能填写真实密钥。
+
+`quality_tier` 只接受 `draft`、`standard`、`cinematic`（默认 `standard`）。`estimated_cost_usd`（0–1000，省略或 `null` 表示未登记）、`expected_latency_seconds`（0–86400）和 `min_vram_gb`（0–512）是路由元数据，`license_name` 最长 120 字；这些字段都保存在模型注册表中并可经 `PATCH /models/{model_id}` 更新，旧版 `models.json` 缺少新字段时估价保持未知，档位按 `standard`、延迟与显存按 0、许可证为空。未登记估价在无预算限制时仍可运行但排序靠后；设置 `max_cost_usd` 时会因无法证明合规返回 `MODEL_BUDGET_EXCEEDED`，绝不会被假定为免费。估价是用户登记的单任务估算，不表示供应商实时报价或实际扣费；`min_vram_gb > 0` 的模型会在本机通过 `nvidia-smi` 探测最大显存容量，未检测到 NVIDIA GPU 或容量不足时不会被自动路由选中。内置离线程序化图像/视频引擎登记为 `draft` 档、零估价，用于本地优先的低成本草稿链路。非空反向提示词或显式非负种子只能交给能力声明为支持的适配器；本地程序化适配器或不含相应占位符的 ComfyUI 工作流会直接返回 `INVALID_REQUEST`。
 
 ### POST /models/{model_id}/test
 

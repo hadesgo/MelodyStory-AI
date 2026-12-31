@@ -197,3 +197,48 @@ def test_cancel_fails_loudly_when_adapter_cannot_confirm_provider_stop(tmp_path)
     assert result.status == "failed"
     assert result.error["code"] == "TASK_CANCEL_FAILED"
     assert attempts == 1
+
+
+def test_timeout_keeps_stable_timeout_code_when_provider_stop_cannot_be_confirmed(tmp_path):
+    class StuckTimeoutAdapter(ModelAdapter):
+        model_id = "timeout-fake"
+        model_type = "image"
+
+        def __init__(self):
+            self.submitted = asyncio.Event()
+            self.cancel_attempts = 0
+
+        async def get_capabilities(self):
+            return {}
+
+        async def submit(self, request):
+            self.submitted.set()
+            return {"task_id": "provider-timeout", "status": "queued"}
+
+        async def get_status(self, task_id):
+            return {"task_id": task_id, "status": "running", "progress": 30}
+
+        async def cancel(self, task_id):
+            self.cancel_attempts += 1
+            return False
+
+    async def scenario():
+        adapter = StuckTimeoutAdapter()
+        manager = TaskManager(tmp_path, 1, 0.03)
+
+        async def work(progress):
+            return await run_adapter(adapter, {"prompt": "test"}, progress)
+
+        task = await manager.submit("project-1", "image_generation", work)
+        await asyncio.wait_for(adapter.submitted.wait(), timeout=1)
+        finished = await wait_terminal(manager, task.id)
+        await manager.shutdown()
+        return finished, adapter.cancel_attempts
+
+    finished, attempts = asyncio.run(scenario())
+    assert finished.status == "failed"
+    assert finished.stage == "timeout"
+    assert finished.error["code"] == "TASK_TIMEOUT"
+    assert finished.error["details"]["cancellation_confirmed"] is False
+    assert finished.error["details"]["timeout_seconds"] == pytest.approx(0.03)
+    assert attempts >= 1

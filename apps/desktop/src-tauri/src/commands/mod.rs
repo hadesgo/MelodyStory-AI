@@ -407,6 +407,8 @@ pub fn shot_image_generate(
     height: Option<u32>,
     seed: Option<i64>,
     model_id: Option<String>,
+    quality_tier: Option<String>,
+    max_cost_usd: Option<f64>,
 ) -> ApiResponse<Value> {
     envelope(workflow::generate_shot_image_with_options(
         &state,
@@ -418,6 +420,8 @@ pub fn shot_image_generate(
         height,
         seed,
         model_id,
+        quality_tier,
+        max_cost_usd,
     ))
 }
 
@@ -436,6 +440,8 @@ pub fn shot_video_generate(
     height: Option<u32>,
     seed: Option<i64>,
     model_id: Option<String>,
+    quality_tier: Option<String>,
+    max_cost_usd: Option<f64>,
 ) -> ApiResponse<Value> {
     envelope(workflow::generate_shot_video_with_options(
         &state,
@@ -450,6 +456,8 @@ pub fn shot_video_generate(
         height,
         seed,
         model_id,
+        quality_tier,
+        max_cost_usd,
     ))
 }
 

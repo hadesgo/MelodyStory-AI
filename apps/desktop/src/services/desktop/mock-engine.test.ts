@@ -267,6 +267,48 @@ describe("browser dependency impact preview", () => {
     expect((await mockInvoke("model_get", { model_id: id })).success).toBe(false);
   });
 
+  it("routes browser preview requests by tier and cost without silently downgrading", async () => {
+    const registered = await mockInvoke<Record<string, unknown>>("model_register", { input: { name: "预览标准图像模型", provider: "Preview", model_type: "image", adapter_type: "comfyui", deployment_type: "local", endpoint: "http://127.0.0.1:8188", model_name: "preview.safetensors", quality_tier: "standard", estimated_cost_usd: 0.6, expected_latency_seconds: 5, min_vram_gb: 2, license_name: "Preview License" } });
+    expect(registered.data).toMatchObject({ quality_tier: "standard", estimated_cost_usd: 0.6, min_vram_gb: 2, license_name: "Preview License" });
+    const modelId = String(registered.data?.id);
+    await mockInvoke("model_load", { model_id: modelId });
+    const updated = await mockInvoke<Record<string, unknown>>("model_update", { model_id: modelId, patch: { estimated_cost_usd: 0.4, expected_latency_seconds: 3, min_vram_gb: 1 } });
+    expect(updated.data).toMatchObject({ estimated_cost_usd: 0.4, expected_latency_seconds: 3, min_vram_gb: 1, loaded: true });
+    const opened = await mockInvoke<ProjectDetail>("project_open", { project_id: "project-echo-station" });
+    const shot = opened.data!.shots.find((item) => !item.is_locked)!;
+
+    const overBudget = await mockInvoke<unknown>("shot_image_generate", { project_id: "project-echo-station", shot_id: shot.id, quality_tier: "standard", max_cost_usd: 0.3 });
+    expect(overBudget.success).toBe(false);
+    expect(overBudget.error?.code).toBe("MODEL_BUDGET_EXCEEDED");
+
+    const external = await mockInvoke<unknown>("shot_image_generate", { project_id: "project-echo-station", shot_id: shot.id, quality_tier: "standard", max_cost_usd: 1 });
+    expect(external.success).toBe(false);
+    expect(external.error?.code).toBe("MODEL_UNAVAILABLE");
+
+    const draft = await mockInvoke<{ task_id: string }>("shot_image_generate", { project_id: "project-echo-station", shot_id: shot.id, quality_tier: "draft", max_cost_usd: 0, prompt: "草稿档路由" });
+    expect(draft.success).toBe(true);
+    expect(draft.data?.task_id).toBeTruthy();
+
+    const invalidBudget = await mockInvoke<unknown>("shot_video_generate", { project_id: "project-echo-station", shot_id: shot.id, quality_tier: "draft", max_cost_usd: -1 });
+    expect(invalidBudget.success).toBe(false);
+    expect(invalidBudget.error?.code).toBe("INVALID_REQUEST");
+    await mockInvoke("model_unload", { model_id: modelId });
+    const unsupportedNegative = await mockInvoke<unknown>("shot_image_generate", { project_id: "project-echo-station", shot_id: shot.id, quality_tier: "draft", negative_prompt: "必须被工作流消费的反向约束" });
+    expect(unsupportedNegative.success).toBe(false);
+    expect(unsupportedNegative.error?.code).toBe("MODEL_UNAVAILABLE");
+    const unsupportedSeed = await mockInvoke<unknown>("shot_video_generate", { project_id: "project-echo-station", shot_id: shot.id, quality_tier: "draft", seed: 7 });
+    expect(unsupportedSeed.success).toBe(false);
+    expect(unsupportedSeed.error?.code).toBe("MODEL_UNAVAILABLE");
+    const unknownCost = await mockInvoke<Record<string, unknown>>("model_register", { input: { name: "未填写估价的模型", provider: "Preview", model_type: "image", adapter_type: "comfyui", endpoint: "http://127.0.0.1:8188", model_name: "unknown-cost.safetensors" } });
+    expect(unknownCost.data?.estimated_cost_usd).toBeNull();
+    await mockInvoke("model_load", { model_id: String(unknownCost.data?.id) });
+    const unknownBudget = await mockInvoke<unknown>("shot_image_generate", { project_id: "project-echo-station", shot_id: shot.id, quality_tier: "standard", max_cost_usd: 0 });
+    expect(unknownBudget.success).toBe(false);
+    expect(unknownBudget.error?.code).toBe("MODEL_BUDGET_EXCEEDED");
+    await mockInvoke("model_remove", { model_id: String(unknownCost.data?.id) });
+    await mockInvoke("model_remove", { model_id: modelId });
+  });
+
   it("registers traceable ComfyUI workflows and reviews generated images without losing history", async () => {
     const invalidVideo = await mockInvoke("model_register", { input: { name: "无工作流视频", provider: "ComfyUI", model_type: "video", adapter_type: "comfyui", endpoint: "http://127.0.0.1:8188", model_name: "video" } });
     expect(invalidVideo.success).toBe(false);
@@ -297,12 +339,12 @@ describe("browser dependency impact preview", () => {
     expect(unavailable.success).toBe(false);
     expect(unavailable.error?.code).toBe("MODEL_UNAVAILABLE");
 
-    const first = await mockInvoke<{ task_id: string }>("shot_image_generate", { project_id: "project-echo-station", shot_id: shot.id, prompt: "审核候选一", negative_prompt: "水印", width: 1024, height: 576, seed: 7 });
+    const first = await mockInvoke<{ task_id: string }>("shot_image_generate", { project_id: "project-echo-station", shot_id: shot.id, prompt: "审核候选一", negative_prompt: "", width: 1024, height: 576, seed: 7 });
     expect(first.success).toBe(true);
     await new Promise((resolve) => setTimeout(resolve, 800));
     const afterFirst = await mockInvoke<ProjectDetail>("project_open", { project_id: "project-echo-station" });
     const firstAsset = afterFirst.data!.assets.find((asset) => asset.metadata?.prompt === "审核候选一")!;
-    expect(firstAsset).toMatchObject({ review_status: "pending", is_primary: true, metadata: { provider: "local-procedural", model_id: "local-procedural-v1", negative_prompt: "水印", seed: 7 } });
+    expect(firstAsset).toMatchObject({ review_status: "pending", is_primary: true, metadata: { provider: "local-procedural", model_id: "local-procedural-v1", negative_prompt: "", seed: 7 } });
     const approved = await mockInvoke<ProjectDetail["assets"][number]>("generation_asset_review", { project_id: "project-echo-station", asset_id: firstAsset.id, decision: "approve", comment: "人物与光线一致" });
     expect(approved.data).toMatchObject({ review_status: "approve", review_comment: "人物与光线一致", is_primary: true });
 
