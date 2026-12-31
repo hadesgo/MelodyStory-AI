@@ -175,8 +175,11 @@ uv run uvicorn app.main:app --host 127.0.0.1 --port 8765
 | 安装/同步 Python 3.13 环境 | `uv sync --directory services/ai-service` |
 | Python 测试 | `uv run --directory services/ai-service pytest` |
 | 前端类型检查 | `npm run typecheck` |
+| 前端 ESLint 门禁（零警告） | `npm run lint` |
+| 自动修复可修复的 ESLint 问题 | `npm run lint:fix` |
 | 前端单元测试 | `npm test` |
 | 前端生产构建 | `npm run build` |
+| Modern Web Guidance 旧模式审查 | `npx --yes modern-web-guidance@1.0.5 legacy-scan apps/desktop/src --telemetry=false` |
 | Rust 检查 | `cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml` |
 | Rust 测试 | `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml` |
 | 真实桌面开发 | `npm run tauri -- dev` |

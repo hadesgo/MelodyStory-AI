@@ -82,26 +82,29 @@ export function GenerationPage() {
     setVideoPlaying(false);
     setSelectedAssetId(null);
     if (!selectedId) selectShot(selected.id);
-  }, [selected?.id, selectedId, selectShot]);
+  }, [selected, selectedId, selectShot]);
 
   const allModels = models.data ?? [];
   const imageModels = allModels.filter((model) => String(model.model_type) === "image" && model.enabled !== false);
   const videoModels = allModels.filter((model) => String(model.model_type) === "video" && model.enabled !== false);
   const imageModel = imageModels.find((model) => requestModelId(model) === imageModelId);
   const videoModel = videoModels.find((model) => requestModelId(model) === videoModelId);
+  const videoModelKey = videoModel?.id ?? "";
   const imageLoaded = Boolean(imageModel?.loaded);
   const videoLoaded = Boolean(videoModel?.loaded);
   const videoTasks = supportedTasks(videoModel);
+  const videoTaskKey = videoTasks.join("|");
   const imageSupportsNegative = Boolean(capabilities(imageModel).supports_negative_prompt);
   const videoSupportsNegative = Boolean(capabilities(videoModel).supports_negative_prompt);
 
   useEffect(() => {
-    if (!videoModel) return;
-    if (!videoTasks.includes(generationMode)) {
-      if (videoTasks.includes("image_to_video")) setGenerationMode("image_to_video");
-      else if (videoTasks.includes("text_to_video")) setGenerationMode("text_to_video");
+    if (!videoModelKey) return;
+    const availableTasks = videoTaskKey.split("|");
+    if (!availableTasks.includes(generationMode)) {
+      if (availableTasks.includes("image_to_video")) setGenerationMode("image_to_video");
+      else if (availableTasks.includes("text_to_video")) setGenerationMode("text_to_video");
     }
-  }, [videoModel?.id, generationMode, videoTasks.join("|")]);
+  }, [videoModelKey, generationMode, videoTaskKey]);
 
   const keyframes = useMemo(() => shots.filter((shot) => detail.assets.some((asset) => asset.metadata?.shot_id === shot.id && asset.asset_type === "image")).length, [detail.assets, shots]);
   const videos = shots.filter((shot) => detail.assets.some((asset) => asset.metadata?.shot_id === shot.id && asset.asset_type === "video")).length;

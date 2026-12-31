@@ -38,17 +38,18 @@
 .section-heading.compact h2 { font-size: 17px; }
 .library-count, .section-hint { color: var(--muted); font-size: 10.5px; display: inline-flex; align-items: center; gap: 8px; }
 .project-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 17px; }
-.project-card { position: relative; border-radius: 13px; background: var(--surface); border: 1px solid var(--line); overflow: hidden; box-shadow: 0 12px 30px rgba(0,0,0,.13); cursor: pointer; transition: transform 210ms ease, border-color 210ms ease, box-shadow 210ms ease; }
+.project-card { position: relative; border-radius: 13px; background: var(--surface); border: 1px solid var(--line); overflow: hidden; box-shadow: 0 12px 30px rgba(0,0,0,.13); transition: transform 210ms ease, border-color 210ms ease, box-shadow 210ms ease; }
 .project-card:hover { transform: translateY(-4px); border-color: var(--accent-line); box-shadow: 0 20px 40px rgba(0,0,0,.25); }
 .project-cover { height: 170px; position: relative; overflow: hidden; }
+.project-cover-open { position: absolute; inset: 0; z-index: 1; width: 100%; border: 0; background: transparent; cursor: pointer; }
 .project-cover .concept-art { position: absolute; inset: 0; }
 .project-cover::after { content: ""; position: absolute; inset: 0; background: linear-gradient(to top, rgba(4,9,14,.86), transparent 55%); pointer-events: none; }
 .project-cover-top { position: absolute; z-index: 2; top: 11px; left: 11px; right: 11px; display: flex; justify-content: space-between; }
 .cover-menu { width: 26px; height: 26px; display: grid; place-items: center; border: 0; border-radius: 6px; color: rgba(255,255,255,.72); background: rgba(3,8,12,.56); opacity: 0; transition: 160ms; }
-.project-card:hover .cover-menu { opacity: 1; }
+.project-card:hover .cover-menu, .project-card:focus-within .cover-menu, .cover-menu:focus-visible { opacity: 1; }
 .project-cover-bottom { position: absolute; z-index: 2; left: 13px; right: 13px; bottom: 10px; display: flex; justify-content: space-between; align-items: center; color: rgba(245,240,230,.75); font: 9px var(--mono); letter-spacing: .05em; }
 .open-arrow { width: 27px; height: 27px; border: 1px solid rgba(255,255,255,.2); border-radius: 50%; display: grid; place-items: center; color: white; background: rgba(8,14,20,.4); }
-.project-info { padding: 15px 16px 13px; }
+.project-info { display: block; padding: 15px 16px 13px; color: inherit; text-decoration: none; }
 .project-info h3 { font-size: 15px; margin-bottom: 4px; }
 .project-info p { color: var(--muted); font-size: 11px; min-height: 33px; line-height: 1.55; }
 .project-meta { display: flex; gap: 15px; color: var(--faint); font-size: 9.5px; border-top: 1px solid var(--line); margin-top: 12px; padding-top: 10px; }

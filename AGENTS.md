@@ -45,6 +45,7 @@ Node 26（固定为 26.15.1，见 .nvmrc）/ npm 11；Python 3.13 / uv；Rust st
 在仓库根目录：
 
     npm run typecheck
+    npm run lint
     npm test
     npm run build
     cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --all
@@ -145,7 +146,7 @@ Node 26（固定为 26.15.1，见 .nvmrc）/ npm 11；Python 3.13 / uv；Rust st
 
 | 改动 | 至少运行 |
 |---|---|
-| 仅 SCSS/文案/展示 | npm run typecheck、npm run build，并看目标页面 |
+| 仅 SCSS/文案/展示 | npm run typecheck、npm run lint、npm run build，并看目标页面 |
 | TS 业务/状态/API | 上项 + npm test；新算法补纯逻辑单测 |
 | Python 音乐/创作/任务/渲染 | uv run --offline pytest；补失败与边界断言 |
 | Rust 持久化/业务 | cargo fmt、cargo check --offline、cargo test --offline |
@@ -160,6 +161,7 @@ Node 26（固定为 26.15.1，见 .nvmrc）/ npm 11；Python 3.13 / uv；Rust st
 
 ## 已知债务与易错点
 
+- 前端 ESLint 10 使用 Babel TypeScript 解析器，因为仓库 TypeScript 7.1 尚不在稳定版 typescript-eslint 的声明支持范围内；类型语义继续由 `tsc` 门禁负责。`eslint.config.mjs` 仅对七个既有草稿同步/媒体编辑文件豁免 `react-hooks/set-state-in-effect`，新代码不得直接加入该清单；编辑这些文件时优先改为派生状态或 keyed draft，媒体导入自带的原曲不强制伪造 HTML 字幕轨。
 - services/workflow.rs 较大，含大量 SQL 与编排。继续加功能时优先拆仓库与结果映射模块，不要复制 SQL。
 - task_from_row 的列索引顺序必须与 TASK_COLUMNS 一致，改列需逐项验证并补读取测试。
 - Python POST 只返回 remote task_id，Rust 轮询后 apply_task_result；不要假设 POST 同步返回最终结果。任务创建接口必须把 `Idempotency-Key` 传给 `TaskManager.submit`，并保留旧缓存缺少该字段时的兼容默认值。

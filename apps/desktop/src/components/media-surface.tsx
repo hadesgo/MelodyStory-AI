@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { Asset, Shot } from "@melodystory/shared-types";
 
-import { resolveAssetUrl } from "../services/desktop/client";
+import { api } from "../services/desktop/api";
 import { ConceptArt } from "./primitives";
 
 export function useResolvedAsset(projectId: string, asset?: Asset | null) {
@@ -9,7 +9,7 @@ export function useResolvedAsset(projectId: string, asset?: Asset | null) {
   useEffect(() => {
     let active = true;
     if (!asset?.relative_path || asset.relative_path.startsWith("mock://")) { setUrl(null); return; }
-    resolveAssetUrl(projectId, asset.relative_path).then((next) => { if (active) setUrl(next); }).catch(() => { if (active) setUrl(null); });
+    api.desktop.resolveAssetUrl(projectId, asset.relative_path).then((next) => { if (active) setUrl(next); }).catch(() => { if (active) setUrl(null); });
     return () => { active = false; };
   }, [asset?.relative_path, projectId]);
   return url;

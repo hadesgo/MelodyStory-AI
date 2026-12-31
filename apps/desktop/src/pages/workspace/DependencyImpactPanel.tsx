@@ -60,7 +60,7 @@ export function DependencyImpactPanel({ projectId, detail }: { projectId: string
   const report = reportQuery.data;
   const selectableKey = report?.selectable_shot_ids.join("|") ?? "";
   useEffect(() => {
-    setSelectedShots(new Set(report?.selectable_shot_ids ?? []));
+    setSelectedShots(new Set(selectableKey ? selectableKey.split("|") : []));
     setMessage(null);
   }, [report?.source.id, report?.source.type, selectableKey]);
 

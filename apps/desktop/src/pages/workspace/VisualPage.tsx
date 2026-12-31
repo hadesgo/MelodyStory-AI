@@ -6,9 +6,9 @@ import { Aperture, Check, CircleDot, Contrast, GitBranch, Image, Lamp, Layers3, 
 
 import { ConceptArt, EmptyState, LockBadge, StatusPill } from "../../components/primitives";
 import { MediaSurface } from "../../components/media-surface";
+import { useNativeDialog } from "../../hooks/use-native-dialog";
 import { Inspector, PageHeader, type ProjectOutletContext } from "../../layout/WorkstationShell";
 import { api } from "../../services/desktop/api";
-import { chooseNativeFile } from "../../services/desktop/client";
 import { queryKeys } from "../../services/query/query-client";
 
 const styles = [{ id: "cinematic_anime", name: "电影感动画", note: "细腻造型 + 写实光影", colors: ["#102b3a", "#e7a544", "#d8ddd4"] }, { id: "cinematic_realism", name: "电影写实", note: "真实材质 + 镜头叙事", colors: ["#182022", "#d59f66", "#a9b8b1"] }, { id: "watercolor", name: "水彩诗篇", note: "纸感晕染 + 柔和留白", colors: ["#28444c", "#f0b35d", "#e7d7c1"] }, { id: "noir", name: "霓虹黑色", note: "高反差 + 冷峻都市", colors: ["#080b11", "#42b7b1", "#d6dbe0"] }];
@@ -21,7 +21,7 @@ export function VisualPage() {
   const unlock = useMutation({ mutationFn: (id: string) => api.visual.update(projectId, id, { is_locked: false }, "解锁视觉规范"), onSuccess: () => { void refresh(); setMessage("视觉规范已解锁，可继续修改"); }, onError: (error) => setMessage(error.message) });
   const approve = useMutation({ mutationFn: (id: string) => api.visual.approve(projectId, id), onSuccess: () => { void refresh(); setMessage("视觉规范已确认并锁定"); }, onError: (error) => setMessage(error.message) });
   const importReference = useMutation({ mutationFn: (input: { entityType: "character" | "location"; entityId: string; sourcePath: string }) => api.visual.importReference(projectId, input.entityType, input.entityId, input.sourcePath), onSuccess: (asset, input) => { setMessage(`${input.entityType === "character" ? "角色" : "场景"}主参考图已登记，视觉规范更新为 v${asset.visual_bible_version}`); void refresh(); }, onError: (error) => setMessage(error.message) });
-  async function pickReference(entityType: "character" | "location", entityId: string) { if (!bible || bible.is_locked) { setMessage("视觉规范已锁定，请先解锁再替换参考图"); return; } const sourcePath = await chooseNativeFile("reference"); if (sourcePath) importReference.mutate({ entityType, entityId, sourcePath }); }
+  async function pickReference(entityType: "character" | "location", entityId: string) { if (!bible || bible.is_locked) { setMessage("视觉规范已锁定，请先解锁再替换参考图"); return; } const sourcePath = await api.desktop.chooseFile("reference"); if (sourcePath) importReference.mutate({ entityType, entityId, sourcePath }); }
 
   if (!bible) return <div className="page-with-inspector"><div className="page-content"><PageHeader eyebrow="ART DIRECTION · VISUAL LANGUAGE" title="视觉设计" description="先定义世界如何被看见，再让每一个镜头属于同一个世界。" />{!story ? <EmptyState icon={<Palette size={27} />} title="故事确认后再建立视觉世界" description="视觉规范会提取故事中的人物、场景、道具和主题，形成可复用的创作锚点。" /> : <section className="visual-generate panel"><div className="visual-generate-head"><span className="generate-orb"><Palette size={28} /></span><div><span className="eyebrow">VISUAL BIBLE</span><h2>为《{story.title}》选择视觉方向</h2><p>主风格决定造型、色彩与材质；电影摄影语言会贯穿所有镜头。之后可以继续细调每个角色与场景。</p></div></div><div className="style-grid">{styles.map((item) => <button key={item.id} className={style === item.id ? "selected" : ""} onClick={() => setStyle(item.id)}><div className="style-preview" style={{ background: `linear-gradient(135deg, ${item.colors[0]}, ${item.colors[1]} 55%, ${item.colors[2]})` }}><span /><i /><b /></div><strong>{item.name}</strong><small>{item.note}</small>{style === item.id && <em><Check size={12} /></em>}</button>)}</div><div className="visual-generate-foot"><div><ShieldCheck size={17} /><span><strong>高一致性</strong><small>固定脸型、发型、服装颜色与主光方向</small></span></div><button className="btn btn-primary btn-lg" onClick={() => generate.mutate()} disabled={generate.isPending}>{generate.isPending ? <RefreshCw size={16} className="spin" /> : <WandSparkles size={16} />}{generate.isPending ? "正在建立视觉规范…" : "生成 Visual Bible"}</button></div>{message && <div className="inline-message dismissible">{message}<button onClick={() => setMessage(null)}><X size={13} /></button></div>}</section>}</div><Inspector title="视觉统一从哪来" subtitle="CONSISTENCY SYSTEM"><div className="inspector-section"><div className="feature-list"><span><SunMedium size={15} /><div><strong>色彩与光影</strong><small>规定主光、轮廓光和情绪色</small></div></span><span><Shirt size={15} /><div><strong>角色造型</strong><small>锁定外貌、发型和服装锚点</small></div></span><span><ScanLine size={15} /><div><strong>摄影规则</strong><small>统一轴线、镜头运动和质感</small></div></span></div></div></Inspector></div>;
 
@@ -46,6 +46,7 @@ export function VisualPage() {
 function RuleList({ icon, title, items }: { icon: React.ReactNode; title: string; items: string[] }) { return <div className="inspector-section"><h3 className="inspector-label">{icon}{title}</h3><ul className="rule-list">{items.map((item) => <li key={item}><Check size={12} /><span>{item}</span></li>)}</ul></div>; }
 
 function VisualImpactDialog({ projectId, target, onClose }: { projectId: string; target: { type: "character" | "location"; id: string; name: string }; onClose: () => void }) {
+  const { dialogRef, close } = useNativeDialog();
   const reportQuery = useQuery({
     queryKey: ["visual-impact", projectId, target.type, target.id] as const,
     queryFn: () => api.impact.analyze(projectId, target.type as ImpactSourceType, target.id),
@@ -53,8 +54,8 @@ function VisualImpactDialog({ projectId, target, onClose }: { projectId: string;
   });
   const report = reportQuery.data;
   const shots = report?.affected.filter((node) => node.node_type === "shot") ?? [];
-  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}><section className="modal-card story-edit-dialog visual-impact-dialog" role="dialog" aria-modal="true" aria-labelledby="visual-impact-title">
-    <button className="modal-close" onClick={onClose}><X size={18} /></button>
+  return <dialog ref={dialogRef} className="modal-layer" aria-labelledby="visual-impact-title" onClose={onClose}><section className="modal-card story-edit-dialog visual-impact-dialog">
+    <button type="button" className="modal-close" aria-label="关闭影响范围对话框" onClick={close}><X size={18} /></button>
     <span className="eyebrow"><GitBranch size={12} /> AFFECTED STORYBOARD</span>
     <h2 id="visual-impact-title">「{target.name}」影响了哪些镜头</h2>
     <p>系统只按持久化的{target.type === "character" ? "角色" : "场景"}引用 ID 计算影响范围。锁定镜头会明确保留，不会自动覆盖。</p>
@@ -64,8 +65,8 @@ function VisualImpactDialog({ projectId, target, onClose }: { projectId: string;
       <div className="impact-summary"><div><span>影响源</span><strong>{report.source.label}</strong></div><dl><div><dt>受影响镜头</dt><dd>{report.summary.shots}</dd></div><div><dt>锁定保留</dt><dd>{report.summary.locked}</dd></div><div><dt>素材</dt><dd>{report.summary.assets}</dd></div></dl></div>
       {shots.length ? <div className="impact-list">{shots.map((node) => <div className={`impact-node ${node.locked ? "is-locked" : ""}`} key={node.id}><span className="impact-node-icon"><Layers3 size={14} /></span><div><strong>{node.label}</strong><p>{node.reason}</p></div>{node.locked ? <small><LockKeyhole size={10} />保留</small> : <span className="impact-depth">可复核</span>}</div>)}</div> : <div className="impact-empty compact"><ShieldCheck size={18} /><div><strong>暂无引用镜头</strong><span>当前分镜没有显式引用这个对象。</span></div></div>}
     </>}
-    <div className="modal-actions"><button type="button" className="btn btn-primary" onClick={onClose}>知道了</button></div>
-  </section></div>;
+    <div className="modal-actions"><button type="button" className="btn btn-primary" onClick={close}>知道了</button></div>
+  </section></dialog>;
 }
 
 const recordText = (record: Record<string, unknown>, key: string) => typeof record[key] === "string" ? record[key] as string : "";

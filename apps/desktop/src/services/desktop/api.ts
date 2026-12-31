@@ -38,7 +38,7 @@ import {
 } from "@melodystory/shared-types";
 import { z } from "zod";
 
-import { desktopInvoke } from "./client";
+import { chooseNativeFile, desktopInvoke, isDesktopRuntime, resolveAssetUrl } from "./client";
 
 const projectListSchema = z.array(projectSchema);
 const taskListSchema = z.array(taskSchema);
@@ -89,6 +89,11 @@ export interface ProjectCreateInput {
 }
 
 export const api = {
+  desktop: {
+    isAvailable: () => isDesktopRuntime,
+    chooseFile: chooseNativeFile,
+    resolveAssetUrl,
+  },
   projects: {
     async list(): Promise<Project[]> { return projectListSchema.parse(await desktopInvoke("project_list")); },
     async registryIssues() { return z.array(registryIssueSchema).parse(await desktopInvoke("project_registry_issues")); },

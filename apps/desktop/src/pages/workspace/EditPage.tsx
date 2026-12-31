@@ -134,7 +134,7 @@ export function EditPage() {
       setUndoStack([]);
       setRedoStack([]);
     }
-  }, [remoteTimeline?.id, remoteTimeline?.version]);
+  }, [remoteTimeline, remoteTimeline?.id, remoteTimeline?.version, selectedClipId, timeline]);
 
   useEffect(() => {
     if (!timeline) {
@@ -146,13 +146,15 @@ export function EditPage() {
     return () => window.clearTimeout(timer);
   }, [timeline, dragging]);
 
+  // `playhead` follows the media element while playing. Reading it only when the
+  // playback state or source changes avoids calling play() on every timeupdate.
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio || !playableAudio) return;
     if (!playing) { audio.pause(); return; }
     if (Math.abs(audio.currentTime - playhead) > 0.35) audio.currentTime = playhead;
     void audio.play().catch(() => { setPlaying(false); setMessage("无法播放原曲，请检查音频素材是否可用"); });
-  }, [audioUrl, playableAudio, playing]);
+  }, [audioUrl, playableAudio, playing]); // eslint-disable-line react-hooks/exhaustive-deps -- seekTo updates currentTime directly.
 
   const duration = timeline?.duration ?? 218;
   const videoTrack = timeline?.tracks.find((track) => track.track_type === "video");
@@ -198,7 +200,7 @@ export function EditPage() {
     setSubtitleDraft(selectedClip.text);
     setSubtitleStart(String(Number(selectedClip.start_time.toFixed(3))));
     setSubtitleEnd(String(Number(selectedClip.end_time.toFixed(3))));
-  }, [selectedClipId, selectedClip?.kind, selectedClip?.text, selectedClip?.start_time, selectedClip?.end_time, selectedTrack?.track_type]);
+  }, [selectedClip, selectedClipId, selectedClip?.kind, selectedClip?.text, selectedClip?.start_time, selectedClip?.end_time, selectedTrack?.track_type]);
 
   function commit(next: Timeline) {
     if (!timeline) return;
