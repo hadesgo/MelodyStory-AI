@@ -38,8 +38,16 @@ def test_protocol_auth_and_validation(tmp_path):
         invalid = client.post("/api/v1/projects/p/stories/generate", headers=HEADERS, json={})
         assert invalid.status_code == 422
         assert invalid.json()["error"]["code"] == "INVALID_SCHEMA"
+        unsupported_candidates = client.post(
+            "/api/v1/projects/p/stories/generate",
+            headers=HEADERS,
+            json={"analysis_id": "missing", "candidate_count": 2},
+        )
+        assert unsupported_candidates.status_code == 422
+        assert unsupported_candidates.json()["error"]["code"] == "INVALID_REQUEST"
         models = client.get("/api/v1/models", headers=HEADERS).json()["data"]
-        assert {model["model_type"] if "model_type" in model else model["capabilities"]["model_type"] for model in models} == {"image", "video"}
+        assert {model["model_type"] for model in models} == {"image", "video"}
+        assert len({model["id"] for model in models}) == 2
 
 
 def test_complete_music_to_render_workflow(tmp_path, audio_fixture, lrc_fixture):
@@ -55,9 +63,12 @@ def test_complete_music_to_render_workflow(tmp_path, audio_fixture, lrc_fixture)
         analysis = analysis_task["result"]
         assert analysis["lyrics"] and 117 <= analysis["bpm"] <= 123
 
-        story_task = wait_for_task(client, client.post("/api/v1/projects/project-1/stories/generate", headers=HEADERS, json={"analysis_id": analysis["id"], "narrative_mode": "imagery_expansion", "candidate_count": 2}).json()["data"]["task_id"])
+        story_task = wait_for_task(client, client.post("/api/v1/projects/project-1/stories/generate", headers=HEADERS, json={"analysis_id": analysis["id"], "narrative_mode": "narrative_adaptation", "story_style": "poetic", "story_options": {"ending_type": "hopeful"}, "candidate_count": 1}).json()["data"]["task_id"])
         assert story_task["status"] == "completed", story_task
         story = story_task["result"]
+        assert story["narrative_mode"] == "narrative_adaptation"
+        assert story["narrative_style"] == "poetic"
+        assert story["ending"]["type"] == "hopeful"
         assert len(story["characters"]) >= 1 and len(story["events"]) == len(analysis["sections"])
         assert story["music_mapping"] and story["climax"]["event_id"]
 

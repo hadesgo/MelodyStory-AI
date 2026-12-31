@@ -69,10 +69,19 @@ pub struct StoryboardRequest {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct StoryOptionsRequest {
+    pub ending_type: Option<String>,
+    pub character_count: Option<Value>,
+    pub allow_dialogue: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StoryRequest {
     pub narrative_mode: Option<String>,
     pub story_style: Option<String>,
     pub candidate_count: Option<u32>,
+    pub story_options: Option<StoryOptionsRequest>,
 }
 
 #[derive(Debug, Deserialize)]

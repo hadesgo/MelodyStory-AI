@@ -64,7 +64,7 @@ export const api = {
     async analyze(projectId: string): Promise<{ task_id: string; status: string }> { return desktopInvoke("analysis_start", { project_id: projectId }); },
   },
   story: {
-    async generate(projectId: string, request: { narrativeMode: string; storyStyle?: string; candidateCount?: number }): Promise<{ task_id: string; status: string }> { return desktopInvoke("story_generate", { project_id: projectId, request }); },
+    async generate(projectId: string, request: { narrativeMode: string; storyStyle?: string; candidateCount?: number; storyOptions?: { endingType?: string; characterCount?: "auto" | number; allowDialogue?: boolean } }): Promise<{ task_id: string; status: string }> { return desktopInvoke("story_generate", { project_id: projectId, request }); },
     async update(projectId: string, storyId: string, patch: Record<string, unknown>, summary?: string): Promise<Story> { return desktopInvoke("story_update", { project_id: projectId, story_id: storyId, patch, summary: summary ?? null }); },
     async approve(projectId: string, storyId: string, comment = ""): Promise<Story> { return desktopInvoke("story_approve", { project_id: projectId, story_id: storyId, comment }); },
   },

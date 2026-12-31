@@ -18,7 +18,7 @@ use crate::{
     models::{RenderOptions, StoryRequest, StoryboardRequest, VisualRequest},
 };
 
-use super::{project_connection, project_path, read_project, AppState};
+use super::{list_projects, project_connection, project_path, read_project, AppState};
 
 fn value_string(value: &Value, key: &str) -> String {
     value
@@ -477,7 +477,24 @@ pub fn spawn_remote(
     endpoint: String,
     body: Value,
     shot_id: Option<String>,
+    prompt: String,
+) {
+    spawn_remote_with_id(
+        state, project_id, local_id, task_type, endpoint, body, shot_id, prompt, None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_remote_with_id(
+    state: AppState,
+    project_id: String,
+    local_id: String,
+    task_type: String,
+    endpoint: String,
+    body: Value,
+    shot_id: Option<String>,
     _prompt: String,
+    existing_remote_id: Option<String>,
 ) {
     tauri::async_runtime::spawn(async move {
         let root = match project_path(&state, &project_id) {
@@ -487,32 +504,46 @@ pub fn spawn_remote(
                 return;
             }
         };
-        if let Ok(connection) = open_project_database(&root.join("database/project.db")) {
-            update_task(&connection, &local_id, "running", 2.0, "正在提交给 AI 服务");
-        }
-        let started = match state.service.post(&endpoint, body.clone()).await {
-            Ok(value) => value,
-            Err(error) => {
-                mark_failed(&state, &project_id, &local_id, error.to_string());
+        let remote_id = if let Some(remote_id) = existing_remote_id {
+            if let Ok(connection) = open_project_database(&root.join("database/project.db")) {
+                update_task(
+                    &connection,
+                    &local_id,
+                    "running",
+                    2.0,
+                    "正在恢复已提交的 AI 任务",
+                );
+            }
+            remote_id
+        } else {
+            if let Ok(connection) = open_project_database(&root.join("database/project.db")) {
+                update_task(&connection, &local_id, "running", 2.0, "正在提交给 AI 服务");
+            }
+            let started = match state.service.post(&endpoint, body.clone()).await {
+                Ok(value) => value,
+                Err(error) => {
+                    mark_failed(&state, &project_id, &local_id, error.to_string());
+                    return;
+                }
+            };
+            let remote_id = value_string(&started, "task_id");
+            if remote_id.is_empty() {
+                mark_failed(
+                    &state,
+                    &project_id,
+                    &local_id,
+                    "AI 服务未返回任务 ID".into(),
+                );
                 return;
             }
+            if let Ok(connection) = open_project_database(&root.join("database/project.db")) {
+                let _ = connection.execute(
+                    "UPDATE generation_tasks SET remote_task_id=?2 WHERE id=?1",
+                    params![local_id, remote_id],
+                );
+            }
+            remote_id
         };
-        let remote_id = value_string(&started, "task_id");
-        if remote_id.is_empty() {
-            mark_failed(
-                &state,
-                &project_id,
-                &local_id,
-                "AI 服务未返回任务 ID".into(),
-            );
-            return;
-        }
-        if let Ok(connection) = open_project_database(&root.join("database/project.db")) {
-            let _ = connection.execute(
-                "UPDATE generation_tasks SET remote_task_id=?2 WHERE id=?1",
-                params![local_id, remote_id],
-            );
-        }
         let configured_timeout = std::env::var("MELODYSTORY_TASK_TIMEOUT_SECONDS")
             .ok()
             .and_then(|value| value.parse::<f64>().ok())
@@ -625,6 +656,87 @@ pub fn spawn_remote(
             tokio::time::sleep(Duration::from_millis(180)).await;
         }
     });
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PendingTaskSnapshot {
+    pub project_id: String,
+    pub id: String,
+    pub task_type: String,
+    pub shot_id: Option<String>,
+    pub prompt: String,
+    pub parameters: Value,
+    pub remote_task_id: Option<String>,
+}
+
+/// Read the durable task rows that must be reattached after the desktop process starts.
+pub(crate) fn pending_task_snapshots(state: &AppState) -> CoreResult<Vec<PendingTaskSnapshot>> {
+    let mut snapshots = Vec::new();
+    for project in list_projects(state)? {
+        let connection = project_connection(state, &project.id)?;
+        let mut statement = connection.prepare(
+            "SELECT id,task_type,shot_id,prompt,parameters_json,remote_task_id FROM generation_tasks WHERE project_id=?1 AND status IN ('queued','running') ORDER BY created_at",
+        )?;
+        let rows = statement.query_map(params![project.id], |row| {
+            Ok(PendingTaskSnapshot {
+                project_id: project.id.clone(),
+                id: row.get(0)?,
+                task_type: row.get(1)?,
+                shot_id: row.get(2)?,
+                prompt: row.get(3)?,
+                parameters: serde_json::from_str::<Value>(&row.get::<_, String>(4)?)
+                    .unwrap_or_else(|_| json!({})),
+                remote_task_id: row.get(5)?,
+            })
+        })?;
+        snapshots.extend(rows.filter_map(Result::ok));
+    }
+    Ok(snapshots)
+}
+
+fn endpoint_for_task(
+    task_type: &str,
+    project_id: &str,
+    shot_id: Option<&str>,
+) -> CoreResult<String> {
+    let endpoint = match task_type {
+        "music_analysis" => format!("/projects/{project_id}/music/analyze"),
+        "story_generation" => format!("/projects/{project_id}/stories/generate"),
+        "visual_bible_generation" => format!("/projects/{project_id}/visual-bibles/generate"),
+        "storyboard_generation" => format!("/projects/{project_id}/storyboards/generate"),
+        "image_generation" => format!("/shots/{}/images/generate", shot_id.unwrap_or_default()),
+        "video_generation" => format!("/shots/{}/videos/generate", shot_id.unwrap_or_default()),
+        "final_render" => format!("/projects/{project_id}/render"),
+        _ => return Err(CoreError::Invalid("未知任务类型".into())),
+    };
+    Ok(endpoint)
+}
+
+/// Reattach polling to Python tasks that survived a desktop restart. Tasks submitted without a
+/// persisted remote id are safely recreated from their durable request body.
+pub fn recover_pending_tasks(state: AppState) {
+    let snapshots = match pending_task_snapshots(&state) {
+        Ok(value) => value,
+        Err(_) => return,
+    };
+    for task in snapshots {
+        let endpoint =
+            match endpoint_for_task(&task.task_type, &task.project_id, task.shot_id.as_deref()) {
+                Ok(value) => value,
+                Err(_) => continue,
+            };
+        spawn_remote_with_id(
+            state.clone(),
+            task.project_id,
+            task.id,
+            task.task_type,
+            endpoint,
+            task.parameters,
+            task.shot_id,
+            task.prompt,
+            task.remote_task_id,
+        );
+    }
 }
 
 fn mark_failed(state: &AppState, project_id: &str, local_id: &str, message: String) {
@@ -999,7 +1111,24 @@ pub fn start_analysis(
 pub fn start_story(state: &AppState, project_id: &str, request: StoryRequest) -> CoreResult<Value> {
     let connection = project_connection(state, project_id)?;
     let analysis = latest_json(&connection, "SELECT analysis_json FROM audio_analyses WHERE project_id=?1 ORDER BY created_at DESC LIMIT 1", project_id)?;
-    let body = json!({"analysis_id":analysis["id"],"narrative_mode":request.narrative_mode.unwrap_or_else(||"imagery_expansion".into()),"story_style":request.story_style.unwrap_or_else(||"cinematic".into()),"story_options":{"ending_type":"flexible","character_count":"auto","allow_dialogue":false},"candidate_count":request.candidate_count.unwrap_or(1).clamp(1,4)});
+    let candidate_count = request.candidate_count.unwrap_or(1);
+    if candidate_count != 1 {
+        return Err(CoreError::Invalid(
+            "当前故事生成器仅支持单候选；多候选对比尚未接入".into(),
+        ));
+    }
+    let (ending_type, character_count, allow_dialogue) = match request.story_options {
+        Some(options) => (
+            options.ending_type.unwrap_or_else(|| "flexible".into()),
+            options
+                .character_count
+                .filter(|value| value.is_number() || value.as_str() == Some("auto"))
+                .unwrap_or_else(|| json!("auto")),
+            options.allow_dialogue.unwrap_or(false),
+        ),
+        None => ("flexible".into(), json!("auto"), false),
+    };
+    let body = json!({"analysis_id":analysis["id"],"narrative_mode":request.narrative_mode.unwrap_or_else(||"imagery_expansion".into()),"story_style":request.story_style.unwrap_or_else(||"cinematic".into()),"story_options":{"ending_type":ending_type,"character_count":character_count,"allow_dialogue":allow_dialogue},"candidate_count":candidate_count});
     let local_id = insert_local_task(
         &connection,
         project_id,
@@ -1363,16 +1492,11 @@ pub fn retry_task(state: &AppState, project_id: &str, task_id: &str) -> CoreResu
         ));
     }
     let task_type = value_string(&task, "task_type");
-    let endpoint = match task_type.as_str() {
-        "music_analysis" => format!("/projects/{project_id}/music/analyze"),
-        "story_generation" => format!("/projects/{project_id}/stories/generate"),
-        "visual_bible_generation" => format!("/projects/{project_id}/visual-bibles/generate"),
-        "storyboard_generation" => format!("/projects/{project_id}/storyboards/generate"),
-        "image_generation" => format!("/shots/{}/images/generate", value_string(&task, "shot_id")),
-        "video_generation" => format!("/shots/{}/videos/generate", value_string(&task, "shot_id")),
-        "final_render" => format!("/projects/{project_id}/render"),
-        _ => return Err(CoreError::Invalid("未知任务类型".into())),
-    };
+    let endpoint = endpoint_for_task(
+        &task_type,
+        project_id,
+        task.get("shot_id").and_then(Value::as_str),
+    )?;
     let body = task["parameters"].clone();
     let prompt = value_string(&task, "prompt");
     let shot = task

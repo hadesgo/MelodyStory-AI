@@ -117,4 +117,18 @@ describe("browser dependency impact preview", () => {
     expect(locked.success).toBe(false);
     expect(locked.error?.code).toBe("TASK_CONFLICT");
   });
+
+  it("passes story mode, style and ending through and rejects unsupported multi-candidate generation", async () => {
+    const rejected = await mockInvoke<unknown>("story_generate", { project_id: "project-echo-station", request: { narrativeMode: "symbolic_fable", candidateCount: 2 } });
+    expect(rejected.success).toBe(false);
+    expect(rejected.error?.code).toBe("INVALID_REQUEST");
+    const generated = await mockInvoke<unknown>("story_generate", {
+      project_id: "project-echo-station",
+      request: { narrativeMode: "narrative_adaptation", storyStyle: "poetic", candidateCount: 1, storyOptions: { endingType: "twist" } },
+    });
+    expect(generated.success).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    const opened = await mockInvoke<ProjectDetail>("project_open", { project_id: "project-echo-station" });
+    expect(opened.data?.story).toMatchObject({ narrative_mode: "narrative_adaptation", narrative_style: "poetic", ending: { type: "twist" } });
+  });
 });

@@ -336,6 +336,20 @@ def emotion_curve(samples: np.ndarray, sample_rate: int, duration: float, lyrics
     return points
 
 
+def waveform_peaks(samples: np.ndarray, bins: int = 144) -> list[float]:
+    """Return a normalized RMS waveform that is compact enough for the project JSON."""
+    if len(samples) == 0 or bins <= 0:
+        return []
+    chunks = np.array_split(samples, bins)
+    rms = np.array(
+        [float(np.sqrt(np.mean(chunk.astype(np.float64) ** 2))) if len(chunk) else 0.0 for chunk in chunks]
+    )
+    peak = float(np.max(rms)) if len(rms) else 0.0
+    if peak <= 0:
+        return [0.0] * bins
+    return [round(float(value / peak), 3) for value in rms]
+
+
 async def analyze_audio(audio_path: str, audio_asset_id: str, lyrics_text: str | None, options: AnalyzeOptions, settings) -> MusicAnalysis:
     path = Path(audio_path).expanduser().resolve()
     if not path.is_file():
@@ -360,5 +374,5 @@ async def analyze_audio(audio_path: str, audio_asset_id: str, lyrics_text: str |
         id=new_id(), audio_asset_id=audio_asset_id, duration=round(duration, 3), bpm=bpm, time_signature="4/4",
         beats=beats, sections=sections, lyrics=lyrics, emotion_curve=emotion,
         confidence=round(signal_confidence, 3),
-        metadata={"sample_rate": int(audio_stream.get("sample_rate", sample_rate)), "channels": audio_stream.get("channels", 1), "format": info.get("format", {}).get("format_name", path.suffix.lstrip(".")), "codec": audio_stream.get("codec_name", "unknown"), "analyzer": "melodystory-signal-v1"},
+        metadata={"sample_rate": int(audio_stream.get("sample_rate", sample_rate)), "channels": audio_stream.get("channels", 1), "format": info.get("format", {}).get("format_name", path.suffix.lstrip(".")), "codec": audio_stream.get("codec_name", "unknown"), "analyzer": "melodystory-signal-v1", "waveform": waveform_peaks(samples)},
     )

@@ -193,6 +193,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/v1/projects/{project_id}/stories/generate", dependencies=[Depends(authorize)])
     async def start_story(project_id: str, payload: StoryGenerateRequest, request: Request):
+        if payload.candidate_count != 1:
+            raise ServiceError(
+                "INVALID_REQUEST",
+                "当前故事生成器仅支持单候选；多候选对比尚未接入",
+                422,
+            )
         tasks = get_tasks(request)
 
         async def work(progress):
@@ -354,7 +360,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/v1/models", dependencies=[Depends(authorize)])
     async def list_models(request: Request):
         capabilities = [await image_adapter.get_capabilities(), await video_adapter.get_capabilities()]
-        models = [{"id": "local-procedural-v1", "name": "离线概念帧与运镜引擎", "provider": "MelodyStory", "model_version": "1.0.0", "deployment_type": "local", "enabled": True, "status": "available", "capabilities": capabilities[0] if index == 0 else capabilities[1]} for index in range(2)]
+        models = [
+            {
+                "id": f"{capability['model_id']}:{capability['model_type']}",
+                "model_id": capability["model_id"],
+                "model_type": capability["model_type"],
+                "name": "离线概念帧引擎" if capability["model_type"] == "image" else "离线关键帧运镜引擎",
+                "provider": "MelodyStory",
+                "model_version": "1.0.0",
+                "deployment_type": "local",
+                "enabled": True,
+                "status": "available",
+                "capabilities": capability,
+            }
+            for capability in capabilities
+        ]
         return ok(models, request)
 
     @app.get("/api/v1/tasks", dependencies=[Depends(authorize)])

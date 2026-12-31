@@ -26,6 +26,11 @@ def test_signal_analysis_produces_editable_structured_result(audio_fixture, lrc_
     assert len(result.emotion_curve) >= 12
     assert all(-1 <= point.valence <= 1 for point in result.emotion_curve)
     assert result.metadata["analyzer"] == "melodystory-signal-v1"
+    waveform = result.metadata["waveform"]
+    assert len(waveform) == 144
+    assert all(0 <= value <= 1 for value in waveform)
+    assert max(waveform) == 1
+    assert max(waveform) - min(waveform) > 0.2
 
 
 def test_plain_lyrics_receive_deterministic_timing():

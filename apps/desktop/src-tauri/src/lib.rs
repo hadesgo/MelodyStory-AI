@@ -17,9 +17,14 @@ fn data_root() -> std::path::PathBuf {
 
 pub fn run() {
     let state = services::initialize(data_root());
+    let recovery_state = state.clone();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(state)
+        .setup(move |_app| {
+            services::workflow::recover_pending_tasks(recovery_state.clone());
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             commands::project_create,
             commands::project_list,
@@ -169,11 +174,23 @@ mod tests {
         let story: crate::models::StoryRequest = serde_json::from_value(serde_json::json!({
             "narrativeMode": "imagery_expansion",
             "storyStyle": "cinematic",
-            "candidateCount": 2
+            "candidateCount": 1,
+            "storyOptions": {
+                "endingType": "hopeful",
+                "characterCount": "auto",
+                "allowDialogue": false
+            }
         }))
         .expect("story request");
         assert_eq!(story.narrative_mode.as_deref(), Some("imagery_expansion"));
-        assert_eq!(story.candidate_count, Some(2));
+        assert_eq!(story.candidate_count, Some(1));
+        assert_eq!(
+            story
+                .story_options
+                .as_ref()
+                .and_then(|options| options.ending_type.as_deref()),
+            Some("hopeful")
+        );
 
         let storyboard: crate::models::StoryboardRequest =
             serde_json::from_value(serde_json::json!({
@@ -274,6 +291,52 @@ mod tests {
         assert_eq!(entries[0]["metadata"]["progress"], 20.0);
         assert_eq!(entries[1]["level"], "warning");
         assert!(workflow::get_task_logs(&reopened, &project.id, "missing").is_err());
+    }
+
+    #[test]
+    fn pending_task_snapshots_restore_polling_inputs_after_reopen() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let state = test_state(directory.path());
+        let project = services::create_project(
+            &state,
+            ProjectCreateInput {
+                name: "任务恢复".into(),
+                description: None,
+                project_path: None,
+                settings: ProjectSettings::default(),
+            },
+        )
+        .expect("create project");
+        let connection = services::project_connection(&state, &project.id).expect("connection");
+        connection
+            .execute(
+                "INSERT INTO generation_tasks(id,project_id,shot_id,task_type,prompt,parameters_json,status,created_at) VALUES('queued-task',?1,'shot-1','image_generation','prompt','{\"project_id\":\"p\",\"shot_id\":\"shot-1\"}','queued','2026-12-31T00:00:00Z')",
+                rusqlite::params![project.id],
+            )
+            .expect("insert queued task");
+        connection
+            .execute(
+                "INSERT INTO generation_tasks(id,project_id,task_type,prompt,parameters_json,status,remote_task_id,created_at) VALUES('running-task',?1,'final_render','render','{}','running','remote-render','2026-12-31T00:00:01Z')",
+                rusqlite::params![project.id],
+            )
+            .expect("insert running task");
+        connection
+            .execute(
+                "INSERT INTO generation_tasks(id,project_id,task_type,status,created_at) VALUES('done-task',?1,'music_analysis','completed','2026-12-31T00:00:02Z')",
+                rusqlite::params![project.id],
+            )
+            .expect("insert completed task");
+        drop(connection);
+
+        let reopened = test_state(directory.path());
+        let pending = workflow::pending_task_snapshots(&reopened).expect("pending snapshots");
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0].id, "queued-task");
+        assert_eq!(pending[0].shot_id.as_deref(), Some("shot-1"));
+        assert_eq!(pending[0].parameters["project_id"], "p");
+        assert_eq!(pending[0].remote_task_id, None);
+        assert_eq!(pending[1].id, "running-task");
+        assert_eq!(pending[1].remote_task_id.as_deref(), Some("remote-render"));
     }
 
     #[test]

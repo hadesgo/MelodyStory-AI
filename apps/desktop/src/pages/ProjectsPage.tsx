@@ -6,6 +6,7 @@ import { ArrowUpRight, Clapperboard, Clock3, Disc3, FolderOpen, Layers3, Moon, M
 import { ConceptArt, formatDate, StatusPill } from "../components/primitives";
 import { useProjects, useServiceStatus } from "../hooks/use-project";
 import { api } from "../services/desktop/api";
+import { chooseNativeFile, isDesktopRuntime } from "../services/desktop/client";
 import { queryKeys } from "../services/query/query-client";
 import { useUiStore } from "../stores/ui-store";
 import brandIcon from "../assets/brand-icon.png";
@@ -19,8 +20,10 @@ export function ProjectsPage() {
   const queryClient = useQueryClient();
   const { theme, toggleTheme } = useUiStore();
   const [creating, setCreating] = useState(false);
+  const [restoreMessage, setRestoreMessage] = useState<string | null>(null);
   useEffect(() => { document.documentElement.dataset.theme = theme; }, [theme]);
   const remove = useMutation({ mutationFn: (id: string) => api.projects.remove(id), onSuccess: () => queryClient.invalidateQueries({ queryKey: queryKeys.projects }) });
+  const restore = useMutation({ mutationFn: async () => { const path = await chooseNativeFile("backup"); if (!path) return null; return api.projects.restore(path); }, onSuccess: (result) => { if (!result) return; setRestoreMessage("备份已恢复并登记到本机项目库"); void queryClient.invalidateQueries({ queryKey: queryKeys.projects }); navigate(`/projects/${result.project_id}/overview`); }, onError: (reason) => setRestoreMessage(reason instanceof Error ? reason.message : "恢复备份失败") });
   const featured = projects[0];
 
   return <div className="projects-page">
@@ -28,7 +31,7 @@ export function ProjectsPage() {
     <header className="landing-header"><button className="brand"><img className="brand-mark" src={brandIcon} alt="" /><span className="brand-word">Melody<strong>Story</strong></span><span className="brand-ai">AI</span></button><div className="landing-status"><span className={`service-pill ${service.data?.status === "healthy" ? "online" : "offline"}`}><i />{service.data?.status === "healthy" ? "本地 AI 服务在线" : "AI 服务离线"}</span><button className="icon-button" onClick={toggleTheme} title="切换主题">{theme === "dark" ? <Sun size={16} /> : <Moon size={16} />}</button><button className="avatar-button">M</button></div></header>
     <main className="landing-main">
       <section className="landing-hero">
-        <div className="hero-copy"><div className="hero-kicker"><span /><span>AI MUSIC FILM WORKSTATION</span></div><h1>让一首歌，<br />成为一部<span>电影。</span></h1><p>从旋律理解、故事创作到分镜与成片，在同一个创作工作台里，保留每一个想法，也保留你对作品的最终决定。</p><div className="hero-actions"><button className="btn btn-primary btn-lg" onClick={() => setCreating(true)}><Plus size={17} />开始新项目</button><button className="btn btn-secondary btn-lg" onClick={() => featured && navigate(`/projects/${featured.id}/overview`)} disabled={!featured}><FolderOpen size={17} />继续上次创作</button></div><div className="hero-proof"><span><Sparkles size={13} />故事优先</span><span><Music2 size={13} />音乐驱动</span><span><Layers3 size={13} />全程可编辑</span></div></div>
+        <div className="hero-copy"><div className="hero-kicker"><span /><span>AI MUSIC FILM WORKSTATION</span></div><h1>让一首歌，<br />成为一部<span>电影。</span></h1><p>从旋律理解、故事创作到分镜与成片，在同一个创作工作台里，保留每一个想法，也保留你对作品的最终决定。</p><div className="hero-actions"><button className="btn btn-primary btn-lg" onClick={() => setCreating(true)}><Plus size={17} />开始新项目</button><button className="btn btn-secondary btn-lg" onClick={() => featured && navigate(`/projects/${featured.id}/overview`)} disabled={!featured}><FolderOpen size={17} />继续上次创作</button><button className="btn btn-secondary btn-lg" onClick={() => restore.mutate()} disabled={!isDesktopRuntime || restore.isPending} title={!isDesktopRuntime ? "备份恢复仅在桌面版可用" : "选择 .melodystory 备份文件"}><Layers3 size={17} />{restore.isPending ? "正在恢复…" : "从备份恢复"}</button></div>{restoreMessage && <div className="inline-message">{restoreMessage}</div>}<div className="hero-proof"><span><Sparkles size={13} />故事优先</span><span><Music2 size={13} />音乐驱动</span><span><Layers3 size={13} />全程可编辑</span></div></div>
         <div className="hero-visual" aria-hidden="true"><div className="hero-frame frame-back"><ConceptArt index={4} compact /></div><div className="hero-frame frame-mid"><ConceptArt index={2} compact /></div><div className="hero-frame frame-front"><div className="hero-shot-top"><span>S007</span><span>00:51 — 01:03</span></div><ConceptArt index={0} compact /><div className="hero-shot-caption"><span><i />副歌 · 记忆打开</span><strong>空间第一次向光展开</strong></div></div><div className="hero-wave">{Array.from({ length: 42 }, (_, i) => <i key={i} style={{ height: `${8 + Math.abs(Math.sin(i * 0.68)) * 38 + (i % 7) * 2}px` }} />)}</div></div>
       </section>
 

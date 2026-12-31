@@ -6,7 +6,7 @@ import { clipBounds, clipSlotBounds, moveClip, snapTime, splitClipAt, trimClipEn
 import type { Timeline, TimelineClip } from "@melodystory/shared-types";
 
 import { ConceptArt, formatTime, ProgressBar, StatusPill } from "../../components/primitives";
-import { MediaSurface } from "../../components/media-surface";
+import { MediaSurface, useResolvedAsset } from "../../components/media-surface";
 import { Inspector, PageHeader, taskTypeLabel, type ProjectOutletContext } from "../../layout/WorkstationShell";
 import { api } from "../../services/desktop/api";
 import { queryKeys } from "../../services/query/query-client";
@@ -35,7 +35,8 @@ export function EditPage() {
   const [redoStack, setRedoStack] = useState<Timeline[]>([]);
   const [snap, setSnap] = useState(true);
   const [playing, setPlaying] = useState(false);
-  const [playhead, setPlayhead] = useState(31.8);
+  const [muted, setMuted] = useState(false);
+  const [playhead, setPlayhead] = useState(0);
   const [zoom, setZoom] = useState(1);
   const [message, setMessage] = useState<string | null>(null);
   const [dragging, setDragging] = useState<{ clipId: string; mode: DragMode } | null>(null);
@@ -44,6 +45,12 @@ export function EditPage() {
   const [subtitleEnd, setSubtitleEnd] = useState("");
   const dragRef = useRef<DragSession | null>(null);
   const timelineContentRef = useRef<HTMLDivElement>(null);
+  const audioRef = useRef<HTMLAudioElement>(null);
+  const audioTrack = timeline?.tracks.find((track) => track.track_type === "audio");
+  const audioClip = audioTrack?.clips[0];
+  const audioAsset = detail.assets.find((asset) => asset.id === audioClip?.asset_id || asset.relative_path === audioClip?.relative_path);
+  const audioUrl = useResolvedAsset(projectId, audioAsset);
+  const playableAudio = Boolean(audioUrl && !audioUrl.startsWith("mock://"));
 
   const refresh = () => queryClient.invalidateQueries({ queryKey: queryKeys.project(projectId) });
   const selectFirstClip = (next: Timeline) => setSelectedClipId(next.tracks.find((track) => track.track_type === "video")?.clips[0]?.id ?? null);
@@ -95,21 +102,18 @@ export function EditPage() {
   }, [remoteTimeline, timeline]);
 
   useEffect(() => {
-    if (!playing) return;
-    const timer = window.setInterval(() => setPlayhead((current) => {
-      const next = current + 0.12;
-      if (timeline && next >= timeline.duration) {
-        setPlaying(false);
-        return timeline.duration;
-      }
-      return next;
-    }), 120);
-    return () => window.clearInterval(timer);
-  }, [playing, timeline]);
+    const audio = audioRef.current;
+    if (!audio || !playableAudio) return;
+    if (!playing) { audio.pause(); return; }
+    if (Math.abs(audio.currentTime - playhead) > 0.35) audio.currentTime = playhead;
+    void audio.play().catch(() => { setPlaying(false); setMessage("无法播放原曲，请检查音频素材是否可用"); });
+  }, [audioUrl, playableAudio, playing]);
 
   const duration = timeline?.duration ?? 218;
   const videoTrack = timeline?.tracks.find((track) => track.track_type === "video");
   const subtitleTrack = timeline?.tracks.find((track) => track.track_type === "subtitle");
+  const waveform = Array.isArray(detail.analysis?.metadata?.waveform) ? detail.analysis.metadata.waveform.map(Number) : [];
+  const audioWaveform = Array.from({ length: 120 }, (_, index) => { if (!waveform.length) return 0; return Math.max(8, Math.min(100, waveform[Math.floor(index * waveform.length / 120)]! * 100)); });
   const selectedClip = timeline ? findClip(timeline, selectedClipId) : null;
   const selectedTrack = timeline?.tracks.find((track) => track.clips.some((clip) => clip.id === selectedClipId));
   const selectedSubtitle = selectedTrack?.track_type === "subtitle" ? selectedClip : null;
@@ -117,6 +121,14 @@ export function EditPage() {
   const selectedShot = detail.shots.find((shot) => shot.id === selectedClip?.shot_id)
     ?? detail.shots.find((shot) => shot.start_time <= playhead && playhead < shot.end_time)
     ?? detail.shots[0];
+  const previewClip = videoTrack?.clips.find((clip) => clip.start_time <= playhead && playhead < clip.end_time) ?? selectedVideoClip;
+  const previewShot = detail.shots.find((shot) => shot.id === previewClip?.shot_id) ?? selectedShot;
+  const previewAsset = detail.assets.find((asset) => asset.id === previewClip?.asset_id)
+    ?? detail.assets.find((asset) => asset.metadata?.shot_id === previewShot?.id && asset.asset_type === "image");
+  const previewTime = previewClip?.kind === "video" ? (previewClip.source_start ?? 0) + Math.max(0, playhead - previewClip.start_time) : undefined;
+  function seekTo(seconds: number) { const next = Math.max(0, Math.min(duration, seconds)); setPlayhead(next); if (audioRef.current && playableAudio) audioRef.current.currentTime = next; }
+  async function togglePlayback() { const audio = audioRef.current; if (!playableAudio || !audio) { setMessage("当前为浏览器演示数据；桌面版可播放原曲并同步预览画面"); return; } if (playing) { audio.pause(); setPlaying(false); return; } try { await audio.play(); setPlaying(true); } catch { setMessage("无法播放原曲，请检查音频素材是否可用"); } }
+  function toggleMuted() { const next = !muted; setMuted(next); if (audioRef.current) audioRef.current.muted = next; }
   const activeSubtitle = selectedSubtitle ?? subtitleTrack?.clips.find((clip) => clip.start_time <= playhead && playhead < clip.end_time && clip.text.trim());
   const renderTask = detail.tasks.find((task) => task.task_type === "final_render");
   const isRendering = renderTask?.status === "running" || renderTask?.status === "queued";
@@ -222,7 +234,7 @@ export function EditPage() {
       start_time: Number(start.toFixed(3)),
       end_time: Number(end.toFixed(3)),
     }));
-    setPlayhead(Number(start.toFixed(3)));
+    seekTo(Number(start.toFixed(3)));
     setMessage(text ? `字幕已更新：${formatTime(start, true)} — ${formatTime(end, true)}` : "字幕文本已清空，该条不会写入成片");
   }
 
@@ -334,7 +346,7 @@ export function EditPage() {
     if (rect.width <= 0) return;
     const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
     setPlaying(false);
-    setPlayhead(Number((ratio * duration).toFixed(3)));
+    seekTo(Number((ratio * duration).toFixed(3)));
   }
 
   if (!timeline) {
@@ -346,11 +358,11 @@ export function EditPage() {
   return <div className="page-with-inspector"><div className="page-content edit-page">
     <PageHeader eyebrow="MV EDITOR · MULTITRACK TIMELINE" title="MV 剪辑" description={`${timeline.name} · 第 ${timeline.version} 版 · ${timeline.width}×${timeline.height} · ${timeline.fps} FPS`} actions={<><StatusPill status={timeline.status} /><button className="btn btn-secondary" onClick={undo} disabled={!undoStack.length}><Undo2 size={14} />撤销</button><button className="btn btn-secondary" onClick={redo} disabled={!redoStack.length}><Redo2 size={14} /></button><button className="btn btn-secondary" onClick={() => save.mutate(timeline)} disabled={save.isPending}><Save size={14} />保存</button><button className="btn btn-primary" onClick={() => render.mutate()} disabled={isRendering}>{isRendering ? <RefreshCw size={15} className="spin" /> : <Download size={15} />}{isRendering ? `渲染中 ${renderTask?.progress.toFixed(0)}%` : "导出成片"}</button></>} />
     {message && <div className="inline-message dismissible">{message}<button onClick={() => setMessage(null)}><X size={13} /></button></div>}
-    <section className="edit-viewer panel"><div className="viewer-canvas"><MediaSurface projectId={projectId} asset={selectedShot ? detail.assets.find((asset) => asset.metadata?.shot_id === selectedShot.id && asset.asset_type === "image") : undefined} index={Math.max(0, detail.shots.findIndex((shot) => shot.id === selectedShot?.id))} shot={selectedShot} compact /><div className="viewer-safe-frame"><span /><span /><span /><span /></div><div className="viewer-timecode"><span>{selectedShot?.shot_code ?? "MV"}</span><strong>{formatTime(playhead, true)}</strong></div><div className="viewer-subtitle">{activeSubtitle?.text ?? ""}{playing && <i />}</div></div><div className="transport"><div className="transport-left"><button><Volume2 size={15} /></button><span><strong>{detail.analysis?.bpm ?? 92}</strong> BPM</span><span><i className="beat-led" />{detail.analysis?.key_signature ?? "D minor"}</span></div><div className="transport-center"><button onClick={() => setPlayhead(Math.max(0, playhead - 5))}><SkipBack size={16} /></button><button className="transport-play" onClick={() => setPlaying(!playing)}>{playing ? <Pause size={17} fill="currentColor" /> : <Play size={17} fill="currentColor" />}</button><button onClick={() => setPlayhead(Math.min(duration, playhead + 5))}><SkipForward size={16} /></button><span>{formatTime(playhead, true)} <small>/ {formatTime(duration)}</small></span></div><div className="transport-right"><button onClick={() => setZoom(Math.max(0.6, zoom - 0.2))}><Minus size={14} /></button><span>{Math.round(zoom * 100)}%</span><button onClick={() => setZoom(Math.min(2, zoom + 0.2))}><Plus size={14} /></button><button><Maximize2 size={15} /></button></div></div></section>
+    <audio ref={audioRef} src={audioUrl ?? undefined} preload="metadata" onTimeUpdate={(event) => { const next = event.currentTarget.currentTime; if (next >= duration) { setPlaying(false); setPlayhead(duration); } else setPlayhead(next); }} onEnded={() => setPlaying(false)} hidden /><section className="edit-viewer panel"><div className="viewer-canvas"><MediaSurface projectId={projectId} asset={previewAsset} index={Math.max(0, detail.shots.findIndex((shot) => shot.id === previewShot?.id))} shot={previewShot} playing={playing} playbackTime={previewTime} compact /><div className="viewer-safe-frame"><span /><span /><span /><span /></div><div className="viewer-timecode"><span>{selectedShot?.shot_code ?? "MV"}</span><strong>{formatTime(playhead, true)}</strong></div><div className="viewer-subtitle">{activeSubtitle?.text ?? ""}{playing && <i />}</div></div><div className="transport"><div className="transport-left"><button onClick={toggleMuted} title={muted ? "取消静音" : "静音"} aria-pressed={muted}><Volume2 size={15} /></button><span><strong>{detail.analysis?.bpm ?? 92}</strong> BPM</span><span><i className="beat-led" />{detail.analysis?.key_signature && detail.analysis.key_signature !== "unknown" ? detail.analysis.key_signature : "未识别"}</span></div><div className="transport-center"><button onClick={() => seekTo(playhead - 5)}><SkipBack size={16} /></button><button className="transport-play" onClick={() => void togglePlayback()} disabled={!playableAudio}>{playing ? <Pause size={17} fill="currentColor" /> : <Play size={17} fill="currentColor" />}</button><button onClick={() => seekTo(playhead + 5)}><SkipForward size={16} /></button><span>{formatTime(playhead, true)} <small>/ {formatTime(duration)}</small></span></div><div className="transport-right"><button onClick={() => setZoom(Math.max(0.6, zoom - 0.2))}><Minus size={14} /></button><span>{Math.round(zoom * 100)}%</span><button onClick={() => setZoom(Math.min(2, zoom + 0.2))}><Plus size={14} /></button><button><Maximize2 size={15} /></button></div></div></section>
     <section className="timeline-panel panel"><div className="timeline-toolbar"><div><button className={snap ? "active" : ""} onClick={() => setSnap(!snap)}><Magnet size={14} />吸附拍点</button><button onClick={() => nudge(-1)} disabled={!selectedVideoClip || selectedVideoClip.locked || videoTrack?.locked}><ArrowLeft size={14} />左移</button><button onClick={() => nudge(1)} disabled={!selectedVideoClip || selectedVideoClip.locked || videoTrack?.locked}><ArrowRight size={14} />右移</button><button onClick={trimSelectedEnd} disabled={!selectedVideoClip || selectedVideoClip.locked || videoTrack?.locked}><Scissors size={14} />缩短 0.5s</button><button onClick={splitAtPlayhead} disabled={!selectedVideoClip || selectedVideoClip.locked || videoTrack?.locked}><Scissors size={14} />在播放头分割</button></div><span><CircleDot size={13} />{selectedClip ? `${selectedSubtitle ? "字幕" : selectedShot?.shot_code ?? "片段"} · ${formatTime(selectedClip.start_time)} — ${formatTime(selectedClip.end_time)}` : "选择时间轴片段"}</span></div>
-      <div className="timeline-body" style={{ "--zoom": zoom } as React.CSSProperties}><div className="timeline-track-labels"><div className="ruler-spacer" /><div className="track-label"><Film size={14} /><span><strong>画面</strong><small>V1 · {videoTrack?.clips.length ?? 0} 片段</small></span></div>{visualTracks.filter((track) => track.track_type !== "video").map((track) => <div className={`track-label ${track.muted ? "muted" : ""}`} key={track.id}>{track.track_type === "subtitle" ? <CircleDot size={14} /> : <Volume2 size={14} />}<span><strong>{track.track_type === "subtitle" ? "字幕" : "原曲"}{track.muted ? " · 已隐藏" : ""}</strong><small>{track.track_type === "subtitle" ? `S1 · ${track.clips.length} 条歌词` : "A1 · 主音乐"}</small></span></div>)}</div><div className="timeline-scroll"><div ref={timelineContentRef} className="timeline-content" style={{ width: `${100 * zoom}%` }}><div className="timeline-ruler" role="slider" tabIndex={0} aria-label="播放头位置" aria-valuemin={0} aria-valuemax={duration} aria-valuenow={playhead} onPointerDown={seek} onKeyDown={(event) => { if (event.key === "ArrowLeft") { event.preventDefault(); setPlayhead(Math.max(0, playhead - 1)); } if (event.key === "ArrowRight") { event.preventDefault(); setPlayhead(Math.min(duration, playhead + 1)); } }}>{Array.from({ length: 13 }, (_, index) => { const time = duration * index / 12; return <span key={index} style={{ left: `${index / 12 * 100}%` }}><i />{formatTime(time)}</span>; })}</div><div className="timeline-grid">{Array.from({ length: 24 }, (_, index) => <i key={index} style={{ left: `${index / 24 * 100}%` }} />)}<div className="beat-density">{detail.analysis?.beats.filter((_, index) => index % 16 === 0).map((beat) => <i key={beat.beat_index} style={{ left: `${beat.timestamp / duration * 100}%` }} />)}</div></div>
-        <div className="timeline-row video-row">{videoTrack?.clips.map((clip, index) => { const shot = detail.shots.find((item) => item.id === clip.shot_id); const isDragging = dragging?.clipId === clip.id; const editable = !clip.locked && !videoTrack.locked; return <button key={clip.id} type="button" className={`timeline-clip video-clip ${selectedClipId === clip.id ? "selected" : ""} kind-${clip.kind} ${clip.locked ? "locked" : ""} ${isDragging ? `is-dragging drag-${dragging.mode}` : ""}`} style={{ left: `${clip.start_time / duration * 100}%`, width: `${(clip.end_time - clip.start_time) / duration * 100}%` }} onClick={() => setSelectedClipId(clip.id)} onDoubleClick={() => setPlayhead(clip.start_time)} onPointerDown={(event) => beginDrag(event, clip, "move")} onPointerMove={moveDrag} onPointerUp={(event) => finishDrag(event)} onPointerCancel={(event) => finishDrag(event, true)}><div className="clip-mini-art"><ConceptArt index={index} compact /></div><span className="clip-text"><strong>{shot?.shot_code}</strong><small>{shot?.title}</small></span>{clip.kind === "color" && <em>占位画面</em>}{clip.locked && <Lock size={9} />}{editable && <><span className="clip-trim-handle start" aria-hidden="true" onPointerDown={(event) => beginDrag(event, clip, "trim-start")} onPointerMove={moveDrag} onPointerUp={(event) => finishDrag(event)} onPointerCancel={(event) => finishDrag(event, true)} /><span className="clip-trim-handle end" aria-hidden="true" onPointerDown={(event) => beginDrag(event, clip, "trim-end")} onPointerMove={moveDrag} onPointerUp={(event) => finishDrag(event)} onPointerCancel={(event) => finishDrag(event, true)} /></>}</button>; })}</div>
-        {visualTracks.filter((track) => track.track_type !== "video").map((track) => <div className={`timeline-row ${track.track_type}-row ${track.muted ? "track-muted" : ""}`} key={track.id}>{track.clips.map((clip) => track.track_type === "audio" ? <div className="timeline-clip audio-clip" key={clip.id} style={{ left: `${clip.start_time / duration * 100}%`, width: `${(clip.end_time - clip.start_time) / duration * 100}%` }}><div className="audio-wave">{Array.from({ length: 120 }, (_, index) => <i key={index} style={{ height: `${18 + Math.abs(Math.sin(index * 0.43)) * 54 + (index % 9) * 2}%` }} />)}</div><span>{clip.text || "原曲"}</span></div> : <button type="button" className={`timeline-clip subtitle-clip ${selectedClipId === clip.id ? "selected" : ""}`} key={clip.id} style={{ left: `${clip.start_time / duration * 100}%`, width: `${(clip.end_time - clip.start_time) / duration * 100}%` }} onClick={() => { setSelectedClipId(clip.id); setPlayhead(clip.start_time); }} title={`${formatTime(clip.start_time, true)} — ${formatTime(clip.end_time, true)} · ${clip.text || "空字幕"}`}><CircleDot size={9} /><span>{clip.text || "（空字幕）"}</span></button>)}</div>)}
+      <div className="timeline-body" style={{ "--zoom": zoom } as React.CSSProperties}><div className="timeline-track-labels"><div className="ruler-spacer" /><div className="track-label"><Film size={14} /><span><strong>画面</strong><small>V1 · {videoTrack?.clips.length ?? 0} 片段</small></span></div>{visualTracks.filter((track) => track.track_type !== "video").map((track) => <div className={`track-label ${track.muted ? "muted" : ""}`} key={track.id}>{track.track_type === "subtitle" ? <CircleDot size={14} /> : <Volume2 size={14} />}<span><strong>{track.track_type === "subtitle" ? "字幕" : "原曲"}{track.muted ? " · 已隐藏" : ""}</strong><small>{track.track_type === "subtitle" ? `S1 · ${track.clips.length} 条歌词` : "A1 · 主音乐"}</small></span></div>)}</div><div className="timeline-scroll"><div ref={timelineContentRef} className="timeline-content" style={{ width: `${100 * zoom}%` }}><div className="timeline-ruler" role="slider" tabIndex={0} aria-label="播放头位置" aria-valuemin={0} aria-valuemax={duration} aria-valuenow={playhead} onPointerDown={seek} onKeyDown={(event) => { if (event.key === "ArrowLeft") { event.preventDefault(); seekTo(playhead - 1); } if (event.key === "ArrowRight") { event.preventDefault(); seekTo(playhead + 1); } }}>{Array.from({ length: 13 }, (_, index) => { const time = duration * index / 12; return <span key={index} style={{ left: `${index / 12 * 100}%` }}><i />{formatTime(time)}</span>; })}</div><div className="timeline-grid">{Array.from({ length: 24 }, (_, index) => <i key={index} style={{ left: `${index / 24 * 100}%` }} />)}<div className="beat-density">{detail.analysis?.beats.filter((_, index) => index % 16 === 0).map((beat) => <i key={beat.beat_index} style={{ left: `${beat.timestamp / duration * 100}%` }} />)}</div></div>
+        <div className="timeline-row video-row">{videoTrack?.clips.map((clip, index) => { const shot = detail.shots.find((item) => item.id === clip.shot_id); const isDragging = dragging?.clipId === clip.id; const editable = !clip.locked && !videoTrack.locked; return <button key={clip.id} type="button" className={`timeline-clip video-clip ${selectedClipId === clip.id ? "selected" : ""} kind-${clip.kind} ${clip.locked ? "locked" : ""} ${isDragging ? `is-dragging drag-${dragging.mode}` : ""}`} style={{ left: `${clip.start_time / duration * 100}%`, width: `${(clip.end_time - clip.start_time) / duration * 100}%` }} onClick={() => setSelectedClipId(clip.id)} onDoubleClick={() => seekTo(clip.start_time)} onPointerDown={(event) => beginDrag(event, clip, "move")} onPointerMove={moveDrag} onPointerUp={(event) => finishDrag(event)} onPointerCancel={(event) => finishDrag(event, true)}><div className="clip-mini-art"><ConceptArt index={index} compact /></div><span className="clip-text"><strong>{shot?.shot_code}</strong><small>{shot?.title}</small></span>{clip.kind === "color" && <em>占位画面</em>}{clip.locked && <Lock size={9} />}{editable && <><span className="clip-trim-handle start" aria-hidden="true" onPointerDown={(event) => beginDrag(event, clip, "trim-start")} onPointerMove={moveDrag} onPointerUp={(event) => finishDrag(event)} onPointerCancel={(event) => finishDrag(event, true)} /><span className="clip-trim-handle end" aria-hidden="true" onPointerDown={(event) => beginDrag(event, clip, "trim-end")} onPointerMove={moveDrag} onPointerUp={(event) => finishDrag(event)} onPointerCancel={(event) => finishDrag(event, true)} /></>}</button>; })}</div>
+        {visualTracks.filter((track) => track.track_type !== "video").map((track) => <div className={`timeline-row ${track.track_type}-row ${track.muted ? "track-muted" : ""}`} key={track.id}>{track.clips.map((clip) => track.track_type === "audio" ? <div className="timeline-clip audio-clip" key={clip.id} style={{ left: `${clip.start_time / duration * 100}%`, width: `${(clip.end_time - clip.start_time) / duration * 100}%` }}><div className="audio-wave">{audioWaveform.map((height, index) => <i key={index} style={{ height: `${height}%` }} />)}</div><span>{clip.text || "原曲"}</span></div> : <button type="button" className={`timeline-clip subtitle-clip ${selectedClipId === clip.id ? "selected" : ""}`} key={clip.id} style={{ left: `${clip.start_time / duration * 100}%`, width: `${(clip.end_time - clip.start_time) / duration * 100}%` }} onClick={() => { setSelectedClipId(clip.id); seekTo(clip.start_time); }} title={`${formatTime(clip.start_time, true)} — ${formatTime(clip.end_time, true)} · ${clip.text || "空字幕"}`}><CircleDot size={9} /><span>{clip.text || "（空字幕）"}</span></button>)}</div>)}
         <div className="timeline-playhead" style={{ left: `${playhead / duration * 100}%` }}><span>{formatTime(playhead, true)}</span><i /></div></div></div></div>
       <div className="timeline-footer"><span><i className="legend-dot done" />片段就绪</span><span><i className="legend-dot current" />已选中</span><span><i className="legend-dot" />未生成 / 占位</span><small>画面片段可拖动和裁剪；点击字幕条逐条编辑文本与时间。</small></div></section>
   </div><Inspector title={selectedSubtitle ? "歌词字幕" : selectedVideoClip && selectedShot ? `${selectedShot.shot_code} · ${selectedShot.title}` : "剪辑与导出"} subtitle={selectedSubtitle ? "SUBTITLE EDITOR" : "CLIP INSPECTOR"}>
