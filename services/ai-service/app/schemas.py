@@ -432,8 +432,8 @@ class GenerateImageRequest(StrictModel):
     project_dir: str
     shot_id: str
     shot_code: str
-    prompt: str
-    negative_prompt: str = ""
+    prompt: str = Field(max_length=8000)
+    negative_prompt: str = Field(default="", max_length=4000)
     parameters: dict[str, Any] = Field(default_factory=dict)
     model_id: str = "local-procedural-v1"
     generation_mode: Literal["text_to_image"] = "text_to_image"
@@ -444,10 +444,10 @@ class GenerateVideoRequest(StrictModel):
     project_dir: str
     shot_id: str
     shot_code: str
-    prompt: str
+    prompt: str = Field(max_length=8000)
     source_image: str | None = None
     generation_mode: Literal["image_to_video", "text_to_video"] = "image_to_video"
-    negative_prompt: str = ""
+    negative_prompt: str = Field(default="", max_length=4000)
     parameters: dict[str, Any] = Field(default_factory=dict)
     duration: float = Field(default=4, gt=0, le=30)
     fps: int = Field(default=24, ge=12, le=60)

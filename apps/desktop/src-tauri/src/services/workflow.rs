@@ -525,10 +525,11 @@ fn task_provenance(task_type: &str, parameters: &Value) -> (String, String, Stri
         "shot_regeneration" => ("MelodyStory", "local-shot-rules-v1", "1.0.0"),
         "final_render" => ("MelodyStory", "ffmpeg", "system"),
         "image_generation" | "video_generation" => {
-            if let Some(model_id) = parameters["model_id"]
-                .as_str()
-                .filter(|value| !value.is_empty() && *value != "local-procedural-v1")
-            {
+            if let Some(model_id) = parameters["model_id"].as_str().filter(|value| {
+                !value.is_empty()
+                    && *value != "local-procedural-v1"
+                    && !value.starts_with("local-procedural-v1:")
+            }) {
                 ("Registered model", model_id, "registered")
             } else {
                 ("MelodyStory", "local-procedural-v1", "1.0.0")
@@ -1900,7 +1901,8 @@ pub fn review_generated_asset(
         return Err(CoreError::Invalid("审核意见不能超过 1000 个字符".into()));
     }
     let mut connection = project_connection(state, project_id)?;
-    let target: Option<(String, String, String, bool)> = connection
+    let tx = connection.transaction()?;
+    let target: Option<(String, String, String, bool)> = tx
         .query_row(
             "SELECT a.asset_type,sa.shot_id,sa.role,s.is_locked FROM assets a JOIN shot_assets sa ON sa.asset_id=a.id JOIN shots s ON s.id=sa.shot_id WHERE a.id=?1 AND a.project_id=?2 AND a.asset_type IN ('image','video') LIMIT 1",
             params![asset_id, project_id],
@@ -1926,7 +1928,6 @@ pub fn review_generated_asset(
     if locked {
         return Err(CoreError::Locked);
     }
-    let tx = connection.transaction()?;
     record_review(
         &tx,
         project_id,
@@ -1964,6 +1965,10 @@ pub fn review_generated_asset(
             )?;
         }
     }
+    tx.execute(
+        "UPDATE projects SET updated_at=?2 WHERE id=?1",
+        params![project_id, utc_now()],
+    )?;
     tx.commit()?;
     let assets = list_assets(&connection, project_id)?;
     assets
@@ -2554,6 +2559,11 @@ pub fn generate_shot_image_with_options(
         .unwrap_or_else(|| value_string(&shot, "image_prompt"));
     let selected_negative = negative_prompt
         .unwrap_or_else(|| "deformed face, inconsistent costume, watermark, random text".into());
+    if selected_prompt.chars().count() > 8000 || selected_negative.chars().count() > 4000 {
+        return Err(CoreError::Invalid(
+            "图像提示词不能超过 8000 字符，反向提示词不能超过 4000 字符".into(),
+        ));
+    }
     let selected_model = model_id
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "local-procedural-v1".into());
@@ -2655,6 +2665,11 @@ pub fn generate_shot_video_with_options(
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| value_string(&shot, "video_prompt"));
     let selected_negative = negative_prompt.unwrap_or_default();
+    if selected_prompt.chars().count() > 8000 || selected_negative.chars().count() > 4000 {
+        return Err(CoreError::Invalid(
+            "视频提示词不能超过 8000 字符，反向提示词不能超过 4000 字符".into(),
+        ));
+    }
     let selected_model = model_id
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "local-procedural-v1".into());
@@ -2721,8 +2736,8 @@ pub fn regenerate_impact(
         for shot_id in &accepted {
             let exists: Option<i64> = connection
                 .query_row(
-                    "SELECT 1 FROM shot_assets WHERE shot_id=?1 AND role='keyframe' LIMIT 1",
-                    params![shot_id],
+                    "SELECT 1 FROM shot_assets sa JOIN assets a ON a.id=sa.asset_id WHERE sa.shot_id=?1 AND sa.role='keyframe' AND a.project_id=?2 AND COALESCE((SELECT r.decision FROM reviews r WHERE r.project_id=?2 AND r.entity_type='asset' AND r.entity_id=a.id ORDER BY r.reviewed_at DESC,r.rowid DESC LIMIT 1),'pending')!='reject' LIMIT 1",
+                    params![shot_id, project_id],
                     |row| row.get(0),
                 )
                 .optional()?;

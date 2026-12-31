@@ -75,6 +75,27 @@ function builtinMockModels(): Record<string, Record<string, unknown>> {
     "local-procedural-v1:video": { id: "local-procedural-v1:video", model_id: "local-procedural-v1", model_type: "video", name: "离线关键帧运镜引擎", provider: "MelodyStory", model_version: "1.0.0", deployment_type: "local", enabled: true, loaded: true, registered: false, status: "available", capabilities: { model_type: "video", supported_tasks: ["image_to_video"], supports_negative_prompt: false, supports_seed: false, max_resolution: "1920×1080", max_duration: 30, supports_reference_images: true, description: "使用 FFmpeg 将关键帧合成为可剪辑镜头。" } },
   };
 }
+const mockImagePlaceholders = new Set(["prompt", "negative_prompt", "seed", "width", "height", "checkpoint"]);
+const mockVideoPlaceholders = new Set([...mockImagePlaceholders, "source_image", "duration", "fps"]);
+function validateMockComfyWorkflow(workflow: Record<string, unknown> | null, modelType: string) {
+  if (!workflow) return modelType === "video" ? "视频工作流必须显式提供 workflow_json" : null;
+  const nodes = Object.values(workflow);
+  if (!nodes.length || nodes.length > 500 || nodes.some((node) => !node || typeof node !== "object" || Array.isArray(node) || typeof (node as Record<string, unknown>).class_type !== "string" || typeof (node as Record<string, unknown>).inputs !== "object")) return "ComfyUI 工作流节点需要 class_type 与对象 inputs";
+  const encoded = JSON.stringify(workflow); if (encoded.length > 1_000_000) return "ComfyUI 工作流不能超过 1 MB";
+  const allowed = modelType === "video" ? mockVideoPlaceholders : mockImagePlaceholders;
+  const names = [...encoded.matchAll(/\{\{([^{}]*)\}\}/g)].map((match) => match[1]!);
+  if (names.some((name) => !allowed.has(name))) return "ComfyUI 工作流包含当前模型类型不支持的占位符";
+  const residual = encoded.replace(/\{\{[^{}]*\}\}/g, "");
+  return residual.includes("{{") ? "ComfyUI 工作流包含未闭合或格式错误的占位符" : null;
+}
+function mockComfyCapabilities(modelId: string, modelType: string, workflow: Record<string, unknown> | null) {
+  const hasWorkflow = Boolean(workflow);
+  const encoded = JSON.stringify(workflow ?? {});
+  const has = (name: string) => modelType === "image" && !hasWorkflow ? mockImagePlaceholders.has(name) : encoded.includes(`{{${name}}}`);
+  const sourceReference = modelType !== "image" && has("source_image");
+  const tasks = modelType === "image" ? ["text_to_image"] : modelType === "video" ? [sourceReference ? "image_to_video" : "text_to_video"] : ["chat_completions"];
+  return { model_id: modelId, model_type: modelType, supported_tasks: tasks, supported_inputs: modelType === "video" ? (sourceReference ? ["text", "image/png", "image/jpeg"] : ["text"]) : ["text"], supported_outputs: modelType === "text" ? ["text"] : modelType === "image" ? ["image/png"] : ["video/mp4"], supports_reference_images: sourceReference, supports_negative_prompt: modelType === "text" || has("negative_prompt"), supports_seed: modelType === "text" || has("seed"), description: modelType === "text" ? "浏览器预览中的 OpenAI 兼容文本模型配置" : "浏览器预览中的 ComfyUI 工作流配置；真实生成仍需在桌面服务执行" };
+}
 type MockTask = Omit<Task, "output_assets" | "result"> & { output_assets: Array<{ id: string }>; result?: unknown };
 let sharedState: MockState | null = null;
 
@@ -108,13 +129,13 @@ function currentMockVersionIds(detail: ProjectDetail): Set<string> {
   return new Set([detail.story?.id, detail.visual_bible?.id, detail.timeline?.id, ...detail.shots.map((shot) => shot.id)].filter((value): value is string => Boolean(value)));
 }
 
-function enqueue(state: MockState, projectId: string, taskType: string, shotId: string | null, work: (detail: ProjectDetail) => Promise<{ result?: unknown; outputs?: Array<{ id: string }> }> | { result?: unknown; outputs?: Array<{ id: string }> }, delay = 650) {
+function enqueue(state: MockState, projectId: string, taskType: string, shotId: string | null, work: (detail: ProjectDetail) => Promise<{ result?: unknown; outputs?: Array<{ id: string }> }> | { result?: unknown; outputs?: Array<{ id: string }> }, delay = 650): { task_id: string; status: string } {
   const detail = state.projects[projectId]; if (!detail) throw new Error("项目不存在");
   const task: MockTask = { id: `mock-task-${crypto.randomUUID().slice(0, 8)}`, project_id: projectId, task_type: taskType, shot_id: shotId, provider: "Melodystory", model_id: "local-procedural-v1", prompt: taskType, parameters: {}, input_assets: [], output_assets: [], status: "queued", progress: 0, retry_count: 0, created_at: now() };
   detail.tasks.unshift(task as unknown as Task); saveState(state);
   setTimeout(() => { if (task.status !== "queued") return; task.status = "running"; task.progress = 46; task.started_at = now(); saveState(state); }, 140);
   setTimeout(async () => { if (task.status !== "queued" && task.status !== "running") return; try { const output = await work(detail); if ((task.status as string) === "cancelled") return; task.result = output.result; task.output_assets = output.outputs ?? []; task.output_assets.forEach((assetRef) => { if (shotId && detail.assets.some((asset) => asset.id === assetRef.id && !asset.metadata?.shot_id)) detail.assets.unshift({ ...detail.assets.find((asset) => asset.id === assetRef.id)!, metadata: { ...detail.assets.find((asset) => asset.id === assetRef.id)?.metadata, shot_id: shotId } }); }); task.status = "completed"; task.progress = 100; task.finished_at = now(); detail.project.updated_at = now(); saveState(state); } catch (error) { if ((task.status as string) === "cancelled") return; task.status = "failed"; task.error = { code: "MOCK_ERROR", message: error instanceof Error ? error.message : "生成失败" }; task.finished_at = now(); saveState(state); } }, delay);
-  return { task_id: task.id, status: "queued" };
+  return { task_id: String(task.id), status: "queued" };
 }
 
 function activeAsset(detail: ProjectDetail, shotId: string, role: string) { const candidates = detail.assets.filter((asset) => asset.metadata?.shot_id === shotId && asset.metadata?.role === role && asset.review_status !== "reject"); return candidates.find((asset) => asset.is_primary) ?? candidates.find((asset) => asset.review_status === "approve") ?? candidates[0]; }
@@ -448,7 +469,18 @@ export async function mockInvoke<T>(command: string, rawArgs: Record<string, unk
         return ok(logs);
       }
       case "task_cancel": { const task = detail?.tasks.find((item) => item.id === args.task_id); if (!task) return failure("TASK_NOT_FOUND", "任务不存在"); if (!["created", "queued", "running"].includes(task.status)) return failure("TASK_CONFLICT", `任务处于 ${task.status}，无法取消`); task.status = "cancelled"; task.finished_at = now(); saveState(state); return ok(task); }
-      case "task_retry": { const task = detail?.tasks.find((item) => item.id === args.task_id); if (!detail || !task) return failure("TASK_NOT_FOUND", "任务不存在"); if (!["failed", "cancelled"].includes(task.status)) return failure("TASK_CONFLICT", "只有失败或取消的任务可以重试"); const next: MockTask = { ...(task as unknown as MockTask), id: `mock-task-${crypto.randomUUID().slice(0, 8)}`, status: "queued", progress: 0, error: null, retry_count: task.retry_count + 1, created_at: now(), output_assets: [] }; detail.tasks.unshift(next as unknown as Task); saveState(state); setTimeout(() => { if (next.status !== "queued") return; next.status = "completed"; next.progress = 100; next.finished_at = now(); saveState(state); }, 500); return ok({ task_id: next.id, status: "queued" }); }
+      case "task_retry": {
+        const task = detail?.tasks.find((item) => item.id === args.task_id); if (!detail || !task) return failure("TASK_NOT_FOUND", "任务不存在"); if (!["failed", "cancelled"].includes(task.status)) return failure("TASK_CONFLICT", "只有失败或取消的任务可以重试");
+        const stored = task as typeof task & { parameters?: Record<string, unknown>; negative_prompt?: string }; const params = stored.parameters ?? {}; const modelId = String(params.model_id ?? task.model_id ?? "local-procedural-v1");
+        if (task.task_type === "image_generation" || task.task_type === "video_generation") {
+          const shot = detail.shots.find((item) => item.id === task.shot_id); if (!shot) return failure("FILE_NOT_FOUND", "镜头不存在"); if (state.models[modelId]?.registered) return failure("MODEL_UNAVAILABLE", "浏览器演示模式不会调用外部生成模型");
+          let queued: { task_id: string; status: string };
+          if (task.task_type === "image_generation") queued = queueMockImage(state, detail, shot, task.prompt, Number(params.width ?? 1280), Number(params.height ?? 720), Number(params.seed ?? 42), stored.negative_prompt ?? "", modelId);
+          else { if (params.generation_mode === "text_to_video") return failure("MODEL_UNAVAILABLE", "离线关键帧运镜引擎只支持图生视频"); if (!activeAsset(detail, shot.id, "keyframe")) return failure("INVALID_REQUEST", "请先为该镜头批准或生成一个可用关键帧"); queued = queueMockVideo(state, detail, shot, task.prompt, { negativePrompt: stored.negative_prompt ?? "", generationMode: "image_to_video", duration: Number(params.duration ?? shot.end_time - shot.start_time), fps: Number(params.fps ?? 24), width: Number(params.width ?? 960), height: Number(params.height ?? 540), seed: Number(params.seed ?? -1), modelId }); }
+          const retried = detail.tasks.find((item) => item.id === queued.task_id); if (retried) { retried.parent_task_id = task.id; retried.retry_count = task.retry_count + 1; saveState(state); } return ok(queued);
+        }
+        const next: MockTask = { ...(task as unknown as MockTask), id: `mock-task-${crypto.randomUUID().slice(0, 8)}`, status: "queued", progress: 0, error: null, retry_count: task.retry_count + 1, created_at: now(), output_assets: [] }; detail.tasks.unshift(next as unknown as Task); saveState(state); setTimeout(() => { if (next.status !== "queued") return; next.status = "completed"; next.progress = 100; next.finished_at = now(); saveState(state); }, 500); return ok({ task_id: next.id, status: "queued" });
+      }
       case "model_list": return ok(Object.values(state.models).map(clone));
       case "model_get": { const model = state.models[String(args.model_id)]; return model ? ok(clone(model)) : failure("MODEL_UNAVAILABLE", "模型不存在"); }
       case "model_register": {
@@ -458,15 +490,24 @@ export async function mockInvoke<T>(command: string, rawArgs: Record<string, unk
         const modelType = String(input.model_type ?? "text"); const adapterType = String(input.adapter_type ?? "openai_compatible");
         if (!["text", "image", "video"].includes(modelType) || !["openai_compatible", "comfyui"].includes(adapterType)) return failure("INVALID_REQUEST", "不支持的模型类型或适配器类型");
         if ((adapterType === "openai_compatible" && modelType !== "text") || (adapterType === "comfyui" && modelType === "text")) return failure("INVALID_REQUEST", "文本模型使用 OpenAI 兼容协议，图像和视频模型使用 ComfyUI 工作流协议");
-        const workflow = input.workflow_json && typeof input.workflow_json === "object" ? input.workflow_json as Record<string, unknown> : null;
-        if (workflow && JSON.stringify(workflow).length > 1_000_000) return failure("INVALID_REQUEST", "ComfyUI 工作流不能超过 1 MB");
-        if (adapterType === "comfyui" && modelType === "video" && !workflow) return failure("INVALID_REQUEST", "视频工作流必须显式提供 workflow_json");
-        if (workflow && /\{\{([a-z_]+)\}\}/.test(JSON.stringify(workflow)) && /\{\{(?!prompt|negative_prompt|seed|width|height|checkpoint|source_image|duration|fps)[a-z_]+\}\}/.test(JSON.stringify(workflow))) return failure("INVALID_REQUEST", "ComfyUI 工作流包含未知占位符");
-        const id = (adapterType === "comfyui" ? "comfy-" : "http-llm-") + crypto.randomUUID().slice(0, 8); const stamp = now(); const supportedTasks = modelType === "image" ? ["text_to_image"] : modelType === "video" ? (JSON.stringify(workflow ?? {}).includes("{{source_image}}") ? ["image_to_video", "text_to_video"] : ["text_to_video"]) : ["chat_completions"];
-        const model = { ...input, id, adapter_type: adapterType, model_type: modelType, workflow_json: adapterType === "comfyui" ? workflow : null, model_name: String(input.model_name), endpoint, enabled: input.enabled !== false, loaded: false, registered: true, status: input.enabled === false ? "disabled" : "available", created_at: stamp, updated_at: stamp, credential_configured: Boolean(input.credential_env), capabilities: { model_id: id, model_type: modelType, supported_tasks: supportedTasks, supported_inputs: modelType === "video" ? ["text", "image/png", "image/jpeg"] : ["text"], supported_outputs: modelType === "text" ? ["text"] : modelType === "image" ? ["image/png"] : ["video/mp4"], supports_reference_images: modelType !== "text" && JSON.stringify(workflow ?? {}).includes("{{source_image}}"), supports_negative_prompt: modelType === "text" || JSON.stringify(workflow ?? {}).includes("{{negative_prompt}}"), supports_seed: modelType === "text" || JSON.stringify(workflow ?? {}).includes("{{seed}}"), description: adapterType === "comfyui" ? "浏览器预览中的 ComfyUI 工作流配置；真实生成仍需在桌面服务执行" : "浏览器预览中的 OpenAI 兼容文本模型配置" } };
+        if (adapterType !== "comfyui" && input.workflow_json != null) return failure("INVALID_REQUEST", "workflow_json 只适用于 ComfyUI 适配器");
+        if (input.workflow_json != null && (typeof input.workflow_json !== "object" || Array.isArray(input.workflow_json))) return failure("INVALID_REQUEST", "ComfyUI 工作流必须是对象");
+        const suppliedWorkflow = adapterType === "comfyui" && input.workflow_json && typeof input.workflow_json === "object" ? input.workflow_json as Record<string, unknown> : null;
+        const workflowError = adapterType === "comfyui" ? validateMockComfyWorkflow(suppliedWorkflow, modelType) : null;
+        if (workflowError) return failure("INVALID_REQUEST", workflowError);
+        const id = (adapterType === "comfyui" ? "comfy-" : "http-llm-") + crypto.randomUUID().slice(0, 8); const stamp = now();
+        const capabilities = adapterType === "comfyui" ? mockComfyCapabilities(id, modelType, suppliedWorkflow) : { model_id: id, model_type: "text", supported_tasks: ["chat_completions"], supported_inputs: ["text"], supported_outputs: ["text"], supports_reference_images: false, supports_negative_prompt: false, supports_seed: false, description: "浏览器预览中的 OpenAI 兼容文本模型配置" };
+        const model = { ...input, id, adapter_type: adapterType, model_type: modelType, workflow_json: suppliedWorkflow, model_name: String(input.model_name), endpoint, enabled: input.enabled !== false, loaded: false, registered: true, status: input.enabled === false ? "disabled" : "available", created_at: stamp, updated_at: stamp, credential_configured: Boolean(input.credential_env), capabilities };
         state.models[id] = model; saveState(state); return ok(clone(model));
       }
-      case "model_update": { const id = String(args.model_id); const model = state.models[id]; if (!model || !model.registered) return failure("MODEL_UNAVAILABLE", "只有已注册的外部模型可以修改"); const next: Record<string, unknown> = { ...model, ...((args.patch as Record<string, unknown> | undefined) ?? {}), updated_at: now() }; next.status = next.enabled === false ? "disabled" : "available"; state.models[id] = next; saveState(state); return ok(clone(next)); }
+      case "model_update": {
+        const id = String(args.model_id); const model = state.models[id]; if (!model || !model.registered) return failure("MODEL_UNAVAILABLE", "只有已注册的外部模型可以修改");
+        const patch = (args.patch as Record<string, unknown> | undefined) ?? {}; const next: Record<string, unknown> = { ...model, ...patch, updated_at: now() };
+        const workflowChanged = Object.prototype.hasOwnProperty.call(patch, "workflow_json") && patch.workflow_json != null; if (Object.prototype.hasOwnProperty.call(patch, "workflow_json") && patch.workflow_json == null) next.workflow_json = model.workflow_json;
+        if (model.adapter_type === "comfyui") { const workflow = next.workflow_json && typeof next.workflow_json === "object" && !Array.isArray(next.workflow_json) ? next.workflow_json as Record<string, unknown> : null; const workflowError = validateMockComfyWorkflow(workflow, String(model.model_type)); if (workflowError) return failure("INVALID_REQUEST", workflowError); next.capabilities = mockComfyCapabilities(id, String(model.model_type), workflow); }
+        const connectionChanged = ["endpoint", "model_name", "deployment_type", "credential_env"].some((key) => Object.prototype.hasOwnProperty.call(patch, key)) || workflowChanged; if (connectionChanged || next.enabled === false) next.loaded = false;
+        next.status = next.enabled === false ? "disabled" : "available"; state.models[id] = next; saveState(state); return ok(clone(next));
+      }
       case "model_remove": { const id = String(args.model_id); if (!state.models[id]?.registered) return failure("MODEL_UNAVAILABLE", "内置模型不可移除或模型不存在"); delete state.models[id]; saveState(state); return ok({ removed: id }); }
       case "model_test": { const model = state.models[String(args.model_id)]; if (!model || !model.registered) return failure("INVALID_REQUEST", "内置离线模型无需连接测试"); if (model.enabled === false) return failure("MODEL_UNAVAILABLE", "模型已停用"); return ok({ model_id: model.id, connected: true, visible_models: 1 }); }
       case "model_capabilities": { const model = state.models[String(args.model_id)]; return model ? ok(clone(model.capabilities ?? {})) : failure("MODEL_UNAVAILABLE", "模型不存在"); }

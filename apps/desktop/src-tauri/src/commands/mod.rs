@@ -388,6 +388,7 @@ pub fn shot_delete(
 }
 
 #[tauri::command(rename_all = "snake_case")]
+#[allow(clippy::too_many_arguments)]
 pub fn shot_image_generate(
     state: State<'_, AppState>,
     project_id: String,
@@ -413,6 +414,7 @@ pub fn shot_image_generate(
 }
 
 #[tauri::command(rename_all = "snake_case")]
+#[allow(clippy::too_many_arguments)]
 pub fn shot_video_generate(
     state: State<'_, AppState>,
     project_id: String,

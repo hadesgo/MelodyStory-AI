@@ -448,7 +448,7 @@ task_id
 | metadata_json | TEXT | 扩展元数据 |
 | created_at | TEXT | 创建时间 |
 
-V0.4 生成图像/视频的 `metadata_json` 保存适配器标准化结果，包含实际 `provider`、`model_id`、`model_version`、`generation_mode`、`prompt`、`negative_prompt`、尺寸、时长、种子、通用参数，以及 ComfyUI 任务的 `workflow_sha256` 和 `provider_prompt_id`。这些字段用于追溯，不改变资产类型或路径不变量。项目详情中的 `review_status`、`review_comment` 与 `is_primary` 是从 `reviews` 和 `shot_assets` 实时派生的读取字段，不重复持久化到 `assets`，因此不需要 V0.4 数据库迁移。
+V0.4 生成图像/视频的 `metadata_json` 保存适配器标准化结果，包含实际 `provider`、`model_id`、`model_version`、`generation_mode`、`prompt`、`negative_prompt`、尺寸、时长、帧率、视频编码、种子、通用参数，以及 ComfyUI 任务的 `workflow_sha256` 和 `provider_prompt_id`。这些字段用于追溯，不改变资产类型或路径不变量。项目详情中的 `review_status`、`review_comment` 与 `is_primary` 是从 `reviews` 和 `shot_assets` 实时派生的读取字段，不重复持久化到 `assets`，因此不需要 V0.4 数据库迁移。
 
 ## 5.18 shot_assets
 

@@ -574,7 +574,7 @@ interface ProjectSettings {
 }
 ```
 
-`generation_mode` 为 `image_to_video` 时 `source_image` 必填，Rust 只选择当前主关键帧且跳过已拒绝素材；为 `text_to_video` 时可省略 `source_image`。`local-procedural-v1` 仅支持图生视频并会明确拒绝文生视频。ComfyUI 视频工作流必须由 `/models/register` 显式注册；结果必须含 MP4/WebM 容器头，并通过 FFprobe 读取实际尺寸和时长后才返回成功。
+`generation_mode` 为 `image_to_video` 时 `source_image` 必填，Rust 只选择当前主关键帧且跳过已拒绝素材；为 `text_to_video` 时可省略 `source_image`。`local-procedural-v1` 仅支持图生视频并会明确拒绝文生视频。ComfyUI 视频工作流必须由 `/models/register` 显式注册；包含 `{{source_image}}` 的工作流只能执行图生视频，不包含该占位符的工作流只能执行文生视频，能力查询与提交校验保持一致。结果必须含 MP4/WebM 容器头，并通过 FFprobe 读取实际尺寸、时长、帧率与编码；仅接受可播放编码白名单（MP4：H.264/AV1，WebM：VP8/VP9/AV1）。
 
 ## 5.8 模型管理接口
 
@@ -606,7 +606,7 @@ interface ProjectSettings {
 }
 ```
 
-`workflow_json` 使用 ComfyUI API 的 `{节点ID: {class_type, inputs}}` 格式。图像模型省略时服务构造标准 Checkpoint 工作流，`model_name` 作为 `{{checkpoint}}`；视频模型必须显式提供工作流。允许的占位符仅为 `{{prompt}}`、`{{negative_prompt}}`、`{{seed}}`、`{{width}}`、`{{height}}`、`{{checkpoint}}`、`{{source_image}}`、`{{duration}}`、`{{fps}}`；未知占位符、非对象节点或超过 1 MB 的工作流会被拒绝。凭证字段只允许环境变量名，不能填写真实密钥。
+`workflow_json` 使用 ComfyUI API 的 `{节点ID: {class_type, inputs}}` 格式。图像模型省略时服务构造标准 Checkpoint 工作流，`model_name` 作为 `{{checkpoint}}`；视频模型必须显式提供工作流。图像工作流仅允许 `{{prompt}}`、`{{negative_prompt}}`、`{{seed}}`、`{{width}}`、`{{height}}`、`{{checkpoint}}`；视频工作流额外允许 `{{source_image}}`、`{{duration}}`、`{{fps}}`。未知、大小写错误、未闭合或非对象节点的工作流会被拒绝。凭证字段只允许环境变量名，不能填写真实密钥。
 
 ### POST /models/{model_id}/test
 

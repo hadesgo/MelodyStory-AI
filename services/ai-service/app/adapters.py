@@ -150,6 +150,8 @@ async def create_procedural_video(request: GenerateVideoRequest, project_dir: Pa
         raise ServiceError("MODEL_UNAVAILABLE", "local-procedural-v1 只支持图生视频；文生视频请选择已加载的视频模型", 409)
     if not request.source_image:
         raise ServiceError("INVALID_REQUEST", "图生视频请求缺少源关键帧", 422)
+    if request.width > 1920 or request.height > 1080:
+        raise ServiceError("INVALID_REQUEST", "local-procedural-v1 视频尺寸不能超过 1920×1080", 422)
     root = project_dir.expanduser().resolve()
     source = Path(request.source_image)
     if not source.is_absolute():
@@ -188,6 +190,13 @@ class LocalProceduralVideoAdapter(ModelAdapter):
 
     async def submit(self, request: GenerateVideoRequest) -> dict[str, Any]:
         return await create_procedural_video(request, Path(request.project_dir), self.ffmpeg)
+
+
+async def _cancel_quietly(adapter: ModelAdapter, task_id: str, timeout: float = 5.0) -> None:
+    try:
+        await asyncio.shield(asyncio.wait_for(adapter.cancel(task_id), timeout=timeout))
+    except Exception:
+        pass
 
 
 async def run_adapter(
@@ -231,15 +240,9 @@ async def run_adapter(
             await asyncio.sleep(0.25)
     except asyncio.CancelledError:
         if not provider_terminal:
-            try:
-                await adapter.cancel(task_id)
-            except Exception:
-                pass
+            await _cancel_quietly(adapter, task_id)
         raise
     except Exception:
         if not provider_terminal:
-            try:
-                await adapter.cancel(task_id)
-            except Exception:
-                pass
+            await _cancel_quietly(adapter, task_id)
         raise

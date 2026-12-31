@@ -475,10 +475,10 @@ ComfyUI 作为外部生成服务。
 
 1. 模型注册表保存非敏感连接信息、模型类型与可选 API 格式工作流；密钥只保存环境变量名。
 2. 图像模型未提供工作流时使用标准 Checkpoint 图；视频模型必须显式提供图，节点包和模型选择留在外部工作流中。
-3. 适配器只替换白名单纯量占位符，拒绝未知占位符、超大图与非对象节点；每次提交把渲染后工作流的 SHA-256 写入结果。
-4. 图生视频先将项目白名单内的源关键帧上传到 `/upload/image`，再连同 `prompt` 提交到 `/prompt`。
-5. 统一适配器执行器轮询 `/history/{prompt_id}` 与 `/queue`，映射 queued/running/completed/failed/cancelled；取消依次调用 `/interrupt` 与队列删除。
-6. 结果通过 `/view` 下载到项目受控目录并限制字节数；图像校验 PNG/JPEG/WebP 文件头与 Pillow 解码，视频校验 MP4/WebM 文件头并用 FFprobe 获取实际尺寸和时长，之后才返回 Rust 登记。
+3. 适配器按模型类型执行不同占位符白名单，拒绝未知、跨类型、未闭合占位符、超大图与非对象节点；工作流是否包含 `source_image` 决定其唯一视频模式。每次提交把渲染后工作流的 SHA-256 写入结果。
+4. 图生视频先验证源关键帧大小、Pillow 解码、尺寸与实际格式，再以安全文件名上传到 `/upload/image`，随后连同 `prompt` 提交到 `/prompt`。
+5. 统一适配器执行器轮询 `/history/{prompt_id}` 与 `/queue`，映射 queued/running/completed/failed/cancelled；取消前先确认目标是否位于 `queue_running`，只对真正运行的目标调用全局 `/interrupt`，排队项仅做队列删除。
+6. 结果通过 `/view` 下载到项目受控目录并限制字节数；图像校验 PNG/JPEG/WebP 文件头、尺寸上限与 Pillow 解码，视频校验 MP4/WebM 文件头并用 FFprobe 获取实际尺寸、时长、帧率与编码白名单，之后才返回 Rust 登记。
 7. 外部 HTTP 客户端拒绝重定向；外部模型失败、超时或输出无效不会回退为本地程序化成功。
 
 Rust 仍是任务状态、输出资产与路径校验的权威入口。业务页面不接触 ComfyUI 节点结构、端点或凭证。ComfyUI WebSocket 细粒度采样进度、工作流文件导入/导出与按供应商预算路由属于后续增强；当前通过任务状态轮询提供稳定的阶段进度。

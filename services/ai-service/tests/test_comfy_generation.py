@@ -26,6 +26,7 @@ def _png() -> bytes:
 
 class ComfyHandler(BaseHTTPRequestHandler):
     mode = "success"
+    queue_bucket = "queue_running"
     expected_authorization: str | None = None
     workflows: list[dict] = []
     interrupts = 0
@@ -41,6 +42,7 @@ class ComfyHandler(BaseHTTPRequestHandler):
     @classmethod
     def reset(cls, mode: str = "success") -> None:
         cls.mode = mode
+        cls.queue_bucket = "queue_running"
         cls.workflows = []
         cls.interrupts = 0
         cls.deleted_prompts = []
@@ -71,7 +73,12 @@ class ComfyHandler(BaseHTTPRequestHandler):
             self._json(200, {"system": {"comfyui_version": "test"}})
             return
         if self.path == "/queue":
-            self._json(200, {"queue_running": [], "queue_pending": []})
+            running: list[list[object]] = []
+            pending: list[list[object]] = []
+            if self.mode == "never_complete" and self.workflows:
+                entry = [0, f"comfy-{len(self.workflows)}", {}, {}]
+                (running if self.queue_bucket == "queue_running" else pending).append(entry)
+            self._json(200, {"queue_running": running, "queue_pending": pending})
             return
         if self.path.startswith("/history/"):
             prompt_id = self.path.rsplit("/", 1)[1]
@@ -179,6 +186,8 @@ def test_comfy_image_generation_is_traceable_loaded_and_never_falls_back(tmp_pat
             assert workflow["2"]["inputs"]["text"] == "雨夜站台，暖色逆光"
             assert workflow["4"]["inputs"]["width"] == 768 and workflow["5"]["inputs"]["seed"] == 314
             assert secret not in (tmp_path / "state" / "models.json").read_text("utf-8")
+            adapter = app.state.model_registry._adapter(app.state.model_registry._records[model["id"]])
+            assert adapter._pending == {}
 
             client.post(f"/api/v1/models/{model['id']}/unload", headers=HEADERS)
             unavailable = client.post(
@@ -197,7 +206,7 @@ def test_comfy_image_generation_is_traceable_loaded_and_never_falls_back(tmp_pat
 def test_comfy_text_and_image_to_video_validate_real_mp4(tmp_path, monkeypatch):
     monkeypatch.setenv("MELODYSTORY_COMFY_TEST_KEY", "secret")
     video = tmp_path / "fixture.mp4"
-    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=0x245078:s=64x48:d=1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(video)], check=True)
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=0x245078:s=64x48:d=1", "-r", "24", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(video)], check=True)
     source = tmp_path / "source.png"
     source.write_bytes(_png())
     project = tmp_path / "project"
@@ -210,30 +219,43 @@ def test_comfy_text_and_image_to_video_validate_real_mp4(tmp_path, monkeypatch):
     server = ThreadingHTTPServer(("127.0.0.1", 0), ComfyHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    workflow = {
+    source_workflow = {
         "1": {"class_type": "FakeVideo", "inputs": {"prompt": "{{prompt}}", "negative": "{{negative_prompt}}", "seed": "{{seed}}", "duration": "{{duration}}", "fps": "{{fps}}", "source": "{{source_image}}"}}
+    }
+    text_workflow = {
+        "1": {"class_type": "FakeVideo", "inputs": {"prompt": "{{prompt}}", "negative": "{{negative_prompt}}", "seed": "{{seed}}", "duration": "{{duration}}", "fps": "{{fps}}"}}
     }
     try:
         app = create_app(Settings("comfy-session", tmp_path / "state", "ffmpeg", "ffprobe", 1))
         with TestClient(app) as client:
-            model = _register(client, server.server_port, model_type="video", model_name="local-video-workflow", workflow=workflow)
-            client.post(f"/api/v1/models/{model['id']}/load", headers=HEADERS)
-            payload = {"project_id": "project-1", "project_dir": str(project), "shot_id": "shot-1", "shot_code": "S001", "prompt": "镜头缓慢推进", "negative_prompt": "闪烁", "duration": 1.0, "fps": 24, "width": 320, "height": 180, "parameters": {"seed": 9}, "model_id": model["id"], "generation_mode": "text_to_video"}
+            text_model = _register(client, server.server_port, model_type="video", model_name="local-text-video-workflow", workflow=text_workflow)
+            source_model = _register(client, server.server_port, model_type="video", model_name="local-source-video-workflow", workflow=source_workflow)
+            assert text_model["capabilities"]["supported_tasks"] == ["text_to_video"]
+            assert source_model["capabilities"]["supported_tasks"] == ["image_to_video"]
+            assert client.post(f"/api/v1/models/{text_model['id']}/load", headers=HEADERS).json()["data"]["loaded"] is True
+            assert client.post(f"/api/v1/models/{source_model['id']}/load", headers=HEADERS).json()["data"]["loaded"] is True
+            payload = {"project_id": "project-1", "project_dir": str(project), "shot_id": "shot-1", "shot_code": "S001", "prompt": "镜头缓慢推进", "negative_prompt": "闪烁", "duration": 1.0, "fps": 24, "width": 320, "height": 180, "parameters": {"seed": 9}, "model_id": text_model["id"], "generation_mode": "text_to_video"}
             started = client.post("/api/v1/shots/shot-1/videos/generate", headers=HEADERS, json=payload).json()
             assert started["success"], started
             task = _wait(client, started["data"]["task_id"])
             assert task["status"] == "completed", task
             assert task["result"]["width"] == 64 and task["result"]["height"] == 48 and 0.8 < task["result"]["duration"] < 1.2
             assert task["result"]["generation_mode"] == "text_to_video" and task["result"]["mime_type"] == "video/mp4"
-            assert ComfyHandler.workflows[-1]["1"]["inputs"]["source"] == ""
+            assert task["result"]["fps"] == 24 and task["result"]["video_codec"] == "h264"
+            assert "source" not in ComfyHandler.workflows[-1]["1"]["inputs"]
 
-            payload.update({"generation_mode": "image_to_video", "source_image": "keyframe.png", "prompt": "仅做轻微推近"})
+            payload.update({"model_id": source_model["id"], "generation_mode": "image_to_video", "source_image": "keyframe.png", "prompt": "仅做轻微推近"})
             second = client.post("/api/v1/shots/shot-1/videos/generate", headers=HEADERS, json=payload).json()
             assert second["success"], second
             finished = _wait(client, second["data"]["task_id"])
             assert finished["status"] == "completed", finished
             assert ComfyHandler.workflows[-1]["1"]["inputs"]["source"] == "uploaded-source.png"
             assert ComfyHandler.uploads and _png() in ComfyHandler.uploads[-1]
+
+            mismatch = client.post("/api/v1/shots/shot-1/videos/generate", headers=HEADERS, json={**payload, "generation_mode": "text_to_video"}).json()
+            failed_mismatch = _wait(client, mismatch["data"]["task_id"])
+            assert failed_mismatch["status"] == "failed"
+            assert failed_mismatch["error"]["code"] == "INVALID_REQUEST"
     finally:
         server.shutdown()
         server.server_close()
@@ -256,6 +278,7 @@ def test_comfy_failure_and_cancellation_reach_stable_task_states(tmp_path, monke
             model = _register(client, server.server_port, model_type="image", model_name="sdxl.safetensors")
             client.post(f"/api/v1/models/{model['id']}/load", headers=HEADERS)
             payload = {"project_id": "project-1", "project_dir": str(project), "shot_id": "shot-1", "shot_code": "S001", "prompt": "取消测试", "model_id": model["id"]}
+            ComfyHandler.queue_bucket = "queue_pending"
             queued = client.post("/api/v1/shots/shot-1/images/generate", headers=HEADERS, json=payload).json()["data"]["task_id"]
             _wait(client, queued, terminal={"running"})
             deadline = time.monotonic() + 4
@@ -265,9 +288,21 @@ def test_comfy_failure_and_cancellation_reach_stable_task_states(tmp_path, monke
             cancelled = client.post(f"/api/v1/tasks/{queued}/cancel", headers=HEADERS).json()["data"]
             assert cancelled["status"] == "cancelled"
             deadline = time.monotonic() + 4
-            while (ComfyHandler.interrupts == 0 or not ComfyHandler.deleted_prompts) and time.monotonic() < deadline:
+            while not ComfyHandler.deleted_prompts and time.monotonic() < deadline:
                 time.sleep(0.02)
-            assert ComfyHandler.interrupts == 1 and ComfyHandler.deleted_prompts
+            assert ComfyHandler.interrupts == 0 and ComfyHandler.deleted_prompts == ["comfy-1"]
+
+            ComfyHandler.queue_bucket = "queue_running"
+            running_task = client.post("/api/v1/shots/shot-1/images/generate", headers=HEADERS, json={**payload, "prompt": "运行中取消"}).json()["data"]["task_id"]
+            deadline = time.monotonic() + 4
+            while len(ComfyHandler.workflows) < 2 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert len(ComfyHandler.workflows) == 2
+            client.post(f"/api/v1/tasks/{running_task}/cancel", headers=HEADERS)
+            deadline = time.monotonic() + 4
+            while (ComfyHandler.interrupts == 0 or len(ComfyHandler.deleted_prompts) < 2) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert ComfyHandler.interrupts == 1 and "comfy-2" in ComfyHandler.deleted_prompts
 
             ComfyHandler.mode = "failure"
             failed_start = client.post("/api/v1/shots/shot-1/images/generate", headers=HEADERS, json={**payload, "prompt": "失败测试"}).json()["data"]["task_id"]
@@ -279,6 +314,16 @@ def test_comfy_failure_and_cancellation_reach_stable_task_states(tmp_path, monke
                 json={"name": "坏工作流", "provider": "ComfyUI", "model_type": "image", "adapter_type": "comfyui", "endpoint": f"http://127.0.0.1:{server.server_port}", "model_name": "x", "workflow_json": {"1": {"class_type": "Bad", "inputs": {"x": "{{provider_specific_secret}}"}}}},
             )
             assert invalid.status_code == 422 and invalid.json()["error"]["code"] == "INVALID_REQUEST"
+            for bad_workflow in (
+                {"1": {"class_type": "Bad", "inputs": {"x": "{{PROMPT}}"}}},
+                {"1": {"class_type": "Bad", "inputs": {"x": "{{source_image}}"}}},
+                {"1": {"class_type": "Bad", "inputs": {"x": "{{prompt}"}}},
+            ):
+                rejected = client.post(
+                    "/api/v1/models/register", headers=HEADERS,
+                    json={"name": "坏工作流", "provider": "ComfyUI", "model_type": "image", "adapter_type": "comfyui", "endpoint": f"http://127.0.0.1:{server.server_port}", "model_name": "x", "workflow_json": bad_workflow},
+                )
+                assert rejected.status_code == 422 and rejected.json()["error"]["code"] == "INVALID_REQUEST"
     finally:
         server.shutdown()
         server.server_close()

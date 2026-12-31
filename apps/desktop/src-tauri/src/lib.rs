@@ -2339,6 +2339,24 @@ mod tests {
         assert_eq!(approved["is_primary"], true);
         let timeline = workflow::build_timeline(&state, &project.id).expect("build timeline");
         assert_eq!(timeline["tracks"][0]["clips"][0]["asset_id"], "image-first");
+        for asset_id in ["image-second", "image-first"] {
+            workflow::review_generated_asset(&state, &project.id, asset_id, "reject", "全部拒绝")
+                .expect("reject remaining keyframes");
+        }
+        let regeneration = workflow::regenerate_impact(
+            &state,
+            &project.id,
+            "shot",
+            Some("shot-review"),
+            vec!["shot-review".into()],
+            Some("video"),
+            None,
+            None,
+            None,
+        )
+        .expect("selective regeneration");
+        assert_eq!(regeneration["tasks"], serde_json::json!([]));
+        assert_eq!(regeneration["skipped"][0]["reason"], "missing_keyframe");
         let connection = services::project_connection(&state, &project.id).expect("connection");
         connection
             .execute("UPDATE shots SET is_locked=1 WHERE id='shot-review'", [])
@@ -2356,11 +2374,11 @@ mod tests {
         let reviews: i64 = services::project_connection(&state, &project.id)
             .expect("connection")
             .query_row(
-                "SELECT COUNT(*) FROM reviews WHERE project_id=?1 AND entity_type='asset' AND entity_id IN ('image-comfy','image-first')",
+                "SELECT COUNT(*) FROM reviews WHERE project_id=?1 AND entity_type='asset' AND entity_id IN ('image-comfy','image-first','image-second')",
                 rusqlite::params![project.id],
                 |row| row.get(0),
             )
             .expect("review history");
-        assert_eq!(reviews, 2);
+        assert_eq!(reviews, 4);
     }
 }

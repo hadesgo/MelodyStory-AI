@@ -276,6 +276,21 @@ describe("browser dependency impact preview", () => {
     expect(registered.success).toBe(true);
     expect(registered.data).toMatchObject({ adapter_type: "comfyui", model_type: "image", loaded: false, capabilities: { supported_tasks: ["text_to_image"], supports_negative_prompt: true, supports_seed: true } });
     const comfyId = String(registered.data?.id);
+    const defaultImage = await mockInvoke<Record<string, unknown>>("model_register", { input: { name: "默认 ComfyUI 图像", provider: "ComfyUI", model_type: "image", adapter_type: "comfyui", endpoint: "http://127.0.0.1:8188", model_name: "default-checkpoint" } });
+    expect(defaultImage.data).toMatchObject({ capabilities: { supported_tasks: ["text_to_image"], supports_negative_prompt: true, supports_seed: true } });
+    const sourceVideo = { "1": { class_type: "FakeVideo", inputs: { source: "{{source_image}}" } } };
+    const sourceVideoModel = await mockInvoke<Record<string, unknown>>("model_register", { input: { name: "源图视频", provider: "ComfyUI", model_type: "video", adapter_type: "comfyui", endpoint: "http://127.0.0.1:8188", model_name: "source-video", workflow_json: sourceVideo } });
+    expect(sourceVideoModel.data).toMatchObject({ capabilities: { supported_tasks: ["image_to_video"], supports_reference_images: true } });
+    const textVideoModel = await mockInvoke<Record<string, unknown>>("model_register", { input: { name: "文生视频", provider: "ComfyUI", model_type: "video", adapter_type: "comfyui", endpoint: "http://127.0.0.1:8188", model_name: "text-video", workflow_json: { "1": { class_type: "FakeVideo", inputs: { prompt: "{{prompt}}" } } } } });
+    expect(textVideoModel.data).toMatchObject({ capabilities: { supported_tasks: ["text_to_video"], supports_reference_images: false } });
+    const badPlaceholder = await mockInvoke("model_register", { input: { name: "坏占位符", provider: "ComfyUI", model_type: "image", adapter_type: "comfyui", endpoint: "http://127.0.0.1:8188", model_name: "bad", workflow_json: { "1": { class_type: "Bad", inputs: { text: "{{PROMPT}}" } } } } });
+    expect(badPlaceholder.success).toBe(false);
+    expect((await mockInvoke<Record<string, unknown>>("model_load", { model_id: String(defaultImage.data?.id) })).data?.loaded).toBe(true);
+    await mockInvoke("model_update", { model_id: String(defaultImage.data?.id), patch: { endpoint: "http://127.0.0.1:8189" } });
+    expect((await mockInvoke<Record<string, unknown>>("model_get", { model_id: String(defaultImage.data?.id) })).data?.loaded).toBe(false);
+    await mockInvoke<Record<string, unknown>>("model_load", { model_id: String(defaultImage.data?.id) });
+    expect((await mockInvoke<Record<string, unknown>>("model_update", { model_id: String(defaultImage.data?.id), patch: { enabled: false } })).data?.loaded).toBe(false);
+    expect((await mockInvoke<Record<string, unknown>>("model_update", { model_id: String(defaultImage.data?.id), patch: { enabled: true } })).data?.loaded).toBe(false);
     const opened = await mockInvoke<ProjectDetail>("project_open", { project_id: "project-echo-station" });
     const shot = opened.data!.shots.find((item) => !item.is_locked)!;
     const unavailable = await mockInvoke<unknown>("shot_image_generate", { project_id: "project-echo-station", shot_id: shot.id, model_id: comfyId, prompt: "外部模型" });
@@ -309,5 +324,20 @@ describe("browser dependency impact preview", () => {
     const response = await mockInvoke<unknown>("shot_video_generate", { project_id: "project-echo-station", shot_id: shot.id, generation_mode: "text_to_video", prompt: "不应伪造" });
     expect(response.success).toBe(false);
     expect(response.error?.code).toBe("MODEL_UNAVAILABLE");
+  });
+
+  it("retries a cancelled browser image task with its original parameters and creates a new asset", async () => {
+    const opened = await mockInvoke<ProjectDetail>("project_open", { project_id: "project-echo-station" });
+    const shot = opened.data!.shots.find((item) => !item.is_locked)!;
+    const queued = await mockInvoke<{ task_id: string }>("shot_image_generate", { project_id: "project-echo-station", shot_id: shot.id, prompt: "重试生成的候选", width: 1024, height: 768, seed: 88 });
+    expect((await mockInvoke("task_cancel", { project_id: "project-echo-station", task_id: queued.data!.task_id })).success).toBe(true);
+    const retried = await mockInvoke<{ task_id: string }>("task_retry", { project_id: "project-echo-station", task_id: queued.data!.task_id });
+    expect(retried.success).toBe(true);
+    expect(retried.data?.task_id).not.toBe(queued.data?.task_id);
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    const task = await mockInvoke<Task>("task_get", { project_id: "project-echo-station", task_id: retried.data!.task_id });
+    expect(task.data).toMatchObject({ status: "completed", retry_count: 1, parent_task_id: queued.data?.task_id, prompt: "重试生成的候选" });
+    const reopened = await mockInvoke<ProjectDetail>("project_open", { project_id: "project-echo-station" });
+    expect(reopened.data!.assets.some((asset) => asset.metadata?.prompt === "重试生成的候选" && asset.metadata?.seed === 88 && asset.is_primary)).toBe(true);
   });
 });

@@ -183,6 +183,16 @@ def test_procedural_adapter_maps_invalid_parameters_to_stable_request_errors(tmp
         assert failed["status"] == "failed"
         assert failed["error"]["code"] == "INVALID_REQUEST"
         assert "width" in failed["error"]["message"]
+        oversized_video = client.post(
+            "/api/v1/shots/shot-invalid/videos/generate",
+            headers=HEADERS,
+            json={"project_id":"project-1","project_dir":str(tmp_path),"shot_id":"shot-invalid","shot_code":"S001","prompt":"invalid","source_image":"missing.png","width":3840,"height":2160},
+        )
+        assert oversized_video.status_code == 200
+        video_failed = wait_for_task(client, oversized_video.json()["data"]["task_id"])
+        assert video_failed["status"] == "failed"
+        assert video_failed["error"]["code"] == "INVALID_REQUEST"
+        assert "1920" in video_failed["error"]["message"]
 
 
 def test_task_timeout_is_reported_through_the_http_api(tmp_path, audio_fixture):

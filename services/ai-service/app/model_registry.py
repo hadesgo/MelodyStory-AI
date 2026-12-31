@@ -212,9 +212,11 @@ class ModelRegistry:
         return _validated_endpoint(endpoint), credential_env
 
     def _adapter(self, record: RegisteredModel) -> ModelAdapter:
+        if record.adapter_type != "comfyui":
+            return OpenAICompatibleTextAdapter(record)
         adapter = self._adapters.get(record.id)
         if adapter is None:
-            adapter = ComfyUIAdapter(record, self.ffprobe) if record.adapter_type == "comfyui" else OpenAICompatibleTextAdapter(record)
+            adapter = ComfyUIAdapter(record, self.ffprobe)
             self._adapters[record.id] = adapter
         return adapter
 
@@ -266,7 +268,7 @@ class ModelRegistry:
         workflow = payload.workflow_json
         if payload.adapter_type == "comfyui":
             workflow = workflow if workflow is not None else default_image_workflow()
-            validate_workflow(workflow)
+            validate_workflow(workflow, payload.model_type)
         stamp = utc_now()
         record = RegisteredModel(
             id=f"{'comfy' if payload.adapter_type == 'comfyui' else 'http-llm'}-{new_id()[:8]}", name=payload.name.strip(), provider=payload.provider.strip(),
@@ -300,7 +302,7 @@ class ModelRegistry:
                 raise ServiceError("INVALID_REQUEST", "视频模型必须保留 workflow_json", 422)
             next_workflow = default_image_workflow()
         if next_workflow is not None:
-            validate_workflow(next_workflow)
+            validate_workflow(next_workflow, record.model_type)
         previous_connection = (
             record.endpoint,
             record.model_name,
