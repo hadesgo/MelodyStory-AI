@@ -7,6 +7,10 @@ export function useProjects() {
   return useQuery({ queryKey: queryKeys.projects, queryFn: () => api.projects.list() });
 }
 
+export function useProjectRegistryIssues() {
+  return useQuery({ queryKey: [...queryKeys.projects, "issues"], queryFn: () => api.projects.registryIssues() });
+}
+
 export function useProject(projectId: string | undefined) {
   return useQuery({
     queryKey: queryKeys.project(projectId ?? ""),

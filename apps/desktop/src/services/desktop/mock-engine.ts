@@ -302,6 +302,7 @@ export async function mockInvoke<T>(command: string, rawArgs: Record<string, unk
     switch (command) {
       case "service_status": return ok({ status: "healthy", health: { version: "0.5.0" }, managed: false });
       case "project_list": return ok(Object.values(state.projects).map((item) => item.project).sort((a, b) => b.updated_at.localeCompare(a.updated_at)));
+      case "project_registry_issues": return ok([]);
       case "project_open": if (!detail) return failure("PROJECT_NOT_FOUND", "项目不存在"); return ok(clone(detail));
       case "project_create": {
         const input = args.input as { name: string; description?: string; settings: { aspectRatio: string; width: number; height: number; fps: number; visualStyle?: string } }; const id = `project-${crypto.randomUUID().slice(0, 8)}`; const stamp = now(); const project: Project = { id, name: input.name, description: input.description ?? "", status: "active", current_stage: "music", settings: input.settings, schema_version: 2, created_at: stamp, updated_at: stamp };

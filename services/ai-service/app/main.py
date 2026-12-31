@@ -185,7 +185,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return ok({"cpu": {"logical_cores": os.cpu_count() or 1, "architecture": platform.machine()}, "memory": memory, "gpu": gpu, "ffmpeg": bool(shutil.which(settings.ffmpeg))}, request)
 
     @app.post("/api/v1/projects/{project_id}/music/analyze", dependencies=[Depends(authorize)])
-    async def start_analysis(project_id: str, payload: AnalyzeRequest, request: Request):
+    async def start_analysis(
+        project_id: str,
+        payload: AnalyzeRequest,
+        request: Request,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ):
         tasks = get_tasks(request)
 
         async def work(progress):
@@ -195,7 +200,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             stores.analyses[result.id] = result
             return result.model_dump(mode="json")
 
-        task = await tasks.submit(project_id, "music_analysis", work)
+        task = await tasks.submit(project_id, "music_analysis", work, idempotency_key=idempotency_key)
         return ok({"task_id": task.id, "status": task.status}, request)
 
     @app.post("/api/v1/media/probe", dependencies=[Depends(authorize)])
@@ -219,7 +224,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return ok(updated.model_dump(mode="json"), request)
 
     @app.post("/api/v1/projects/{project_id}/stories/generate", dependencies=[Depends(authorize)])
-    async def start_story(project_id: str, payload: StoryGenerateRequest, request: Request):
+    async def start_story(
+        project_id: str,
+        payload: StoryGenerateRequest,
+        request: Request,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ):
         if payload.candidate_count != 1:
             raise ServiceError(
                 "INVALID_REQUEST",
@@ -243,11 +253,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             stores.stories[story.id] = story
             return story.model_dump(mode="json")
 
-        task = await tasks.submit(project_id, "story_generation", work)
+        task = await tasks.submit(project_id, "story_generation", work, idempotency_key=idempotency_key)
         return ok({"task_id": task.id, "status": task.status}, request)
 
     @app.post("/api/v1/projects/{project_id}/stories/rewrite", dependencies=[Depends(authorize)])
-    async def start_story_rewrite(project_id: str, payload: StoryRewriteRequest, request: Request):
+    async def start_story_rewrite(
+        project_id: str,
+        payload: StoryRewriteRequest,
+        request: Request,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ):
         if payload.story.is_locked:
             raise ServiceError("TASK_CONFLICT", "故事已锁定；请先由桌面端解锁并创建新版本", 409)
         tasks = get_tasks(request)
@@ -265,7 +280,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             stores.stories[story.id] = story
             return story.model_dump(mode="json")
 
-        task = await tasks.submit(project_id, "story_rewrite", work)
+        task = await tasks.submit(project_id, "story_rewrite", work, idempotency_key=idempotency_key)
         return ok({"task_id": task.id, "status": task.status}, request)
 
     @app.get("/api/v1/stories/{story_id}", dependencies=[Depends(authorize)])
@@ -296,7 +311,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return ok(updated.model_dump(mode="json"), request)
 
     @app.post("/api/v1/projects/{project_id}/visual-bibles/generate", dependencies=[Depends(authorize)])
-    async def start_visual(project_id: str, payload: VisualGenerateRequest, request: Request):
+    async def start_visual(
+        project_id: str,
+        payload: VisualGenerateRequest,
+        request: Request,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ):
         tasks = get_tasks(request)
 
         async def work(progress):
@@ -310,7 +330,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             stores.bibles[bible.id] = bible
             return bible.model_dump(mode="json")
 
-        task = await tasks.submit(project_id, "visual_bible_generation", work)
+        task = await tasks.submit(project_id, "visual_bible_generation", work, idempotency_key=idempotency_key)
         return ok({"task_id": task.id, "status": task.status}, request)
 
     @app.get("/api/v1/visual-bibles/{bible_id}", dependencies=[Depends(authorize)])
@@ -341,7 +361,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return ok(updated.model_dump(mode="json"), request)
 
     @app.post("/api/v1/projects/{project_id}/storyboards/generate", dependencies=[Depends(authorize)])
-    async def start_storyboard(project_id: str, payload: StoryboardGenerateRequest, request: Request):
+    async def start_storyboard(
+        project_id: str,
+        payload: StoryboardGenerateRequest,
+        request: Request,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ):
         tasks = get_tasks(request)
 
         async def work(progress):
@@ -351,11 +376,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             stores.storyboards[board.id] = board
             return board.model_dump(mode="json")
 
-        task = await tasks.submit(project_id, "storyboard_generation", work)
+        task = await tasks.submit(project_id, "storyboard_generation", work, idempotency_key=idempotency_key)
         return ok({"task_id": task.id, "status": task.status}, request)
 
     @app.post("/api/v1/shots/{shot_id}/regenerate", dependencies=[Depends(authorize)])
-    async def start_shot_regeneration(shot_id: str, payload: ShotRegenerateRequest, request: Request):
+    async def start_shot_regeneration(
+        shot_id: str,
+        payload: ShotRegenerateRequest,
+        request: Request,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ):
         if payload.shot.id != shot_id or not payload.project_id.strip():
             raise ServiceError("INVALID_REQUEST", "镜头请求 ID 不一致", 400)
         if payload.shot.is_locked:
@@ -372,7 +402,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 stores.storyboards[stored.id] = stored.model_copy(update={"shots": updated_shots})
             return shot.model_dump(mode="json")
 
-        task = await tasks.submit(payload.project_id, "shot_regeneration", work)
+        task = await tasks.submit(
+            payload.project_id,
+            "shot_regeneration",
+            work,
+            idempotency_key=idempotency_key,
+        )
         return ok({"task_id": task.id, "status": task.status}, request)
 
     @app.get("/api/v1/storyboards/{storyboard_id}", dependencies=[Depends(authorize)])
@@ -390,7 +425,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return ok(updated.model_dump(mode="json"), request)
 
     @app.post("/api/v1/shots/{shot_id}/images/generate", dependencies=[Depends(authorize)])
-    async def generate_image(shot_id: str, payload: GenerateImageRequest, request: Request):
+    async def generate_image(
+        shot_id: str,
+        payload: GenerateImageRequest,
+        request: Request,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ):
         if payload.shot_id != shot_id:
             raise ServiceError("INVALID_REQUEST", "镜头 ID 不一致", 400)
         tasks = get_tasks(request)
@@ -401,11 +441,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await progress(90, "saving", "写入关键帧与生成记录")
             return result
 
-        task = await tasks.submit(payload.project_id, "image_generation", work)
+        task = await tasks.submit(payload.project_id, "image_generation", work, idempotency_key=idempotency_key)
         return ok({"task_id": task.id, "status": task.status}, request)
 
     @app.post("/api/v1/shots/{shot_id}/videos/generate", dependencies=[Depends(authorize)])
-    async def generate_video(shot_id: str, payload: GenerateVideoRequest, request: Request):
+    async def generate_video(
+        shot_id: str,
+        payload: GenerateVideoRequest,
+        request: Request,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ):
         if payload.shot_id != shot_id:
             raise ServiceError("INVALID_REQUEST", "镜头 ID 不一致", 400)
         tasks = get_tasks(request)
@@ -416,11 +461,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await progress(94, "verifying", "校验视频文件可播放性")
             return result
 
-        task = await tasks.submit(payload.project_id, "video_generation", work)
+        task = await tasks.submit(payload.project_id, "video_generation", work, idempotency_key=idempotency_key)
         return ok({"task_id": task.id, "status": task.status}, request)
 
     @app.post("/api/v1/projects/{project_id}/render", dependencies=[Depends(authorize)])
-    async def render(project_id: str, payload: RenderRequest, request: Request):
+    async def render(
+        project_id: str,
+        payload: RenderRequest,
+        request: Request,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ):
         if payload.project_id != project_id:
             raise ServiceError("INVALID_REQUEST", "项目 ID 不一致", 400)
         tasks = get_tasks(request)
@@ -428,7 +478,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         async def work(progress):
             return await render_movie(payload, settings.ffmpeg, progress)
 
-        task = await tasks.submit(project_id, "final_render", work)
+        task = await tasks.submit(project_id, "final_render", work, idempotency_key=idempotency_key)
         return ok({"task_id": task.id, "status": task.status}, request)
 
     @app.get("/api/v1/models", dependencies=[Depends(authorize)])

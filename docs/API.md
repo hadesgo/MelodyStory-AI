@@ -122,6 +122,7 @@ Model Adapters
 | TASK_NOT_FOUND | 任务不存在 |
 | TASK_CONFLICT | 任务状态冲突 |
 | TASK_CANCELLED | 任务已取消 |
+| TASK_CANCEL_FAILED | 执行器或模型服务未能确认任务已经停止 |
 | TASK_TIMEOUT | 任务执行超过配置时限，已终止并释放媒体子进程 |
 | TASK_INTERRUPTED | 服务关闭或重启中断了未完成任务，可重新创建或重试 |
 | MODEL_UNAVAILABLE | 模型不可用 |
@@ -147,6 +148,7 @@ React 不直接操作 SQLite，也不直接访问 Python 服务。
 | project_open | project_id | 打开项目 |
 | project_close | project_id | 关闭项目 |
 | project_list | ProjectQuery | 获取项目列表 |
+| project_registry_issues | 无 | 获取无法读取但保留在注册表中的项目诊断 |
 | project_update | ProjectUpdateInput | 更新项目 |
 | project_delete | project_id | 删除项目 |
 | project_backup | project_id | 备份项目 |
@@ -636,6 +638,8 @@ interface ProjectSettings {
 
 ## 5.9 生成任务接口
 
+所有创建后台任务的 POST 接口接受可选的 `Idempotency-Key` 请求头，长度为 1–128 个字符。桌面端使用本地持久化任务 ID。相同键在成功受理后始终返回原任务 ID，包括任务已经完成、失败或跨服务重启；同一键用于不同项目或任务类型返回 `TASK_CONFLICT`。桌面遇到无法区分是否已受理的传输错误时，会在 90 秒窗口内用同一键重试，避免响应丢失后重复创建外部任务。显式重试创建新的本地任务 ID，因此会生成新的幂等键。
+
 ### GET /tasks/{task_id}
 
 获取任务状态。
@@ -644,7 +648,7 @@ interface ProjectSettings {
 
 ### POST /tasks/{task_id}/cancel
 
-取消任务。
+取消任务。排队任务会直接取消；运行中的任务只有在执行器或模型适配器确认停止后才返回 `cancelled`。远端取消失败返回 `TASK_CANCEL_FAILED`，任务保留失败诊断，不伪造成功。
 
 ### POST /tasks/{task_id}/retry
 
@@ -792,7 +796,7 @@ interface GenerationTask {
 - 任务必须有明确输出。
 - 任务状态必须单向推进，重试时建立新的执行尝试记录。
 - 任务失败不能删除输入。
-- 任务取消必须尽可能通知底层模型。
+- 任务取消必须通知底层模型；无法确认远端停止时报告 `TASK_CANCEL_FAILED`。
 - 任务结果必须进行文件完整性检查。
 
 ## 7.3 任务依赖

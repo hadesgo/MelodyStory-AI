@@ -24,6 +24,7 @@ class TaskRecord:
     result: Any | None = None
     error: dict[str, Any] | None = None
     retry_count: int = 0
+    idempotency_key: str | None = None
     timeout_seconds: float = 1800.0
     logs: list[dict[str, Any]] = field(default_factory=list)
     created_at: str = field(default_factory=utc_now)
@@ -53,6 +54,7 @@ class TaskManager:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self._path = self.state_dir / "tasks.json"
         self._tasks: dict[str, TaskRecord] = {}
+        self._by_idempotency: dict[str, str] = {}
         self._futures: dict[str, asyncio.Task[Any]] = {}
         self._work: dict[str, TaskWork] = {}
         self._semaphore = asyncio.Semaphore(max_workers)
@@ -72,10 +74,14 @@ class TaskManager:
                 if record.status in {"queued", "running"}:
                     record.status, record.stage, record.message = "failed", "interrupted", "服务重启，任务等待重试"
                     record.error = {"code": "TASK_INTERRUPTED", "message": record.message}
+                    record.finished_at = record.finished_at or utc_now()
                 self._tasks[record.id] = record
+                if record.idempotency_key:
+                    self._by_idempotency[record.idempotency_key] = record.id
         except (OSError, ValueError, TypeError):
             # A damaged state cache must never prevent the service from starting.
             self._tasks = {}
+            self._by_idempotency = {}
 
     def _save(self) -> None:
         temporary = self._path.with_suffix(".tmp")
@@ -105,23 +111,40 @@ class TaskManager:
         retry_count: int = 0,
         timeout_seconds: float | None = None,
         retry_of: str | None = None,
+        idempotency_key: str | None = None,
     ) -> TaskRecord:
         timeout = self._default_timeout_seconds if timeout_seconds is None else float(timeout_seconds)
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("timeout_seconds must be positive")
-        task = TaskRecord(
-            id=new_id(),
-            project_id=project_id,
-            task_type=task_type,
-            status="queued",
-            stage="queued",
-            message="任务已进入队列",
-            retry_count=retry_count,
-            timeout_seconds=timeout,
-        )
-        self._log(task, "info", f"由任务 {retry_of} 重试创建" if retry_of else "任务已创建并加入队列")
+        idempotency_key = idempotency_key.strip() if idempotency_key else None
+        if idempotency_key is not None and (not idempotency_key or len(idempotency_key) > 128):
+            raise ServiceError("INVALID_REQUEST", "Idempotency-Key 必须为 1–128 个字符", 422)
         async with self._lock:
+            if idempotency_key and idempotency_key in self._by_idempotency:
+                existing = self._tasks.get(self._by_idempotency[idempotency_key])
+                if existing is not None:
+                    if existing.project_id == project_id and existing.task_type == task_type:
+                        return existing
+                    raise ServiceError(
+                        "TASK_CONFLICT",
+                        "Idempotency-Key 已用于其他项目或任务类型",
+                        409,
+                    )
+            task = TaskRecord(
+                id=new_id(),
+                project_id=project_id,
+                task_type=task_type,
+                status="queued",
+                stage="queued",
+                message="任务已进入队列",
+                retry_count=retry_count,
+                idempotency_key=idempotency_key,
+                timeout_seconds=timeout,
+            )
+            self._log(task, "info", f"由任务 {retry_of} 重试创建" if retry_of else "任务已创建并加入队列")
             self._tasks[task.id] = task
+            if idempotency_key:
+                self._by_idempotency[idempotency_key] = task.id
             self._work[task.id] = work
             self._save()
             self._notify(task)
@@ -218,11 +241,25 @@ class TaskManager:
         task = self.get(task_id)
         if task.status not in {"created", "queued", "running"}:
             raise TaskConflict(f"任务处于 {task.status}，无法取消")
-        task.status, task.stage, task.message, task.finished_at = "cancelled", "cancelled", "任务已取消", utc_now()
-        self._log(task, "info", "收到取消请求")
         future = self._futures.get(task_id)
-        if future and not future.done():
+        if task.status in {"created", "queued"}:
+            task.status, task.stage, task.message, task.finished_at = "cancelled", "cancelled", "任务已取消", utc_now()
+            self._log(task, "info", "收到取消请求")
+            if future and not future.done():
+                future.cancel()
+                await asyncio.gather(future, return_exceptions=True)
+        elif future and not future.done():
+            # Let the running coroutine unwind and ask its provider to stop.
+            # Only the adapter can confirm whether remote execution actually stopped.
             future.cancel()
+            await asyncio.gather(future, return_exceptions=True)
+        if task.status == "running":
+            raise ServiceError("TASK_CANCEL_FAILED", "执行器未能确认任务已停止", 502)
+        if task.status == "failed":
+            error = task.error or {"code": "TASK_CANCEL_FAILED", "message": "执行器未能确认取消"}
+            raise ServiceError(str(error.get("code") or "TASK_CANCEL_FAILED"), str(error.get("message") or "任务取消失败"), 502)
+        if task.status != "cancelled":
+            raise TaskConflict(f"任务处于 {task.status}，无法取消")
         self._save()
         self._notify(task)
         return task

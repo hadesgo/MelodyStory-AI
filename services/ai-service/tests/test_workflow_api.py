@@ -51,6 +51,19 @@ def test_protocol_auth_and_validation(tmp_path):
         )
         assert unsupported_candidates.status_code == 422
         assert unsupported_candidates.json()["error"]["code"] == "INVALID_REQUEST"
+        idempotent_headers = {**HEADERS, "Idempotency-Key": "desktop-local-task-1"}
+        first = client.post(
+            "/api/v1/projects/p/stories/generate",
+            headers=idempotent_headers,
+            json={"analysis_id": "missing"},
+        )
+        replay = client.post(
+            "/api/v1/projects/p/stories/generate",
+            headers=idempotent_headers,
+            json={"analysis_id": "missing"},
+        )
+        assert first.status_code == replay.status_code == 200
+        assert first.json()["data"]["task_id"] == replay.json()["data"]["task_id"]
         models = client.get("/api/v1/models", headers=HEADERS).json()["data"]
         assert {model["model_type"] for model in models} == {"image", "video"}
         assert len({model["id"] for model in models}) == 2

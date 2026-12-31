@@ -44,12 +44,26 @@ impl ServiceClient {
         path: &str,
         body: Option<Value>,
     ) -> CoreResult<Value> {
-        let request = self
+        self.request_with_idempotency(method, path, body, None)
+            .await
+    }
+
+    async fn request_with_idempotency(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+        idempotency_key: Option<&str>,
+    ) -> CoreResult<Value> {
+        let mut request = self
             .http
             .request(method, format!("{}/api/v1{}", self.base_url, path))
             .header("X-Session-Token", &self.token)
             .header("X-Protocol-Version", "v1")
             .header("X-Request-Id", Uuid::new_v4().to_string());
+        if let Some(key) = idempotency_key {
+            request = request.header("Idempotency-Key", key);
+        }
         let response = match body {
             Some(value) => request.json(&value),
             None => request,
@@ -91,6 +105,21 @@ impl ServiceClient {
 
     pub async fn post(&self, path: &str, body: Value) -> CoreResult<Value> {
         self.request(reqwest::Method::POST, path, Some(body)).await
+    }
+
+    pub async fn post_idempotent(
+        &self,
+        path: &str,
+        body: Value,
+        idempotency_key: &str,
+    ) -> CoreResult<Value> {
+        self.request_with_idempotency(
+            reqwest::Method::POST,
+            path,
+            Some(body),
+            Some(idempotency_key),
+        )
+        .await
     }
 
     pub async fn delete(&self, path: &str) -> CoreResult<Value> {
@@ -195,6 +224,7 @@ pub fn initialize(data_root: PathBuf) -> AppState {
         service: ServiceClient::new(base_url, token),
         service_process: Arc::new(Mutex::new(process)),
         registry_lock: Arc::new(Mutex::new(())),
+        project_io_lock: Arc::new(Mutex::new(())),
     };
     if env::var("MELODYSTORY_AUTO_START_SERVICE").unwrap_or_else(|_| "1".into()) != "0" {
         let deadline = Instant::now() + Duration::from_secs(6);
@@ -216,9 +246,16 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    use std::sync::Mutex;
+
+    // Tauri's async runtime is process-global; serialize tests that initialize it.
+    static ASYNC_CLIENT_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn service_client_never_follows_redirects_or_forwards_session_token() {
+        let _guard = ASYNC_CLIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let destination = TcpListener::bind("127.0.0.1:0").expect("destination listener");
         destination
             .set_nonblocking(true)
@@ -257,5 +294,43 @@ mod tests {
             destination.accept().is_err(),
             "redirect target must never receive the session token"
         );
+    }
+
+    #[test]
+    fn task_submission_forwards_the_local_task_id_as_idempotency_key() {
+        let _guard = ASYNC_CLIENT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let origin = TcpListener::bind("127.0.0.1:0").expect("origin listener");
+        let origin_url = format!(
+            "http://127.0.0.1:{}",
+            origin.local_addr().expect("origin address").port()
+        );
+        let server = thread::spawn(move || {
+            let (mut stream, _) = origin.accept().expect("accept request");
+            let mut request = [0_u8; 8192];
+            let size = stream.read(&mut request).expect("read request");
+            let request = String::from_utf8_lossy(&request[..size]).to_string();
+            let body = r#"{"success":true,"request_id":"test","data":{"task_id":"remote-1"},"error":null}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .expect("response");
+            request
+        });
+        let client = ServiceClient::new(origin_url, "session-secret".into());
+        let result = tauri::async_runtime::block_on(client.post_idempotent(
+            "/projects/p/tasks",
+            json!({"input": true}),
+            "local-task-42",
+        ))
+        .expect("idempotent request");
+        assert_eq!(result["task_id"], "remote-1");
+        let request = server.join().expect("origin server");
+        assert!(request
+            .to_ascii_lowercase()
+            .contains("idempotency-key: local-task-42"));
     }
 }

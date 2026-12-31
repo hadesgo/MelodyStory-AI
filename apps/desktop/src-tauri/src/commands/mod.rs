@@ -32,6 +32,14 @@ pub fn project_list(state: State<'_, AppState>) -> ApiResponse<Value> {
 }
 
 #[tauri::command(rename_all = "snake_case")]
+pub fn project_registry_issues(state: State<'_, AppState>) -> ApiResponse<Value> {
+    envelope(
+        services::registry_issues(&state)
+            .and_then(|value| serde_json::to_value(value).map_err(CoreError::from)),
+    )
+}
+
+#[tauri::command(rename_all = "snake_case")]
 pub fn project_open(
     state: State<'_, AppState>,
     app: tauri::AppHandle,

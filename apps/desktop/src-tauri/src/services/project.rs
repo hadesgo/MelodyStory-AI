@@ -51,17 +51,25 @@ fn registry_backup_path(state: &AppState) -> PathBuf {
 }
 
 pub(crate) fn read_registry(state: &AppState) -> CoreResult<BTreeMap<String, String>> {
-    let path = registry_path(state);
-    let path = if path.exists() {
-        path
-    } else if registry_backup_path(state).exists() {
-        registry_backup_path(state)
-    } else {
+    let primary = registry_path(state);
+    let backup = registry_backup_path(state);
+    if !primary.exists() && !backup.exists() {
         return Ok(BTreeMap::new());
+    }
+    let parse = |path: &Path| -> CoreResult<BTreeMap<String, String>> {
+        let raw = fs::read_to_string(path)?;
+        serde_json::from_str(&raw)
+            .map_err(|error| CoreError::Storage(format!("项目注册表损坏：{error}")))
     };
-    let raw = fs::read_to_string(path)?;
-    serde_json::from_str(&raw)
-        .map_err(|error| CoreError::Storage(format!("项目注册表损坏：{error}")))
+    if primary.exists() {
+        match parse(&primary) {
+            Ok(registry) => return Ok(registry),
+            Err(primary_error) if backup.exists() => parse(&backup).or(Err(primary_error)),
+            Err(error) => Err(error),
+        }
+    } else {
+        parse(&backup)
+    }
 }
 
 pub(crate) fn write_registry(
@@ -89,9 +97,8 @@ pub(crate) fn write_registry(
         }
         return Err(error.into());
     }
-    if backup.exists() {
-        fs::remove_file(backup)?;
-    }
+    // Keep the previous registry as a recovery copy. The next write replaces it
+    // after moving the then-current primary out of the way.
     Ok(())
 }
 
@@ -222,20 +229,48 @@ pub fn create_project(state: &AppState, input: ProjectCreateInput) -> CoreResult
     read_project(&connection, &id)
 }
 
-pub fn list_projects(state: &AppState) -> CoreResult<Vec<Project>> {
+pub(crate) fn inspect_projects(state: &AppState) -> CoreResult<(Vec<Project>, Vec<Value>)> {
     let registry = read_registry(state)?;
     let mut projects = Vec::new();
+    let mut issues = Vec::new();
     for (id, path) in registry {
-        let connection = open_project_database(&PathBuf::from(&path).join("database/project.db"))
-            .map_err(|error| {
-            CoreError::Storage(format!("项目 {id} 的数据库无法打开：{error}"))
-        })?;
-        let project = read_project(&connection, &id)
-            .map_err(|error| CoreError::Storage(format!("项目 {id} 的主体记录无效：{error}")))?;
-        projects.push(project);
+        let opened = open_project_database(&PathBuf::from(&path).join("database/project.db"))
+            .and_then(|connection| read_project(&connection, &id));
+        match opened {
+            Ok(project) => projects.push(project),
+            Err(error) => {
+                let message = error.to_string();
+                eprintln!("跳过无法读取的项目 {id}：{message}");
+                issues.push(json!({
+                    "project_id": id,
+                    "path": path,
+                    "message": message,
+                }));
+            }
+        }
     }
     projects.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
-    Ok(projects)
+    issues.sort_by(|left, right| {
+        value_string_for_registry(left, "project_id")
+            .cmp(&value_string_for_registry(right, "project_id"))
+    });
+    Ok((projects, issues))
+}
+
+fn value_string_for_registry(value: &Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+pub fn list_projects(state: &AppState) -> CoreResult<Vec<Project>> {
+    inspect_projects(state).map(|(projects, _)| projects)
+}
+
+pub fn registry_issues(state: &AppState) -> CoreResult<Vec<Value>> {
+    inspect_projects(state).map(|(_, issues)| issues)
 }
 
 pub fn update_project(
@@ -268,6 +303,10 @@ pub fn update_project(
 }
 
 pub fn delete_project(state: &AppState, project_id: &str) -> CoreResult<Value> {
+    let _io_guard = state
+        .project_io_lock
+        .lock()
+        .map_err(|_| CoreError::Storage("项目文件操作锁失败".into()))?;
     let _guard = state
         .registry_lock
         .lock()

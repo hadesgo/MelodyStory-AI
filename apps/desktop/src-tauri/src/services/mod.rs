@@ -19,4 +19,7 @@ pub struct AppState {
     pub service: ServiceClient,
     pub service_process: Arc<Mutex<Option<Child>>>,
     pub registry_lock: Arc<Mutex<()>>,
+    /// Serializes project file mutations with backup creation. Task submission also
+    /// takes this lock so a backup can never race past the pending-task check.
+    pub project_io_lock: Arc<Mutex<()>>,
 }

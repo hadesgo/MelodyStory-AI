@@ -429,7 +429,7 @@ Created → Queued → Running → Completed / Failed / Cancelled。
 5. 校验已有输出文件。
 6. 防止重复生成和重复写入。
 
-任务执行必须具有幂等性设计。
+桌面提交任务时把本地任务 ID 作为 `Idempotency-Key`，Python 在执行前持久化幂等映射。恢复时优先查询既有远端 ID；缺少远端 ID 则用相同键重新提交，服务返回原任务而不是新建。取消是条件状态转换：远端未确认停止时返回 `TASK_CANCEL_FAILED`，完成结果不会被迟到的取消覆盖。
 
 # 8. 模型适配架构
 

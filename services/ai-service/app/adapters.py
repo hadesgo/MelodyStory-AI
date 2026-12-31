@@ -192,11 +192,15 @@ class LocalProceduralVideoAdapter(ModelAdapter):
         return await create_procedural_video(request, Path(request.project_dir), self.ffmpeg)
 
 
-async def _cancel_quietly(adapter: ModelAdapter, task_id: str, timeout: float = 5.0) -> None:
+async def _cancel_provider(adapter: ModelAdapter, task_id: str, timeout: float = 5.0) -> None:
     try:
-        await asyncio.shield(asyncio.wait_for(adapter.cancel(task_id), timeout=timeout))
-    except Exception:
-        pass
+        cancelled = await asyncio.shield(asyncio.wait_for(adapter.cancel(task_id), timeout=timeout))
+    except ServiceError:
+        raise
+    except Exception as exc:
+        raise ServiceError("TASK_CANCEL_FAILED", "无法确认模型服务已停止任务", 502) from exc
+    if cancelled is not True:
+        raise ServiceError("TASK_CANCEL_FAILED", "模型服务未确认任务已取消", 502)
 
 
 async def run_adapter(
@@ -240,9 +244,13 @@ async def run_adapter(
             await asyncio.sleep(0.25)
     except asyncio.CancelledError:
         if not provider_terminal:
-            await _cancel_quietly(adapter, task_id)
+            await _cancel_provider(adapter, task_id)
         raise
     except Exception:
         if not provider_terminal:
-            await _cancel_quietly(adapter, task_id)
+            try:
+                await _cancel_provider(adapter, task_id)
+            except Exception:
+                # Preserve the provider/result error that caused this cleanup path.
+                pass
         raise

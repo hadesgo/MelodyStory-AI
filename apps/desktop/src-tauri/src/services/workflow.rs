@@ -3,6 +3,7 @@ use std::{
     fs::{self, File},
     io::{copy, Read, Write},
     path::{Path, PathBuf},
+    sync::MutexGuard,
     time::{Duration, Instant},
 };
 
@@ -21,6 +22,15 @@ use crate::{
 use super::{list_projects, project_connection, project_path, read_project, AppState};
 
 use super::edit_planner;
+
+const CURRENT_DATABASE_VERSION: i64 = 2;
+
+fn project_io_guard(state: &AppState) -> CoreResult<MutexGuard<'_, ()>> {
+    state
+        .project_io_lock
+        .lock()
+        .map_err(|_| CoreError::Storage("项目文件操作锁失败".into()))
+}
 
 fn value_string(value: &Value, key: &str) -> String {
     value
@@ -99,7 +109,7 @@ pub fn get_project_detail(state: &AppState, project_id: &str) -> CoreResult<Valu
         )
         .optional()?
         .and_then(|raw| serde_json::from_str(&raw).ok());
-    let assets = list_assets(&connection, project_id).unwrap_or_default();
+    let assets = list_assets(&connection, project_id)?;
     let tasks = list_tasks(state, Some(project_id), None, None)?;
     let lyrics_text =
         fs::read_to_string(project_path(state, project_id)?.join("source/lyrics/lyrics.lrc")).ok();
@@ -140,6 +150,7 @@ pub(crate) fn import_audio_with_metadata(
     source_path: &str,
     probe: Option<&Value>,
 ) -> CoreResult<Value> {
+    let _guard = project_io_guard(state)?;
     let source = PathBuf::from(source_path);
     if !source.is_file() {
         return Err(CoreError::File("找不到音频文件".into()));
@@ -231,6 +242,7 @@ pub fn import_lyrics(
     source_path: Option<String>,
     content: Option<String>,
 ) -> CoreResult<Value> {
+    let _guard = project_io_guard(state)?;
     let text = if let Some(content) = content {
         content
     } else if let Some(path) = source_path {
@@ -305,6 +317,7 @@ pub fn import_reference_asset(
     entity_id: &str,
     source_path: &str,
 ) -> CoreResult<Value> {
+    let _guard = project_io_guard(state)?;
     let (table, bible_key, role) = reference_entity(entity_type)?;
     let source = PathBuf::from(source_path);
     if !source.is_file() {
@@ -582,6 +595,24 @@ fn update_task(connection: &Connection, task_id: &str, status: &str, progress: f
     }
 }
 
+pub(crate) fn mark_task_cancelled(
+    connection: &Connection,
+    task_id: &str,
+    finished_at: &str,
+) -> CoreResult<bool> {
+    let changed = connection.execute(
+        "UPDATE generation_tasks SET status='cancelled',finished_at=?2 WHERE id=?1 AND status IN ('created','queued','running')",
+        params![task_id, finished_at],
+    )?;
+    if changed > 0 {
+        connection.execute(
+            "INSERT INTO task_logs(id,task_id,level,message,created_at) VALUES(?1,?2,'info','任务已取消',?3)",
+            params![Uuid::new_v4().to_string(), task_id, finished_at],
+        )?;
+    }
+    Ok(changed > 0)
+}
+
 pub(crate) fn sync_remote_logs(connection: &Connection, local_id: &str, task: &Value) {
     for entry in task["logs"].as_array().into_iter().flatten() {
         let Some(id) = entry["id"].as_str().filter(|value| !value.is_empty()) else {
@@ -649,6 +680,11 @@ fn spawn_remote_with_id(
                 return;
             }
         };
+        let configured_timeout = std::env::var("MELODYSTORY_TASK_TIMEOUT_SECONDS")
+            .ok()
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|value| value.is_finite() && *value > 0.0 && *value <= 86_400.0)
+            .unwrap_or(1800.0);
         let remote_id = if let Some(remote_id) = existing_remote_id {
             if let Ok(connection) = open_project_database(&root.join("database/project.db")) {
                 update_task(
@@ -664,11 +700,44 @@ fn spawn_remote_with_id(
             if let Ok(connection) = open_project_database(&root.join("database/project.db")) {
                 update_task(&connection, &local_id, "running", 2.0, "正在提交给 AI 服务");
             }
-            let started = match state.service.post(&endpoint, body.clone()).await {
-                Ok(value) => value,
-                Err(error) => {
-                    mark_failed(&state, &project_id, &local_id, &error);
-                    return;
+            // A transport failure can happen after the service durably accepted
+            // the task but before Rust received the response. Replaying the same
+            // idempotency key is safe; failing here would turn an explicit retry
+            // into a second provider job.
+            let submission_deadline = Instant::now() + Duration::from_secs(90);
+            let started = loop {
+                match state
+                    .service
+                    .post_idempotent(&endpoint, body.clone(), &local_id)
+                    .await
+                {
+                    Ok(value) => break value,
+                    Err(CoreError::ServiceUnavailable(_))
+                        if Instant::now() < submission_deadline =>
+                    {
+                        let locally_cancelled =
+                            open_project_database(&root.join("database/project.db"))
+                                .ok()
+                                .and_then(|connection| {
+                                    connection
+                                        .query_row(
+                                            "SELECT status FROM generation_tasks WHERE id=?1",
+                                            params![local_id],
+                                            |row| row.get::<_, String>(0),
+                                        )
+                                        .ok()
+                                })
+                                .map(|status| status == "cancelled")
+                                .unwrap_or(false);
+                        if locally_cancelled {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                    Err(error) => {
+                        mark_failed(&state, &project_id, &local_id, &error);
+                        return;
+                    }
                 }
             };
             let remote_id = value_string(&started, "task_id");
@@ -689,11 +758,6 @@ fn spawn_remote_with_id(
             }
             remote_id
         };
-        let configured_timeout = std::env::var("MELODYSTORY_TASK_TIMEOUT_SECONDS")
-            .ok()
-            .and_then(|value| value.parse::<f64>().ok())
-            .filter(|value| value.is_finite() && *value > 0.0 && *value <= 86_400.0)
-            .unwrap_or(1800.0);
         let deadline = Instant::now() + Duration::from_secs_f64(configured_timeout + 30.0);
         loop {
             if Instant::now() > deadline {
@@ -800,25 +864,32 @@ pub(crate) struct PendingTaskSnapshot {
 pub(crate) fn pending_task_snapshots(state: &AppState) -> CoreResult<Vec<PendingTaskSnapshot>> {
     let mut snapshots = Vec::new();
     for project in list_projects(state)? {
-        let connection = project_connection(state, &project.id)?;
-        let mut statement = connection.prepare(
-            "SELECT id,task_type,shot_id,prompt,parameters_json,remote_task_id FROM generation_tasks WHERE project_id=?1 AND status IN ('queued','running') ORDER BY created_at",
-        )?;
-        let rows = statement.query_map(params![project.id], |row| {
-            Ok(PendingTaskSnapshot {
-                project_id: project.id.clone(),
-                id: row.get(0)?,
-                task_type: row.get(1)?,
-                shot_id: row.get(2)?,
-                prompt: row.get(3)?,
-                parameters: serde_json::from_str::<Value>(&row.get::<_, String>(4)?)
-                    .unwrap_or_else(|_| json!({})),
-                remote_task_id: row.get(5)?,
-            })
-        })?;
-        snapshots.extend(rows.filter_map(Result::ok));
+        snapshots.extend(pending_task_snapshots_for_project(state, &project.id)?);
     }
     Ok(snapshots)
+}
+
+fn pending_task_snapshots_for_project(
+    state: &AppState,
+    project_id: &str,
+) -> CoreResult<Vec<PendingTaskSnapshot>> {
+    let connection = project_connection(state, project_id)?;
+    let mut statement = connection.prepare(
+        "SELECT id,task_type,shot_id,prompt,parameters_json,remote_task_id FROM generation_tasks WHERE project_id=?1 AND status IN ('queued','running') ORDER BY created_at",
+    )?;
+    let rows = statement.query_map(params![project_id], |row| {
+        Ok(PendingTaskSnapshot {
+            project_id: project_id.to_string(),
+            id: row.get(0)?,
+            task_type: row.get(1)?,
+            shot_id: row.get(2)?,
+            prompt: row.get(3)?,
+            parameters: serde_json::from_str::<Value>(&row.get::<_, String>(4)?)
+                .unwrap_or_else(|_| json!({})),
+            remote_task_id: row.get(5)?,
+        })
+    })?;
+    Ok(rows.filter_map(Result::ok).collect())
 }
 
 fn endpoint_for_task(
@@ -848,6 +919,17 @@ pub fn recover_pending_tasks(state: AppState) {
         Ok(value) => value,
         Err(_) => return,
     };
+    recover_task_snapshots(&state, snapshots);
+}
+
+pub fn recover_project_pending_tasks(state: AppState, project_id: &str) {
+    let Ok(snapshots) = pending_task_snapshots_for_project(&state, project_id) else {
+        return;
+    };
+    recover_task_snapshots(&state, snapshots);
+}
+
+fn recover_task_snapshots(state: &AppState, snapshots: Vec<PendingTaskSnapshot>) {
     for task in snapshots {
         let endpoint =
             match endpoint_for_task(&task.task_type, &task.project_id, task.shot_id.as_deref()) {
@@ -1995,6 +2077,7 @@ pub fn start_analysis(
     detect_emotion: Option<bool>,
     analyze_lyrics: Option<bool>,
 ) -> CoreResult<Value> {
+    let _guard = project_io_guard(state)?;
     let root = project_path(state, project_id)?;
     let connection = project_connection(state, project_id)?;
     let (asset_id, relative): (String, String) = connection.query_row("SELECT a.id,a.relative_path FROM assets a JOIN audio_sources s ON s.asset_id=a.id WHERE a.project_id=?1 ORDER BY a.created_at DESC LIMIT 1", params![project_id], |row| Ok((row.get(0)?, row.get(1)?))).optional()?.ok_or_else(|| CoreError::Invalid("请先导入音频和歌词".into()))?;
@@ -2027,6 +2110,7 @@ pub fn start_analysis(
 }
 
 pub fn start_story(state: &AppState, project_id: &str, request: StoryRequest) -> CoreResult<Value> {
+    let _guard = project_io_guard(state)?;
     let connection = project_connection(state, project_id)?;
     let current_locked: Option<bool> = connection
         .query_row(
@@ -2093,6 +2177,7 @@ pub fn start_story_rewrite(
     instruction: &str,
     model_id: Option<String>,
 ) -> CoreResult<Value> {
+    let _guard = project_io_guard(state)?;
     if !matches!(
         section,
         "title"
@@ -2170,6 +2255,7 @@ pub fn start_visual(
     project_id: &str,
     request: VisualRequest,
 ) -> CoreResult<Value> {
+    let _guard = project_io_guard(state)?;
     let connection = project_connection(state, project_id)?;
     let current_locked: Option<bool> = connection
         .query_row(
@@ -2220,6 +2306,7 @@ pub fn start_storyboard(
     project_id: &str,
     request: StoryboardRequest,
 ) -> CoreResult<Value> {
+    let _guard = project_io_guard(state)?;
     let connection = project_connection(state, project_id)?;
     let current_board_locked: Option<bool> = connection
         .query_row(
@@ -2288,6 +2375,7 @@ pub fn start_shot_regeneration(
     shot_id: &str,
     instruction: &str,
 ) -> CoreResult<Value> {
+    let _guard = project_io_guard(state)?;
     if instruction.trim().chars().count() > 500 {
         return Err(CoreError::Invalid(
             "单镜头重生成要求不能超过 500 个字符".into(),
@@ -2550,6 +2638,7 @@ pub fn generate_shot_image_with_options(
     seed: Option<i64>,
     model_id: Option<String>,
 ) -> CoreResult<Value> {
+    let _guard = project_io_guard(state)?;
     let connection = project_connection(state, project_id)?;
     let root = project_path(state, project_id)?;
     let shot = get_shot(&connection, shot_id)?;
@@ -2627,6 +2716,7 @@ pub fn generate_shot_video_with_options(
     seed: Option<i64>,
     model_id: Option<String>,
 ) -> CoreResult<Value> {
+    let _guard = project_io_guard(state)?;
     let connection = project_connection(state, project_id)?;
     let root = project_path(state, project_id)?;
     let shot = get_shot(&connection, shot_id)?;
@@ -2856,17 +2946,20 @@ pub async fn cancel_task(state: &AppState, project_id: &str, task_id: &str) -> C
     if !["created", "queued", "running"].contains(&status.as_str()) {
         return Err(CoreError::TaskConflict(status));
     }
-    connection.execute(
-        "UPDATE generation_tasks SET status='cancelled',finished_at=?2 WHERE id=?1",
-        params![task_id, utc_now()],
-    )?;
     if let Some(remote) = task.get("remote_task_id").and_then(Value::as_str) {
-        let _ = state.service.cancel(remote).await;
+        // A provider cancellation error must be visible to the caller. Marking the
+        // local row cancelled first would falsely report that remote work stopped.
+        state.service.cancel(remote).await?;
+    }
+    if !mark_task_cancelled(&connection, task_id, &utc_now())? {
+        let current = value_string(&get_task(state, project_id, task_id)?, "status");
+        return Err(CoreError::TaskConflict(current));
     }
     get_task(state, project_id, task_id)
 }
 
 pub fn retry_task(state: &AppState, project_id: &str, task_id: &str) -> CoreResult<Value> {
+    let _guard = project_io_guard(state)?;
     let connection = project_connection(state, project_id)?;
     let task = get_task(state, project_id, task_id)?;
     if !["failed", "cancelled"].contains(&value_string(&task, "status").as_str()) {
@@ -5126,6 +5219,7 @@ pub fn create_export(
     project_id: &str,
     options: RenderOptions,
 ) -> CoreResult<Value> {
+    let _guard = project_io_guard(state)?;
     let connection = project_connection(state, project_id)?;
     let root = project_path(state, project_id)?;
     let project = read_project(&connection, project_id)?;
@@ -5265,9 +5359,22 @@ pub(crate) fn backup_entry_allowance(extracted: u64, declared: u64) -> CoreResul
 }
 
 pub fn backup_project(state: &AppState, project_id: &str) -> CoreResult<Value> {
+    let _guard = project_io_guard(state)?;
     Uuid::parse_str(project_id)
         .map_err(|_| CoreError::Invalid("项目 ID 必须为 UUID 才能创建备份".into()))?;
     let root = project_path(state, project_id)?;
+    let connection = project_connection(state, project_id)?;
+    let pending: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM generation_tasks WHERE project_id=?1 AND status IN ('created','queued','running')",
+        params![project_id],
+        |row| row.get(0),
+    )?;
+    if pending > 0 {
+        return Err(CoreError::TaskConflict(
+            "项目仍有排队或运行中的任务，请等待完成或取消后再创建一致性备份".into(),
+        ));
+    }
+    drop(connection);
     let backup_dir = state.data_root.join("backups");
     let mut entries = Vec::new();
     collect_backup_files(&root, &root, &mut entries, true)?;
@@ -5491,12 +5598,21 @@ pub fn restore_project(state: &AppState, backup_path: &str) -> CoreResult<Value>
             return Err(CoreError::File("project.json 与备份清单不一致".into()));
         }
         let database = id.join("database/project.db");
-        let connection = open_project_database(&database)?;
-        let migrated_version: i64 =
-            connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if manifest_version != migrated_version {
+        let raw_connection = Connection::open(&database)?;
+        let original_version: i64 =
+            raw_connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        drop(raw_connection);
+        if manifest_version != original_version {
             return Err(CoreError::File("备份数据库版本与清单不一致".into()));
         }
+        if original_version > CURRENT_DATABASE_VERSION {
+            return Err(CoreError::File(format!(
+                "备份数据库版本 {original_version} 高于当前支持的版本 {CURRENT_DATABASE_VERSION}"
+            )));
+        }
+        // Validate against the declared version first, then run the normal
+        // forward migrations. Backups from older supported schemas remain restorable.
+        let connection = open_project_database(&database)?;
         read_project(&connection, &project_id)
             .map_err(|_| CoreError::File("项目数据库与清单不一致".into()))?;
         let mut registry = super::project::read_registry(state)?;
@@ -5511,6 +5627,9 @@ pub fn restore_project(state: &AppState, backup_path: &str) -> CoreResult<Value>
     })();
     match restore {
         Ok((project_id, restored_to)) => {
+            // A backup may have been created by an older version that did not
+            // reject live-task snapshots. Reattach or fail them after registration.
+            recover_project_pending_tasks(state.clone(), &project_id);
             Ok(json!({"project_id":project_id,"restored_to":restored_to}))
         }
         Err(error) => {

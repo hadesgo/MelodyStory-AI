@@ -89,7 +89,7 @@ Node 26（固定为 26.15.1，见 .nvmrc）/ npm 11；Python 3.13 / uv；Rust st
 - 锁定优先。故事、视觉规范、镜头等锁定实体，普通修改返回 CoreError::Locked 或 TASK_CONFLICT；只允许显式提交 is_locked=false 解锁。自动任务与未来增量更新不得覆盖锁定内容或已确认素材。
 - 重要修改追加 project_versions 快照，审核写 reviews。不要覆盖历史生成记录，也不要让新结果覆盖旧素材文件。
 - 生成任务先写 generation_tasks 为 queued，再调用 Python；终态是 completed/failed/cancelled。不要把长任务放在阻塞 command 请求中。
-- Rust 任务表是桌面恢复的权威。Python 重启时把中断任务标记失败并保留重试；Rust 轮询失败时不得删除输入或旧输出。
+- Rust 任务表是桌面恢复的权威。Python 重启时把中断任务标记失败并保留重试；Rust 轮询失败时不得删除输入或旧输出。Rust 提交任务必须把本地任务 ID 作为 `Idempotency-Key` 发送，Python 持久化该映射并复用同一任务，不能因响应丢失或恢复而重复调用外部模型。
 - 生成资产登记前确认文件存在，计算大小与 SHA-256；shot_assets 记录 keyframe/video 与主素材。
 - 项目删除是归档式重命名；恢复 ZIP 必须通过 enclosed_name 校验并核对 project.json 与数据库。
 
@@ -162,7 +162,7 @@ Node 26（固定为 26.15.1，见 .nvmrc）/ npm 11；Python 3.13 / uv；Rust st
 
 - services/workflow.rs 较大，含大量 SQL 与编排。继续加功能时优先拆仓库与结果映射模块，不要复制 SQL。
 - task_from_row 的列索引顺序必须与 TASK_COLUMNS 一致，改列需逐项验证并补读取测试。
-- Python POST 只返回 remote task_id，Rust 轮询后 apply_task_result；不要假设 POST 同步返回最终结果。
+- Python POST 只返回 remote task_id，Rust 轮询后 apply_task_result；不要假设 POST 同步返回最终结果。任务创建接口必须把 `Idempotency-Key` 传给 `TaskManager.submit`，并保留旧缓存缺少该字段时的兼容默认值。
 - 真实分析器目前不识别调性，D minor 只存在于浏览器示例；不能把模板值当分析结果。
 - local-procedural-v1 是 Pillow/FFmpeg 程序化适配器，不是生成式 AI。界面和文档必须保留区分。
 - Python 媒体逻辑仍在 services/ai-service/app；独立 services/media-service 尚未拆分。拆分时保留协议与测试。
@@ -173,7 +173,8 @@ Node 26（固定为 26.15.1，见 .nvmrc）/ npm 11；Python 3.13 / uv；Rust st
 - 注册文本模型只可在用户显式选择 `model_id`、模型已启用且通过 `model_load` 加载后用于故事生成与局部重写；缺失、未加载、停用、凭证缺失、HTTP 重定向、超时、非 JSON 或越界输出必须失败，不得静默回退成 `local-procedural-v1` 并宣称模型成功。模型 HTTP 客户端必须拒绝重定向，不能把 Bearer 凭证交给其他来源。`StoryPlan` 由 Python 做结构校验与 ID/时间分配，Rust 再把完整结果事务落库并记录实际模型来源。
 - 故事局部重写是 `story_rewrite` 后台任务：Rust 请求携带当前故事与完整音乐分析，Python 仅允许改一个白名单部分，Rust 保持同一故事 ID、递增版本、回到草稿并先记录旧快照。人物/事件稳定 ID、时间槽和 `music_mapping` 引用不得被重写破坏；锁定时必须拒绝，解锁后再提交。本地规则引擎没有语义指令执行能力，必须拒绝非空 `instruction`，界面也只在注册文本模型下启用该输入。
 - 完整生成结果落库前必须用关系表分配的版本号规范化 `result.version`，同一规范化 JSON 用于实体、历史快照和任务结果；不要让 Python 默认的 `version = 1` 与数据库 v2/v3 不一致。Zod 的歌词 schema 必须保留 `metadata`，否则校准载荷会经 Rust 删除重建歌词时丢失 `source`、`valence` 等逐行信息。
-- 备份只接受 UUID 项目 ID，归档条目必须同时限制数量、单文件与总解压字节数；不能只依赖 `enclosed_name`。音频导入由 Rust 调用受认证的内部 `/media/probe`，在复制前用 FFprobe 取得时长、采样率、声道、容器和编码，再写入资产与 `audio_sources`。
+- 备份只接受 UUID 项目 ID，归档条目必须同时限制数量、单文件与总解压字节数；不能只依赖 `enclosed_name`。备份必须在项目无待处理任务且持有项目文件操作锁时创建，任务提交与同步文件导入也必须取得该锁。恢复应先按清单校验原始 `user_version`，再执行迁移并重新附加在途任务。注册表坏条目必须隔离并报告，不能阻止其他项目列出或任务恢复。音频导入由 Rust 调用受认证的内部 `/media/probe`，在复制前用 FFprobe 取得时长、采样率、声道、容器和编码，再写入资产与 `audio_sources`。
+- 任务终态条件更新必须带当前状态约束；取消远端任务前不得先写本地 `cancelled`。执行器或模型适配器无法确认停止时返回 `TASK_CANCEL_FAILED`，不得把本地取消成功当作远端已停止。前端 API 中返回项目的业务调用必须在边界执行对应 Zod schema，不能用 TypeScript 泛型代替运行时校验。
 - 时间轴裁剪与分割必须同步 `source_start` / `source_end`，并由 Rust 导出请求传给 Python；只改 `start_time` / `end_time` 会让左裁或后半段仍从素材 0 秒播放。单画面轨的手动移动与裁剪以相邻片段为硬边界，避免产生渲染器拒绝的重叠。
 - 时间轴转场是画面片段的入点语义：`transition.type` 支持 `cut/dissolve/fade/wipe_left/slide_left`，旧 `soft_cut` 规范化为 `cut`；时长 0–2 秒且不得长于片段或早于时间轴起点。转场与 `effects`、`enabled` 必须进入锁定签名，不能通过改转场绕过锁定；媒体类型的画面/音频片段必须带有效 `relative_path`，不能静默降级为占位画面。Python 渲染器用 `concat` 与 `xfade` 实际合成，并以 Rust 传入的时间轴总时长补齐空隙和末段；只把 `transition_json` 存库或只让前端显示标签都不算完成。自动建议由 Rust `edit_planner` 按最新快照或编辑器传入的未保存草稿瞬态计算，不写入时间轴 JSON；界面刷新期间不得继续展示旧草稿建议，应用前仍须遵守轨道、片段和镜头锁定。
 - 自动剪辑的歌词字幕来自分析结果中的 `lyrics`；成片软字幕只能读取时间轴的独立 `subtitle` 轨道，不能回退到画面片段的 `text`。字幕轨隐藏状态必须在 Rust 导出载荷中生效，单字幕轨的手动时间编辑不得越过相邻字幕。时间码展示先按显示精度取整，避免 `1.2` 被浮点截断成 `1.1`。

@@ -4,7 +4,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { ArrowUpRight, Clapperboard, Clock3, Disc3, FolderOpen, Layers3, Moon, Music2, Plus, Settings2, Sparkles, Sun, Trash2, X } from "lucide-react";
 
 import { ConceptArt, formatDate, StatusPill } from "../components/primitives";
-import { useProjects, useServiceStatus } from "../hooks/use-project";
+import { useProjectRegistryIssues, useProjects, useServiceStatus } from "../hooks/use-project";
 import { api } from "../services/desktop/api";
 import { chooseNativeFile, isDesktopRuntime } from "../services/desktop/client";
 import { queryKeys } from "../services/query/query-client";
@@ -16,6 +16,7 @@ type Ratio = "16:9" | "9:16" | "1:1";
 export function ProjectsPage() {
   const navigate = useNavigate();
   const { data: projects = [], isLoading, error } = useProjects();
+  const { data: registryIssues = [] } = useProjectRegistryIssues();
   const service = useServiceStatus();
   const queryClient = useQueryClient();
   const { theme, toggleTheme } = useUiStore();
@@ -39,6 +40,7 @@ export function ProjectsPage() {
         <div className="section-heading"><div><span className="eyebrow">YOUR STUDIO</span><h2>创作工程</h2></div><span className="library-count">{projects.length} 个项目 · 仅保存在本地</span></div>
         {isLoading && <div className="projects-skeleton"><div /><div /><div /></div>}
         {error && <div className="inline-error">无法读取项目：{error instanceof Error ? error.message : "未知错误"}</div>}
+        {registryIssues.length > 0 && <div className="inline-error">发现 {registryIssues.length} 个无法读取的项目登记。其原始目录仍保留在注册表中：{registryIssues.map((issue) => issue.message).join("；")}</div>}
         {!isLoading && projects.length === 0 && <div className="empty-library"><Disc3 size={32} /><h3>从第一首歌开始</h3><p>创建工程后导入音频与 LRC 歌词，AI 会协助你完成接下来的每一步。</p><button className="btn btn-primary" onClick={() => setCreating(true)}><Plus size={16} />创建项目</button></div>}
         <div className="project-grid">
           {projects.map((project, index) => <article className="project-card" key={project.id} onClick={() => navigate(`/projects/${project.id}/overview`)}>

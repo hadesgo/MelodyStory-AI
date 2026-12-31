@@ -30,6 +30,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::project_create,
             commands::project_list,
+            commands::project_registry_issues,
             commands::project_open,
             commands::project_update,
             commands::project_delete,
@@ -116,6 +117,7 @@ mod tests {
             service: services::ServiceClient::new("http://127.0.0.1:9".into(), "test".into()),
             service_process: Arc::new(Mutex::new(None)),
             registry_lock: Arc::new(Mutex::new(())),
+            project_io_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -2484,5 +2486,85 @@ mod tests {
             )
             .expect("review history");
         assert_eq!(reviews, 4);
+    }
+
+    #[test]
+    fn registry_issues_are_isolated_from_healthy_projects() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let state = test_state(directory.path());
+        let project = services::create_project(
+            &state,
+            ProjectCreateInput {
+                name: "健康项目".into(),
+                description: None,
+                project_path: None,
+                settings: ProjectSettings::default(),
+            },
+        )
+        .expect("create project");
+        let mut registry = services::project::read_registry(&state).expect("registry");
+        registry.insert(
+            "missing-project".into(),
+            directory
+                .path()
+                .join("not-there")
+                .to_string_lossy()
+                .to_string(),
+        );
+        services::project::write_registry(&state, &registry).expect("write registry");
+
+        let projects = services::list_projects(&state).expect("healthy list");
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].id, project.id);
+        let issues = services::registry_issues(&state).expect("issues");
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0]["project_id"], "missing-project");
+    }
+
+    #[test]
+    fn backup_refuses_pending_tasks_and_cancel_cannot_overwrite_completed() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let state = test_state(directory.path());
+        let project = services::create_project(
+            &state,
+            ProjectCreateInput {
+                name: "任务一致性".into(),
+                description: None,
+                project_path: None,
+                settings: ProjectSettings::default(),
+            },
+        )
+        .expect("create project");
+        let connection = services::project_connection(&state, &project.id).expect("connection");
+        connection
+            .execute(
+                "INSERT INTO generation_tasks(id,project_id,task_type,status,created_at,finished_at) VALUES('pending-task',?1,'image_generation','queued','2026-12-31T00:00:00Z',NULL)",
+                rusqlite::params![project.id],
+            )
+            .expect("pending task");
+        let backup = workflow::backup_project(&state, &project.id)
+            .expect_err("live backup must be rejected");
+        assert!(matches!(backup, crate::error::CoreError::TaskConflict(_)));
+
+        connection
+            .execute(
+                "UPDATE generation_tasks SET status='completed',finished_at='2026-12-31T00:00:01Z' WHERE id='pending-task'",
+                [],
+            )
+            .expect("complete task");
+        assert!(!workflow::mark_task_cancelled(
+            &connection,
+            "pending-task",
+            "2026-12-31T00:00:02Z",
+        )
+        .expect("conditional cancel"));
+        let status: String = connection
+            .query_row(
+                "SELECT status FROM generation_tasks WHERE id='pending-task'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("status");
+        assert_eq!(status, "completed");
     }
 }

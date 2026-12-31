@@ -7,6 +7,7 @@ import pytest
 
 from app.config import Settings
 from app.errors import ServiceError
+from app.adapters import ModelAdapter, run_adapter
 from app.tasks import TaskManager, TaskRecord
 
 
@@ -103,3 +104,96 @@ def test_timeout_setting_comes_from_environment(monkeypatch):
     monkeypatch.setenv("MELODYSTORY_TASK_TIMEOUT_SECONDS", "0")
     with pytest.raises(ValueError, match="must be positive"):
         Settings.from_env()
+
+
+def test_idempotency_key_returns_the_same_task_and_survives_reload(tmp_path):
+    async def scenario():
+        attempts = 0
+        manager = TaskManager(tmp_path, 1, 2.0)
+
+        async def work(progress):
+            nonlocal attempts
+            attempts += 1
+            await progress(40, "working", "执行一次")
+            return {"attempt": attempts}
+
+        first = await manager.submit(
+            "project-1",
+            "image_generation",
+            work,
+            idempotency_key="local-task-1",
+        )
+        completed = await wait_terminal(manager, first.id)
+        replay = await manager.submit(
+            "project-1",
+            "image_generation",
+            work,
+            idempotency_key="local-task-1",
+        )
+        with pytest.raises(ServiceError) as conflict:
+            await manager.submit(
+                "project-2",
+                "image_generation",
+                work,
+                idempotency_key="local-task-1",
+            )
+        await manager.shutdown()
+        return first, completed, replay, attempts, conflict.value
+
+    first, completed, replay, attempts, conflict = asyncio.run(scenario())
+    assert completed.status == "completed"
+    assert replay.id == first.id
+    assert attempts == 1
+    assert conflict.code == "TASK_CONFLICT"
+    reloaded = TaskManager(tmp_path, 1, 2.0)
+    assert reloaded.get(first.id).idempotency_key == "local-task-1"
+
+
+def test_cancel_fails_loudly_when_adapter_cannot_confirm_provider_stop(tmp_path):
+    class StuckAdapter(ModelAdapter):
+        model_id = "fake"
+        model_type = "image"
+
+        def __init__(self):
+            self.submitted = asyncio.Event()
+            self.cancel_attempts = 0
+
+        async def get_capabilities(self):
+            return {}
+
+        async def submit(self, request):
+            self.submitted.set()
+            return {"task_id": "provider-1", "status": "queued"}
+
+        async def get_status(self, task_id):
+            return {"task_id": task_id, "status": "running", "progress": 30}
+
+        async def cancel(self, task_id):
+            self.cancel_attempts += 1
+            return False
+
+    async def scenario():
+        adapter = StuckAdapter()
+        manager = TaskManager(tmp_path, 1, 2.0)
+
+        async def work(progress):
+            return await run_adapter(adapter, {"prompt": "test"}, progress)
+
+        task = await manager.submit("project-1", "image_generation", work)
+        await asyncio.wait_for(adapter.submitted.wait(), timeout=1)
+        while task.status != "running":
+            await asyncio.sleep(0.005)
+        try:
+            await manager.cancel(task.id)
+            raise AssertionError("cancel should have reported the provider failure")
+        except ServiceError as error:
+            result = manager.get(task.id)
+            return error, result, adapter.cancel_attempts
+        finally:
+            await manager.shutdown()
+
+    error, result, attempts = asyncio.run(scenario())
+    assert error.code == "TASK_CANCEL_FAILED"
+    assert result.status == "failed"
+    assert result.error["code"] == "TASK_CANCEL_FAILED"
+    assert attempts == 1
