@@ -69,6 +69,10 @@
   .settings-nav { position: static; display: flex; overflow-x: auto; }
   .settings-nav button { white-space: nowrap; }
   .generation-stats { grid-template-columns: 1fr; }
+  .impact-head { flex-direction: column; gap: 12px; }
+  .impact-source { width: 100%; flex-basis: auto; }
+  .impact-summary { grid-template-columns: 1fr; }
+  .impact-shot-options { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .timeline-toolbar > span { display: none; }
   .transport { grid-template-columns: 1fr auto; }
   .transport-right { display: none; }
@@ -99,6 +103,12 @@
   .generation-history .history-list { grid-template-columns: 1fr; }
   .dialog-row { grid-template-columns: 1fr; }
   .resource-grid { grid-template-columns: 1fr; }
+  .impact-summary dl { grid-template-columns: repeat(2, 1fr); }
+  .impact-summary dl > div:nth-child(2) { border-right: 0; }
+  .impact-summary dl > div:nth-child(-n+2) { border-bottom: 1px solid var(--line); }
+  .impact-action-head, .impact-action-foot { align-items: stretch; flex-direction: column; }
+  .impact-action-foot .btn { justify-content: center; }
+  .impact-shot-options { grid-template-columns: 1fr; }
   .service-facts { grid-template-columns: 1fr; }
   .theme-cards { grid-template-columns: 1fr; }
   .timeline-body { grid-template-columns: 86px 1fr; }

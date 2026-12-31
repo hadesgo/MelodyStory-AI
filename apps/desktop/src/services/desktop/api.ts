@@ -1,10 +1,16 @@
 import {
   assetSchema,
+  impactRegenerateResultSchema,
+  impactReportSchema,
   projectDetailSchema,
   projectSchema,
   taskSchema,
   timelineSchema,
   type MusicAnalysis,
+  type ImpactRegenerateResult,
+  type ImpactRegenerateTarget,
+  type ImpactReport,
+  type ImpactSourceType,
   type Project,
   type ProjectDetail,
   type Shot,
@@ -67,6 +73,14 @@ export const api = {
     async build(projectId: string): Promise<Timeline> { return timelineSchema.parse(await desktopInvoke("timeline_auto_build", { project_id: projectId })); },
     async get(projectId: string): Promise<Timeline> { return timelineSchema.parse(await desktopInvoke("timeline_get", { project_id: projectId })); },
     async save(projectId: string, timeline: Timeline): Promise<Timeline> { return timelineSchema.parse(await desktopInvoke("timeline_save", { project_id: projectId, timeline })); },
+  },
+  impact: {
+    async analyze(projectId: string, sourceType: ImpactSourceType, sourceId?: string): Promise<ImpactReport> {
+      return impactReportSchema.parse(await desktopInvoke("impact_analyze", { project_id: projectId, source_type: sourceType, source_id: sourceId ?? null }));
+    },
+    async regenerate(projectId: string, sourceType: ImpactSourceType, sourceId: string | undefined, shotIds: string[], target: ImpactRegenerateTarget, options: { width?: number; height?: number; seed?: number } = {}): Promise<ImpactRegenerateResult> {
+      return impactRegenerateResultSchema.parse(await desktopInvoke("impact_regenerate", { project_id: projectId, source_type: sourceType, source_id: sourceId ?? null, shot_ids: shotIds, target, width: options.width ?? null, height: options.height ?? null, seed: options.seed ?? null }));
+    },
   },
   export: {
     async create(projectId: string, options: { width?: number; height?: number; fps?: number; outputName?: string } = {}) { return desktopInvoke<{ task_id: string; status: string }>("export_create", { project_id: projectId, options: { width: options.width ?? null, height: options.height ?? null, fps: options.fps ?? null, outputName: options.outputName ?? null } }); },

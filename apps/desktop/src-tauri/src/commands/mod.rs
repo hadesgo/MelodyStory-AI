@@ -336,6 +336,47 @@ pub fn export_create(
 }
 
 #[tauri::command(rename_all = "snake_case")]
+pub fn impact_analyze(
+    state: State<'_, AppState>,
+    project_id: String,
+    source_type: String,
+    source_id: Option<String>,
+) -> ApiResponse<Value> {
+    envelope(services::impact::analyze_impact(
+        &state,
+        &project_id,
+        &source_type,
+        source_id.as_deref(),
+    ))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[allow(clippy::too_many_arguments)]
+pub fn impact_regenerate(
+    state: State<'_, AppState>,
+    project_id: String,
+    source_type: String,
+    source_id: Option<String>,
+    shot_ids: Vec<String>,
+    target: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    seed: Option<i64>,
+) -> ApiResponse<Value> {
+    envelope(workflow::regenerate_impact(
+        &state,
+        &project_id,
+        &source_type,
+        source_id.as_deref(),
+        shot_ids,
+        target.as_deref(),
+        width,
+        height,
+        seed,
+    ))
+}
+
+#[tauri::command(rename_all = "snake_case")]
 pub fn task_list(
     state: State<'_, AppState>,
     project_id: Option<String>,

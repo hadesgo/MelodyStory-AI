@@ -3,6 +3,7 @@ import { ArrowRight, AudioLines, BookOpenText, Check, ChevronRight, Clapperboard
 
 import { ConceptArt, ProgressBar, StatusPill } from "../../components/primitives";
 import { Inspector, PageHeader, type ProjectOutletContext } from "../../layout/WorkstationShell";
+import { DependencyImpactPanel } from "./DependencyImpactPanel";
 
 export function OverviewPage() {
   const { projectId, detail } = useOutletContext<ProjectOutletContext>();
@@ -49,6 +50,7 @@ export function OverviewPage() {
           <div className="recent-frame-grid">{shots.slice(0, 3).map((shot, index) => <button key={shot.id} onClick={() => openStage("storyboard")}><ConceptArt index={index} compact code={shot.shot_code} /><span><strong>{shot.title}</strong><small>{shot.emotion}</small></span></button>)}</div>
         </section>
       </div>
+      <DependencyImpactPanel projectId={projectId} detail={detail} />
     </div>
     <Inspector title="制作脉搏" subtitle="PROJECT PULSE">
       <div className="inspector-section"><div className="pulse-grid"><div><AudioLines size={16} /><strong>{analysis?.sections.length ?? 0}</strong><span>音乐段落</span></div><div><BookOpenText size={16} /><strong>{story?.characters.length ?? 0}</strong><span>核心角色</span></div><div><Clapperboard size={16} /><strong>{shots.length}</strong><span>可编辑镜头</span></div><div><Image size={16} /><strong>{imageCount}</strong><span>已生成画面</span></div></div></div>

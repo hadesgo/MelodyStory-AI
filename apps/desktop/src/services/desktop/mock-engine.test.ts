@@ -1,0 +1,51 @@
+import { describe, expect, it } from "vitest";
+
+import type { ProjectDetail } from "@melodystory/shared-types";
+
+import { computeMockImpactReport } from "./mock-engine";
+
+const stamp = "2026-12-31T00:00:00.000Z";
+const fixture = {
+  project: { id: "p1", name: "Impact", description: "", status: "active", current_stage: "storyboard", settings: { aspectRatio: "16:9", width: 1920, height: 1080, fps: 24 }, schema_version: 1, created_at: stamp, updated_at: stamp },
+  analysis: null,
+  story: {
+    id: "story-1", analysis_id: "analysis-1", version: 1, title: "回声", theme: "", logline: "", synopsis: "", narrative_mode: "imagery_expansion", narrative_style: "cinematic",
+    characters: [{ id: "c1", name: "林夏", role: "主角", description: "", appearance: [], personality: [], costume: [], arc: "" }, { id: "c2", name: "闻舟", role: "同行者", description: "", appearance: [], personality: [], costume: [], arc: "" }],
+    events: [{ id: "e1", title: "启程", description: "", event_type: "verse", start_time: 0, end_time: 10, order_index: 0, emotion: "" }], conflicts: [], turning_points: [], climax: {}, ending: {}, music_mapping: [], status: "draft", is_locked: false,
+  },
+  visual_bible: {
+    id: "v1", story_id: "story-1", version: 1, art_style: { primary: "cinematic", secondary: "anime", description: "" }, color_palette: [], lighting_rules: [], camera_rules: [], texture_rules: [],
+    character_bibles: [{ id: "c1", name: "林夏" }, { id: "c2", name: "闻舟" }], location_bibles: [{ id: "l1", name: "旧站" }], prop_bibles: [], global_prompt: "", consistency_level: "strict", status: "draft", is_locked: false,
+  },
+  storyboard: { id: "b1", story_id: "story-1", visual_bible_id: "v1", version: 1, title: "分镜", status: "draft", is_locked: false, settings: {}, shots: [] },
+  shots: [
+    { id: "s1", storyboard_id: "b1", shot_code: "S001", title: "雨夜", description: "", story_event_id: "e1", start_time: 0, end_time: 5, shot_type: "narrative", shot_size: "wide", camera_angle: "eye_level", camera_motion: "locked", characters: ["c1"], locations: ["l1"], action: "", emotion: "", visual_description: "", image_prompt: "", video_prompt: "", generation_strategy: "image_to_video", continuity_constraints: [], order_index: 0, status: "draft", is_locked: false },
+    { id: "s2", storyboard_id: "b1", shot_code: "S002", title: "列车", description: "", story_event_id: "e1", start_time: 5, end_time: 10, shot_type: "narrative", shot_size: "wide", camera_angle: "eye_level", camera_motion: "locked", characters: ["c2"], locations: [], action: "", emotion: "", visual_description: "", image_prompt: "", video_prompt: "", generation_strategy: "image_to_video", continuity_constraints: [], order_index: 1, status: "draft", is_locked: false },
+    { id: "s3", storyboard_id: "b1", shot_code: "S003", title: "晨光", description: "", story_event_id: "e1", start_time: 10, end_time: 15, shot_type: "narrative", shot_size: "wide", camera_angle: "eye_level", camera_motion: "locked", characters: ["c1"], locations: ["l1"], action: "", emotion: "", visual_description: "", image_prompt: "", video_prompt: "", generation_strategy: "image_to_video", continuity_constraints: [], order_index: 2, status: "approved", is_locked: true },
+  ],
+  timeline: {
+    id: "t1", project_id: "p1", version: 2, name: "主时间轴", duration: 15, fps: 24, width: 1920, height: 1080, status: "rendered",
+    tracks: [{ id: "video", name: "画面", track_type: "video", muted: false, locked: false, clips: [{ id: "clip-1", track_id: "video", shot_id: "s1", start_time: 0, end_time: 5, text: "", locked: false }, { id: "clip-3", track_id: "video", shot_id: "s3", start_time: 10, end_time: 15, text: "", locked: true }] }],
+  },
+  assets: [
+    { id: "img-1", asset_type: "image", relative_path: "assets/s1.png", mime_type: "image/png", file_size: 1, metadata: { shot_id: "s1" } },
+    { id: "vid-1", asset_type: "video", relative_path: "assets/s1.mp4", mime_type: "video/mp4", file_size: 1, metadata: { shot_id: "s1" } },
+    { id: "img-3", asset_type: "image", relative_path: "assets/s3.png", mime_type: "image/png", file_size: 1, metadata: { shot_id: "s3" } },
+    { id: "render-1", asset_type: "video", relative_path: "renders/mv.mp4", mime_type: "video/mp4", file_size: 1, metadata: {} },
+  ],
+  tasks: [],
+} as unknown as ProjectDetail;
+
+describe("browser dependency impact preview", () => {
+  it("uses character IDs to limit downstream shots and protects locked shots", () => {
+    const report = computeMockImpactReport(fixture, "character", "c1");
+    expect(report.affected.filter((node) => node.node_type === "shot").map((node) => node.id)).toEqual(["s1", "s3"]);
+    expect(report.selectable_shot_ids).toEqual(["s1"]);
+    expect(report.summary).toMatchObject({ total: 8, shots: 2, assets: 4, timeline_affected: true });
+    expect(report.affected.find((node) => node.id === "img-3")?.locked).toBe(true);
+  });
+
+  it("rejects an unsupported source the same way as the desktop contract", () => {
+    expect(() => computeMockImpactReport(fixture, "story_event", "missing")).toThrow("故事事件不存在");
+  });
+});

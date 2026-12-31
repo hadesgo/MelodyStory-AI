@@ -1,3 +1,4 @@
+pub mod impact;
 pub mod project;
 pub mod service;
 pub mod workflow;

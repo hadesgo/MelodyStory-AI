@@ -569,6 +569,66 @@
 .render-status strong { color: var(--text); font-size: 8.5px; }
 .render-status small { color: var(--muted); font-size: 7.5px; }
 
+/* Dependency impact and selective regeneration */
+.dependency-impact { margin-top: 18px; padding: 18px 20px; }
+.impact-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; }
+.impact-head > div { max-width: 680px; }
+.impact-head .eyebrow { display: inline-flex; align-items: center; gap: 5px; }
+.impact-head h2 { margin: 5px 0 5px; font-size: 16px; }
+.impact-head p { color: var(--muted); font-size: 9px; line-height: 1.65; }
+.impact-source { flex: 0 0 260px; display: grid; gap: 5px; color: var(--muted); font-size: 8px; }
+.impact-source select { min-height: 34px; padding: 0 9px; border: 1px solid var(--line-strong); border-radius: 7px; background: var(--surface-2); color: var(--text); font: 9px inherit; outline: none; }
+.impact-source select:focus { border-color: var(--accent-line); box-shadow: 0 0 0 2px var(--accent-soft); }
+.impact-empty { display: flex; align-items: center; gap: 10px; padding: 15px; margin-top: 14px; border: 1px dashed var(--line-strong); border-radius: 9px; color: var(--blue); background: var(--surface-soft); }
+.impact-empty.compact { margin: 0; }
+.impact-empty.is-error { color: var(--coral); }
+.impact-empty > div { display: grid; gap: 3px; }
+.impact-empty strong { color: var(--text); font-size: 9.5px; }
+.impact-empty span { color: var(--muted); font-size: 8.5px; line-height: 1.55; }
+.impact-body { display: grid; gap: 12px; margin-top: 14px; }
+.impact-summary { display: grid; grid-template-columns: minmax(190px, 1fr) minmax(320px, 1.4fr); gap: 12px; align-items: stretch; }
+.impact-summary > div { display: grid; align-content: center; gap: 3px; padding: 11px 13px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-soft); }
+.impact-summary > div > span { color: var(--faint); font-size: 7.5px; text-transform: uppercase; letter-spacing: .08em; }
+.impact-summary > div > strong { font-size: 10px; }
+.impact-summary > div > small { display: inline-flex; align-items: center; gap: 4px; color: var(--accent); font-size: 8px; }
+.impact-summary dl { display: grid; grid-template-columns: repeat(4, 1fr); margin: 0; overflow: hidden; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-soft); }
+.impact-summary dl > div { display: grid; gap: 3px; padding: 10px 11px; border-right: 1px solid var(--line); }
+.impact-summary dl > div:last-child { border-right: 0; }
+.impact-summary dt { color: var(--muted); font-size: 8px; }
+.impact-summary dd { margin: 0; font: 650 15px var(--mono); }
+.impact-list { display: grid; gap: 5px; max-height: 270px; overflow: auto; padding-right: 4px; }
+.impact-node { display: grid; grid-template-columns: 29px minmax(0, 1fr) auto auto; align-items: center; gap: 9px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-soft); }
+.impact-node.is-locked { border-color: rgba(231,165,68,.26); background: linear-gradient(90deg, var(--accent-soft), var(--surface-soft) 62%); }
+.impact-node-icon { display: grid; place-items: center; width: 29px; height: 29px; border-radius: 7px; color: var(--blue); background: var(--blue-soft); }
+.impact-node > div { min-width: 0; }
+.impact-node strong { display: block; font-size: 9px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.impact-node p { margin-top: 2px; color: var(--muted); font-size: 8px; line-height: 1.45; }
+.impact-depth, .impact-node > small { padding: 3px 6px; border-radius: 4px; background: var(--surface-3); color: var(--muted); font-size: 7px; white-space: nowrap; }
+.impact-node > small { display: inline-flex; align-items: center; gap: 3px; color: var(--accent); background: var(--accent-soft); }
+.impact-actions { padding: 13px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface-2); }
+.impact-action-head { display: flex; align-items: center; justify-content: space-between; gap: 15px; }
+.impact-action-head h3 { margin: 3px 0 0; font-size: 11px; }
+.impact-target { display: inline-flex; padding: 3px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface-soft); }
+.impact-target button { display: inline-flex; align-items: center; gap: 4px; padding: 6px 9px; border: 0; border-radius: 5px; background: transparent; color: var(--muted); font-size: 8px; }
+.impact-target button.active { background: var(--accent-soft); color: var(--accent); }
+.impact-select-tools { display: flex; align-items: center; gap: 8px; margin: 10px 0 7px; color: var(--muted); font-size: 8px; }
+.impact-select-tools span { margin-right: auto; }
+.impact-select-tools button { padding: 0; border: 0; background: none; color: var(--blue); font-size: 8px; }
+.impact-shot-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; max-height: 150px; overflow: auto; padding-right: 3px; }
+.impact-shot-options label { display: grid; grid-template-columns: 17px minmax(0, 1fr); align-items: center; gap: 6px; padding: 7px 8px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface-soft); cursor: pointer; }
+.impact-shot-options label.selected { border-color: var(--accent-line); background: var(--accent-soft); }
+.impact-shot-options input { position: absolute; opacity: 0; pointer-events: none; }
+.impact-shot-options label > span { display: grid; place-items: center; width: 16px; height: 16px; border: 1px solid var(--line-strong); border-radius: 4px; color: transparent; }
+.impact-shot-options label.selected > span { border-color: var(--accent); background: var(--accent); color: var(--accent-ink); }
+.impact-shot-options label > div { min-width: 0; display: grid; gap: 1px; }
+.impact-shot-options strong { font: 650 8.5px var(--mono); }
+.impact-shot-options small { color: var(--muted); font-size: 7.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.impact-action-foot { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-top: 11px; }
+.impact-action-foot p { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); font-size: 8px; line-height: 1.5; }
+.impact-action-foot p svg { flex: 0 0 auto; color: var(--teal); }
+.impact-action-foot .btn { flex: 0 0 auto; }
+.impact-message { margin: 0; }
+
 /* Models and settings */
 .resource-banner { padding: 15px 17px; margin-bottom: 20px; }
 .resource-head { display: flex; align-items: center; gap: 9px; margin-bottom: 14px; }

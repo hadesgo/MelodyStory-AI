@@ -49,6 +49,8 @@ pub fn run() {
             commands::timeline_get,
             commands::timeline_save,
             commands::export_create,
+            commands::impact_analyze,
+            commands::impact_regenerate,
             commands::task_list,
             commands::task_get,
             commands::task_cancel,
@@ -221,5 +223,144 @@ mod tests {
             "tracks": [{"track_type": "subtitle", "muted": true, "clips": clips}]
         });
         assert!(workflow::render_subtitle_payload(&muted).is_empty());
+    }
+
+    #[test]
+    fn impact_analysis_reads_persisted_references_after_reopening_the_project() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let state = test_state(directory.path());
+        let project = services::create_project(
+            &state,
+            ProjectCreateInput {
+                name: "增量测试".into(),
+                description: None,
+                project_path: None,
+                settings: ProjectSettings::default(),
+            },
+        )
+        .expect("create project");
+        let connection = services::project_connection(&state, &project.id).expect("connection");
+        let stamp = "2026-12-31T00:00:00Z";
+        let story = serde_json::json!({
+            "id": "story-1", "analysis_id": "analysis-1", "version": 1, "title": "回声",
+            "characters": [{"id": "c1", "name": "林夏"}, {"id": "c2", "name": "闻舟"}],
+            "events": [], "is_locked": false
+        });
+        let bible = serde_json::json!({
+            "id": "bible-1", "story_id": "story-1", "version": 1, "art_style": {"primary": "cinematic"},
+            "character_bibles": [{"id": "c1", "name": "林夏"}, {"id": "c2", "name": "闻舟"}],
+            "location_bibles": [], "is_locked": false
+        });
+        let board =
+            serde_json::json!({"id": "board-1", "title": "分镜", "version": 1, "is_locked": false});
+        connection
+            .execute(
+                "INSERT INTO stories(id,project_id,version,title,synopsis,theme,narrative_mode,story_json,status,is_locked,created_at,updated_at) VALUES('story-1',?1,1,'回声','','','imagery_expansion',?2,'draft',0,?3,?3)",
+                rusqlite::params![project.id, story.to_string(), stamp],
+            )
+            .expect("insert story");
+        connection
+            .execute(
+                "INSERT INTO visual_bibles(id,project_id,version,art_style,color_palette_json,camera_style_json,lighting_style_json,global_prompt,bible_json,status,is_locked,created_at,updated_at) VALUES('bible-1',?1,1,'cinematic','[]','[]','[]','',?2,'draft',0,?3,?3)",
+                rusqlite::params![project.id, bible.to_string(), stamp],
+            )
+            .expect("insert visual bible");
+        connection
+            .execute(
+                "INSERT INTO storyboards(id,project_id,story_id,visual_bible_id,version,title,status,settings_json,storyboard_json,is_locked,created_at,updated_at) VALUES('board-1',?1,'story-1','bible-1',1,'分镜','draft','{}',?2,0,?3,?3)",
+                rusqlite::params![project.id, board.to_string(), stamp],
+            )
+            .expect("insert storyboard");
+        for (id, code, character, locked) in [
+            ("shot-1", "S001", "c1", 0),
+            ("shot-2", "S002", "c2", 0),
+            ("shot-3", "S003", "c1", 1),
+            ("shot-4", "S004", "c1", 0),
+        ] {
+            let shot = serde_json::json!({
+                "id": id, "storyboard_id": "board-1", "shot_code": code, "title": id, "story_event_id": "",
+                "characters": [character], "locations": [], "is_locked": locked == 1, "start_time": 0, "end_time": 1
+            });
+            connection
+                .execute(
+                    "INSERT INTO shots(id,storyboard_id,shot_code,title,description,start_time,end_time,shot_type,shot_size,camera_angle,camera_motion,action_json,emotion_json,visual_prompt,video_prompt,generation_strategy,order_index,status,is_locked,shot_json) VALUES(?1,'board-1',?2,?1,'',0,1,'narrative','wide','eye_level','locked','{}','{}','','','image_to_video',0,'draft',?3,?4)",
+                    rusqlite::params![id, code, locked, shot.to_string()],
+                )
+                .expect("insert shot");
+        }
+        connection
+            .execute(
+                "INSERT INTO assets(id,project_id,asset_type,relative_path,mime_type,file_size,checksum,metadata_json,created_at) VALUES('image-1',?1,'image','assets/generated/images/shot-1.png','image/png',1,'',?2,?3)",
+                rusqlite::params![project.id, serde_json::json!({"shot_id": "shot-1"}).to_string(), stamp],
+            )
+            .expect("insert asset");
+        drop(connection);
+
+        let reopened = test_state(directory.path());
+        let report =
+            services::impact::analyze_impact(&reopened, &project.id, "character", Some("c1"))
+                .expect("persisted impact");
+        assert_eq!(report["source"]["label"], "角色 · 林夏");
+        assert_eq!(
+            report["selectable_shot_ids"],
+            serde_json::json!(["shot-1", "shot-4"])
+        );
+        let shot_ids: Vec<&str> = report["affected"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|node| node["node_type"] == "shot")
+            .filter_map(|node| node["id"].as_str())
+            .collect();
+        assert_eq!(shot_ids, vec!["shot-1", "shot-3", "shot-4"]);
+        assert!(report["affected"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|node| node["id"] == "image-1" && node["locked"] == false));
+
+        let locked = workflow::regenerate_impact(
+            &reopened,
+            &project.id,
+            "character",
+            Some("c1"),
+            vec!["shot-3".into()],
+            Some("keyframe"),
+            None,
+            None,
+            None,
+        )
+        .expect("locked shot is skipped");
+        assert_eq!(locked["tasks"], serde_json::json!([]));
+        assert_eq!(locked["skipped"][0]["reason"], "locked");
+
+        let missing = workflow::regenerate_impact(
+            &reopened,
+            &project.id,
+            "character",
+            Some("c1"),
+            vec!["shot-4".into()],
+            Some("video"),
+            None,
+            None,
+            None,
+        )
+        .expect("missing keyframe is skipped");
+        assert_eq!(missing["tasks"], serde_json::json!([]));
+        assert_eq!(missing["skipped"][0]["reason"], "missing_keyframe");
+
+        let unrelated = workflow::regenerate_impact(
+            &reopened,
+            &project.id,
+            "character",
+            Some("c1"),
+            vec!["shot-2".into()],
+            Some("keyframe"),
+            None,
+            None,
+            None,
+        )
+        .expect_err("unrelated shot is rejected");
+        assert!(unrelated.to_string().contains("不在本次影响范围内"));
     }
 }

@@ -1,4 +1,4 @@
-import type { ApiEnvelope, Asset, MusicAnalysis, Project, ProjectDetail, Shot, Task, Timeline, TimelineTrack } from "@melodystory/shared-types";
+import type { ApiEnvelope, Asset, ImpactNode, ImpactRegenerateResult, ImpactReport, ImpactSourceType, MusicAnalysis, Project, ProjectDetail, Shot, Task, Timeline, TimelineTrack } from "@melodystory/shared-types";
 
 const STORAGE_KEY = "melodystory.browser-preview.v5";
 const now = () => new Date().toISOString();
@@ -77,6 +77,120 @@ function enqueue(state: MockState, projectId: string, taskType: string, shotId: 
 
 function activeAsset(detail: ProjectDetail, shotId: string, role: string) { return detail.assets.find((asset) => asset.metadata?.shot_id === shotId && asset.metadata?.role === role); }
 
+class MockImpactError extends Error {
+  constructor(public readonly code: "INVALID_REQUEST" | "FILE_NOT_FOUND", message: string) { super(message); }
+}
+
+/** Browser-preview equivalent of the Rust dependency graph. It derives every answer from the same persisted IDs. */
+export function computeMockImpactReport(detail: ProjectDetail, sourceType: ImpactSourceType, requestedId?: string): ImpactReport {
+  const nodes: ImpactNode[] = []; const seen = new Set<string>();
+  const push = (nodeType: ImpactNode["node_type"], id: string, label: string, reason: string, depth: number, locked: boolean, shotId: string | null = null, assetType: string | null = null) => {
+    const key = `${nodeType}:${id}`; if (seen.has(key)) return;
+    seen.add(key); nodes.push({ id, node_type: nodeType, label, reason, depth, locked, shot_id: shotId, asset_type: assetType });
+  };
+  const story = detail.story; const bible = detail.visual_bible; const board = detail.storyboard; const timeline = detail.timeline; const analysis = detail.analysis;
+  const boardShots = board ? detail.shots.filter((shot) => shot.storyboard_id === board.id) : [];
+  const addRenders = () => detail.assets.filter((asset) => asset.metadata?.render === true || asset.relative_path.replace(/\\/g, "/").startsWith("renders/")).forEach((asset) => push("render", asset.id, `成片 · ${asset.relative_path}`, "成片基于旧内容生成；重新导出会写入新的渲染文件", 4, false, null, "render"));
+  const addShots = (shots: Shot[]) => {
+    for (const shot of shots) {
+      push("shot", shot.id, `${shot.shot_code} · ${shot.title}`, shot.is_locked ? "镜头已锁定；增量任务会跳过它，保持已确认内容" : "镜头引用了发生变化的上游设定，建议复核提示词与画面", 1, shot.is_locked, shot.id, "shot");
+      for (const asset of detail.assets.filter((item) => item.metadata?.shot_id === shot.id && (item.asset_type === "image" || item.asset_type === "video"))) {
+        push("asset", asset.id, `${shot.shot_code} · ${asset.asset_type === "video" ? "视频镜头" : "关键帧"}`, shot.is_locked ? "所属镜头已锁定；保留当前素材，除非你明确解锁并重新生成" : "构图或连续性依据已变化；可生成新素材，历史文件会继续保留", 2, shot.is_locked, shot.id, asset.asset_type);
+      }
+    }
+    const ids = new Set(shots.map((shot) => shot.id));
+    const referenced = timeline?.tracks.some((track) => track.clips.some((clip) => clip.shot_id && ids.has(clip.shot_id)));
+    if (timeline && referenced) {
+      push("timeline", timeline.id, `${timeline.name} · v${timeline.version}`, "时间轴仍引用旧素材；请先复核受影响镜头，再决定替换与重新导出", 3, false, null, "timeline");
+      addRenders();
+    }
+  };
+  const requireSource = <T extends { id: string }>(value: T | null | undefined, label: string): T => {
+    if (!value || (requestedId && value.id !== requestedId)) throw new MockImpactError("FILE_NOT_FOUND", `${label}不存在`);
+    return value;
+  };
+  let actualId = ""; let sourceLabel = ""; let sourceLocked = false;
+  switch (sourceType) {
+    case "analysis": {
+      const value = requireSource(analysis, "音乐分析"); actualId = value.id; sourceLabel = `音乐分析 · ${value.bpm} BPM · ${value.sections.length} 段落`;
+      if (story?.analysis_id === value.id) {
+        push("story", story.id, `故事 · ${story.title}`, "音乐段落、拍点或歌词变化后，故事的音乐映射与事件时间需要重新核对", 1, story.is_locked, null, "story");
+        if (bible) push("visual_bible", bible.id, `视觉规范 · ${bible.art_style.primary}`, "视觉节奏与角色、场景锚点需要随新的叙事同步复核", 2, bible.is_locked, null, "visual_bible");
+        if (board) { push("storyboard", board.id, `分镜 · ${board.title}`, "镜头时间与拍点映射需要重新对齐", 3, board.is_locked, null, "storyboard"); addShots(boardShots); }
+      }
+      break;
+    }
+    case "story": {
+      const value = requireSource(story, "故事"); actualId = value.id; sourceLabel = `故事 · ${value.title}`; sourceLocked = value.is_locked;
+      if (bible) push("visual_bible", bible.id, `视觉规范 · ${bible.art_style.primary}`, "故事角色、事件或主题已变化，视觉锚点需要重新核对", 1, bible.is_locked, null, "visual_bible");
+      if (board) { push("storyboard", board.id, `分镜 · ${board.title}`, "分镜引用的故事事件、动作与情绪需要重新核对", 2, board.is_locked, null, "storyboard"); addShots(boardShots); }
+      break;
+    }
+    case "character": {
+      if (!requestedId) throw new MockImpactError("INVALID_REQUEST", "角色影响分析需要 character_id");
+      const fromStory = story?.characters.find((item) => item.id === requestedId); const fromBible = bible?.character_bibles.find((item) => item.id === requestedId) as { id?: string; name?: string } | undefined;
+      if (!fromStory && !fromBible) throw new MockImpactError("FILE_NOT_FOUND", "角色不存在");
+      actualId = requestedId; const name = fromStory?.name ?? fromBible?.name ?? "未命名角色"; sourceLabel = `角色 · ${name}`;
+      if (bible && fromBible) push("character_bible", actualId, `角色设定 · ${name}`, "需要同步外貌、服装、锁定特征与角色提示词", 1, bible.is_locked, null, "character_bible");
+      addShots(boardShots.filter((shot) => shot.characters.includes(actualId)));
+      break;
+    }
+    case "location": {
+      if (!requestedId) throw new MockImpactError("INVALID_REQUEST", "场景影响分析需要 location_id");
+      const fromBible = bible?.location_bibles.find((item) => item.id === requestedId) as { id?: string; name?: string } | undefined; const referenced = boardShots.some((shot) => shot.locations.includes(requestedId));
+      if (!fromBible && !referenced) throw new MockImpactError("FILE_NOT_FOUND", "场景不存在");
+      actualId = requestedId; const name = fromBible?.name ?? "未命名场景"; sourceLabel = `场景 · ${name}`;
+      if (bible && fromBible) push("location_bible", actualId, `场景设定 · ${name}`, "需要同步环境、材质、灯光与场景基础提示词", 1, bible.is_locked, null, "location_bible");
+      addShots(boardShots.filter((shot) => shot.locations.includes(actualId)));
+      break;
+    }
+    case "story_event": {
+      if (!requestedId) throw new MockImpactError("INVALID_REQUEST", "故事事件影响分析需要 event_id");
+      const event = story?.events.find((item) => item.id === requestedId); if (!event) throw new MockImpactError("FILE_NOT_FOUND", "故事事件不存在");
+      actualId = event.id; sourceLabel = `故事事件 · ${event.title}`; sourceLocked = Boolean(story?.is_locked);
+      addShots(boardShots.filter((shot) => shot.story_event_id === actualId));
+      break;
+    }
+    case "visual_bible": {
+      const value = requireSource(bible, "视觉规范"); actualId = value.id; sourceLabel = `视觉规范 · ${value.art_style.primary}`; sourceLocked = value.is_locked;
+      if (board) { push("storyboard", board.id, `分镜 · ${board.title}`, "角色、场景与镜头提示词需要跟随视觉规范更新", 1, board.is_locked, null, "storyboard"); addShots(boardShots); }
+      break;
+    }
+    case "storyboard": {
+      const value = requireSource(board, "分镜"); actualId = value.id; sourceLabel = `分镜 · ${value.title}`; sourceLocked = value.is_locked; addShots(boardShots); break;
+    }
+    case "shot": {
+      if (!requestedId) throw new MockImpactError("INVALID_REQUEST", "镜头影响分析需要 shot_id");
+      const shot = detail.shots.find((item) => item.id === requestedId); if (!shot) throw new MockImpactError("FILE_NOT_FOUND", "镜头不存在");
+      actualId = shot.id; sourceLabel = `镜头 ${shot.shot_code} · ${shot.title}`; sourceLocked = shot.is_locked; addShots([shot]); break;
+    }
+    case "timeline": {
+      const value = requireSource(timeline, "时间轴"); actualId = value.id; sourceLabel = `时间轴 · ${value.name}`; addRenders(); break;
+    }
+  }
+  const count = (type: ImpactNode["node_type"]) => nodes.filter((node) => node.node_type === type).length;
+  return {
+    protocol_version: "v1", source: { type: sourceType, id: actualId, label: sourceLabel, locked: sourceLocked },
+    summary: { total: nodes.length, shots: count("shot"), assets: count("asset") + count("render"), locked: nodes.filter((node) => node.locked).length, timeline_affected: count("timeline") > 0 },
+    affected: nodes, selectable_shot_ids: nodes.filter((node) => node.node_type === "shot" && !node.locked).map((node) => node.id),
+  };
+}
+
+function queueMockImage(state: MockState, detail: ProjectDetail, shot: Shot, prompt?: string, width = 1280, height = 720, seed = 42) {
+  return enqueue(state, detail.project.id, "image_generation", shot.id, (current) => {
+    const selectedPrompt = prompt || shot.image_prompt;
+    const asset: Asset = { id: `asset-${crypto.randomUUID().slice(0, 8)}`, asset_type: "image", relative_path: `mock://generated/${shot.shot_code}-${crypto.randomUUID().slice(0, 4)}.png`, mime_type: "image/png", file_size: 913_280, checksum: crypto.randomUUID(), width, height, metadata: { shot_id: shot.id, role: "keyframe", prompt: selectedPrompt, generated: true, seed }, created_at: now() };
+    current.assets.unshift(asset); const currentShot = current.shots.find((item) => item.id === shot.id); if (currentShot) currentShot.status = "generated"; return { result: asset, outputs: [{ id: asset.id }] };
+  });
+}
+
+function queueMockVideo(state: MockState, detail: ProjectDetail, shot: Shot, prompt?: string) {
+  return enqueue(state, detail.project.id, "video_generation", shot.id, (current) => {
+    const asset: Asset = { id: `asset-${crypto.randomUUID().slice(0, 8)}`, asset_type: "video", relative_path: `mock://generated/${shot.shot_code}-${crypto.randomUUID().slice(0, 4)}.mp4`, mime_type: "video/mp4", file_size: 2_481_390, checksum: crypto.randomUUID(), width: 960, height: 540, duration: shot.end_time - shot.start_time, metadata: { shot_id: shot.id, role: "video", prompt: prompt || shot.video_prompt, generated: true }, created_at: now() };
+    current.assets.unshift(asset); return { result: asset, outputs: [{ id: asset.id }] };
+  }, 900);
+}
+
 export async function mockInvoke<T>(command: string, rawArgs: Record<string, unknown>): Promise<ApiEnvelope<T>> {
   const args = rawArgs; const state = loadState(); const projectId = String(args.project_id ?? ""); const detail = state.projects[projectId];
   const ok = (data: unknown) => success(data as T);
@@ -109,12 +223,37 @@ export async function mockInvoke<T>(command: string, rawArgs: Record<string, unk
       case "storyboard_generate": { if (!detail?.story || !detail.visual_bible) return failure("INVALID_REQUEST", "请先完成故事与视觉规范"); return ok(enqueue(state, projectId, "storyboard_generation", null, (current) => { const id = `board-${crypto.randomUUID().slice(0, 8)}`; const shots = buildShots(id); current.storyboard = { id, story_id: current.story!.id, visual_bible_id: current.visual_bible!.id, version: 1, title: `《${current.story!.title}》视觉分镜`, shots, status: "draft", is_locked: false, settings: { target_shot_count: shots.length, shot_density: "balanced", music_driven: true } }; current.shots = shots; current.project.current_stage = "storyboard"; return { result: current.storyboard }; })); }
       case "storyboard_approve": if (!detail?.storyboard) return failure("INVALID_REQUEST", "缺少分镜"); detail.storyboard.status = "approved"; detail.storyboard.is_locked = true; saveState(state); return ok({});
       case "shot_update": { const shot = detail?.shots.find((item) => item.id === args.shot_id); if (!detail || !shot) return failure("FILE_NOT_FOUND", "镜头不存在"); const patch = args.patch as Partial<Shot>; if (shot.is_locked && Object.keys(patch).some((key) => key !== "is_locked")) return failure("TASK_CONFLICT", "镜头已锁定"); Object.assign(shot, patch); shot.status = shot.is_locked ? "approved" : "edited"; saveState(state); return ok(shot); }
-      case "shot_image_generate": { const shot = detail?.shots.find((item) => item.id === args.shot_id); if (!detail || !shot) return failure("FILE_NOT_FOUND", "镜头不存在"); return ok(enqueue(state, projectId, "image_generation", shot.id, (current) => { const asset: Asset = { id: `asset-${crypto.randomUUID().slice(0, 8)}`, asset_type: "image", relative_path: `mock://generated/${shot.shot_code}.png`, mime_type: "image/png", file_size: 913_280, checksum: crypto.randomUUID(), width: Number(args.width ?? 1280), height: Number(args.height ?? 720), metadata: { shot_id: shot.id, role: "keyframe", prompt: String(args.prompt ?? shot.image_prompt), generated: true }, created_at: now() }; current.assets.unshift(asset); const index = current.assets.indexOf(asset); current.assets[index] = { ...asset, metadata: { ...asset.metadata, shot_id: shot.id } }; current.shots.find((item) => item.id === shot.id)!.status = "generated"; return { result: asset, outputs: [{ id: asset.id }] }; })); }
-      case "shot_video_generate": { const shot = detail?.shots.find((item) => item.id === args.shot_id); if (!detail || !shot) return failure("FILE_NOT_FOUND", "镜头不存在"); if (!activeAsset(detail, shot.id, "keyframe")) return failure("INVALID_REQUEST", "请先为该镜头生成关键帧"); return ok(enqueue(state, projectId, "video_generation", shot.id, (current) => { const asset: Asset = { id: `asset-${crypto.randomUUID().slice(0, 8)}`, asset_type: "video", relative_path: `mock://generated/${shot.shot_code}.mp4`, mime_type: "video/mp4", file_size: 2_481_390, checksum: crypto.randomUUID(), width: 960, height: 540, duration: shot.end_time - shot.start_time, metadata: { shot_id: shot.id, role: "video", generated: true }, created_at: now() }; current.assets.unshift(asset); return { result: asset, outputs: [{ id: asset.id }] }; }, 900)); }
+      case "shot_image_generate": { const shot = detail?.shots.find((item) => item.id === args.shot_id); if (!detail || !shot) return failure("FILE_NOT_FOUND", "镜头不存在"); return ok(queueMockImage(state, detail, shot, String(args.prompt ?? ""), Number(args.width ?? 1280), Number(args.height ?? 720), Number(args.seed ?? 42))); }
+      case "shot_video_generate": { const shot = detail?.shots.find((item) => item.id === args.shot_id); if (!detail || !shot) return failure("FILE_NOT_FOUND", "镜头不存在"); if (!activeAsset(detail, shot.id, "keyframe")) return failure("INVALID_REQUEST", "请先为该镜头生成关键帧"); return ok(queueMockVideo(state, detail, shot, String(args.prompt ?? ""))); }
       case "timeline_auto_build": { if (!detail?.shots.length) return failure("INVALID_REQUEST", "分镜为空，无法自动剪辑"); const timeline = buildTimeline(detail); detail.timeline = timeline; detail.project.current_stage = "edit"; saveState(state); return ok(timeline); }
       case "timeline_get": if (!detail?.timeline) return failure("FILE_NOT_FOUND", "尚未生成时间轴"); return ok(detail.timeline);
       case "timeline_save": { if (!detail) return failure("PROJECT_NOT_FOUND", "项目不存在"); const timeline = args.timeline as Timeline; timeline.version = (detail.timeline?.version ?? 0) + 1; timeline.status = "draft"; detail.timeline = clone(timeline); saveState(state); return ok(timeline); }
       case "export_create": { if (!detail) return failure("PROJECT_NOT_FOUND", "项目不存在"); if (!detail.timeline) detail.timeline = buildTimeline(detail); return ok(enqueue(state, projectId, "final_render", null, (current) => { const asset: Asset = { id: `render-${crypto.randomUUID().slice(0, 8)}`, asset_type: "video", relative_path: "renders/echo-station-1080p.mp4", mime_type: "video/mp4", file_size: 84_122_960, checksum: crypto.randomUUID(), width: 1920, height: 1080, duration: 218, metadata: { render: true }, created_at: now() }; current.assets.unshift(asset); if (current.timeline) current.timeline.status = "rendered"; return { result: { ...asset, subtitle_path: "renders/echo-station-1080p.srt", video_codec: "h264", audio_codec: "aac" }, outputs: [{ id: asset.id }] }; }, 1200)); }
+      case "impact_analyze": {
+        if (!detail) return failure("PROJECT_NOT_FOUND", "项目不存在");
+        try { return ok(computeMockImpactReport(detail, String(args.source_type) as ImpactSourceType, typeof args.source_id === "string" ? args.source_id : undefined)); }
+        catch (error) { return error instanceof MockImpactError ? failure(error.code, error.message) : failure("INVALID_REQUEST", "无法计算影响范围"); }
+      }
+      case "impact_regenerate": {
+        if (!detail) return failure("PROJECT_NOT_FOUND", "项目不存在");
+        const target = String(args.target ?? "keyframe"); if (target !== "keyframe" && target !== "video") return failure("INVALID_REQUEST", "增量生成目标仅支持 keyframe 或 video");
+        const shotIds = Array.isArray(args.shot_ids) ? args.shot_ids.map(String) : [];
+        if (!shotIds.length) return failure("INVALID_REQUEST", "请选择至少一个受影响镜头");
+        let report: ImpactReport;
+        try { report = computeMockImpactReport(detail, String(args.source_type) as ImpactSourceType, typeof args.source_id === "string" ? args.source_id : undefined); }
+        catch (error) { return error instanceof MockImpactError ? failure(error.code, error.message) : failure("INVALID_REQUEST", "无法计算影响范围"); }
+        const selectable = new Set(report.selectable_shot_ids); const locked = new Set(report.affected.filter((node) => node.node_type === "shot" && node.locked).map((node) => node.id)); const affected = new Set(report.affected.filter((node) => node.node_type === "shot").map((node) => node.id));
+        if (shotIds.some((id) => !selectable.has(id) && !locked.has(id))) return failure("INVALID_REQUEST", "存在不在本次影响范围内的镜头");
+        const tasks: ImpactRegenerateResult["tasks"] = []; const skipped: ImpactRegenerateResult["skipped"] = [];
+        for (const shotId of [...new Set(shotIds)]) {
+          if (locked.has(shotId) || !affected.has(shotId)) { skipped.push({ shot_id: shotId, reason: "locked" }); continue; }
+          const shot = detail.shots.find((item) => item.id === shotId); if (!shot) { skipped.push({ shot_id: shotId, reason: "missing_keyframe" }); continue; }
+          if (target === "video" && !activeAsset(detail, shotId, "keyframe")) { skipped.push({ shot_id: shotId, reason: "missing_keyframe" }); continue; }
+          const queued = target === "video" ? queueMockVideo(state, detail, shot) : queueMockImage(state, detail, shot, undefined, Number(args.width ?? 1280), Number(args.height ?? 720), Number(args.seed ?? -1));
+          tasks.push({ shot_id: shotId, task_id: String(queued.task_id), status: "queued" });
+        }
+        return ok({ target, tasks, skipped } satisfies ImpactRegenerateResult);
+      }
       case "task_list": return ok((projectId ? detail?.tasks ?? [] : Object.values(state.projects).flatMap((item) => item.tasks)).map((task) => ({ ...task, project_id: task.project_id || projectId })));
       case "task_get": { const task = (projectId ? state.projects[projectId]?.tasks : Object.values(state.projects).flatMap((item) => item.tasks))?.find((item) => item.id === args.task_id); return task ? ok(task) : failure("TASK_NOT_FOUND", "任务不存在"); }
       case "task_cancel": { const task = detail?.tasks.find((item) => item.id === args.task_id); if (!task) return failure("TASK_NOT_FOUND", "任务不存在"); task.status = "cancelled"; task.finished_at = now(); saveState(state); return ok(task); }

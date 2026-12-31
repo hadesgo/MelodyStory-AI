@@ -923,6 +923,74 @@ pub fn generate_shot_video(
     Ok(json!({"task_id":local_id,"status":"queued"}))
 }
 
+/// Queue selective regeneration only for shots that are explicitly present in an
+/// impact report. Locked shots stay untouched and are returned as skipped.
+#[allow(clippy::too_many_arguments)]
+pub fn regenerate_impact(
+    state: &AppState,
+    project_id: &str,
+    source_type: &str,
+    source_id: Option<&str>,
+    shot_ids: Vec<String>,
+    target: Option<&str>,
+    width: Option<u32>,
+    height: Option<u32>,
+    seed: Option<i64>,
+) -> CoreResult<Value> {
+    let target = target.unwrap_or("keyframe");
+    if !matches!(target, "keyframe" | "video") {
+        return Err(CoreError::Invalid(
+            "增量生成目标仅支持 keyframe 或 video".into(),
+        ));
+    }
+    let report = super::impact::analyze_impact(state, project_id, source_type, source_id)?;
+    let (accepted, locked) = super::impact::resolve_regeneration(&report, &shot_ids)?;
+    let mut skipped: Vec<Value> = locked
+        .iter()
+        .map(|shot_id| json!({"shot_id": shot_id, "reason": "locked"}))
+        .collect();
+
+    let mut without_keyframe = Vec::new();
+    if target == "video" {
+        let connection = project_connection(state, project_id)?;
+        for shot_id in &accepted {
+            let exists: Option<i64> = connection
+                .query_row(
+                    "SELECT 1 FROM shot_assets WHERE shot_id=?1 AND role='keyframe' LIMIT 1",
+                    params![shot_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if exists.is_none() {
+                without_keyframe.push(shot_id.clone());
+            }
+        }
+    }
+
+    let mut generated = Vec::new();
+    for shot_id in accepted {
+        if without_keyframe.contains(&shot_id) {
+            skipped.push(json!({"shot_id": shot_id, "reason": "missing_keyframe"}));
+            continue;
+        }
+        let result = if target == "video" {
+            generate_shot_video(state, project_id, &shot_id, None)?
+        } else {
+            generate_shot_image(state, project_id, &shot_id, None, width, height, seed)?
+        };
+        generated.push(json!({
+            "shot_id": shot_id,
+            "task_id": result["task_id"],
+            "status": result["status"]
+        }));
+    }
+    Ok(json!({
+        "target": target,
+        "tasks": generated,
+        "skipped": skipped
+    }))
+}
+
 fn task_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let error: Option<String> = row.get(17)?;
     let result: Option<String> = row.get(20)?;

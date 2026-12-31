@@ -62,6 +62,32 @@ export const timelineClipSchema = z.object({ id: z.string(), track_id: z.string(
 export const timelineTrackSchema = z.object({ id: z.string(), name: z.string(), track_type: z.string(), muted: z.boolean().default(false), locked: z.boolean().default(false), clips: z.array(timelineClipSchema) });
 export const timelineSchema = z.object({ id: z.string(), project_id: z.string(), version: z.number(), name: z.string(), duration: z.number(), fps: z.number(), width: z.number(), height: z.number(), status: z.string(), tracks: z.array(timelineTrackSchema) });
 
+export const impactSourceTypeSchema = z.enum(["analysis", "story", "character", "location", "story_event", "visual_bible", "storyboard", "shot", "timeline"]);
+export const impactNodeTypeSchema = z.enum(["analysis", "story", "character", "character_bible", "location", "location_bible", "story_event", "visual_bible", "storyboard", "shot", "asset", "timeline", "render"]);
+export const impactNodeSchema = z.object({
+  id: z.string(),
+  node_type: impactNodeTypeSchema,
+  label: z.string(),
+  reason: z.string(),
+  depth: z.number().int().positive(),
+  locked: z.boolean(),
+  shot_id: z.string().nullable().default(null),
+  asset_type: z.string().nullable().default(null),
+});
+export const impactReportSchema = z.object({
+  protocol_version: z.literal("v1"),
+  source: z.object({ type: impactSourceTypeSchema, id: z.string(), label: z.string(), locked: z.boolean() }),
+  summary: z.object({ total: z.number().int().nonnegative(), shots: z.number().int().nonnegative(), assets: z.number().int().nonnegative(), locked: z.number().int().nonnegative(), timeline_affected: z.boolean() }),
+  affected: z.array(impactNodeSchema),
+  selectable_shot_ids: z.array(z.string()),
+});
+export const impactRegenerateTargetSchema = z.enum(["keyframe", "video"]);
+export const impactRegenerateResultSchema = z.object({
+  target: impactRegenerateTargetSchema,
+  tasks: z.array(z.object({ shot_id: z.string(), task_id: z.string(), status: taskStatusSchema })),
+  skipped: z.array(z.object({ shot_id: z.string(), reason: z.string() })),
+});
+
 export const projectDetailSchema = z.object({ project: projectSchema, analysis: analysisSchema.nullable().default(null), story: storySchema.nullable().default(null), visual_bible: visualBibleSchema.nullable().default(null), storyboard: storyboardSchema.nullable().default(null), shots: z.array(shotSchema).default([]), timeline: timelineSchema.nullable().default(null), assets: z.array(assetSchema).default([]), tasks: z.array(taskSchema).default([]), lyrics_text: z.string().nullable().optional() });
 
 export type Project = z.infer<typeof projectSchema>;
@@ -76,6 +102,12 @@ export type Timeline = z.infer<typeof timelineSchema>;
 export type TimelineTrack = z.infer<typeof timelineTrackSchema>;
 export type TimelineClip = z.infer<typeof timelineClipSchema>;
 export type Task = z.infer<typeof taskSchema>;
+export type ImpactSourceType = z.infer<typeof impactSourceTypeSchema>;
+export type ImpactNodeType = z.infer<typeof impactNodeTypeSchema>;
+export type ImpactNode = z.infer<typeof impactNodeSchema>;
+export type ImpactReport = z.infer<typeof impactReportSchema>;
+export type ImpactRegenerateTarget = z.infer<typeof impactRegenerateTargetSchema>;
+export type ImpactRegenerateResult = z.infer<typeof impactRegenerateResultSchema>;
 
 export type WorkspaceSection = "overview" | "music" | "story" | "visual" | "storyboard" | "generation" | "edit" | "models" | "settings";
 export interface ApiEnvelope<T> { success: boolean; request_id: string; data: T | null; error: { code: string; message: string; details?: Record<string, unknown> } | null }
