@@ -32,9 +32,12 @@ async def render_movie(request: RenderRequest, ffmpeg: str, progress) -> dict:
     audio = _resolve_inside(root, request.audio_path)
     if not audio.is_file():
         raise ServiceError("FILE_NOT_FOUND", "导出所需的音频文件不存在", 404)
+    # Every render is a new immutable asset. Keep the requested name as a readable
+    # prefix, but never reuse an existing path in renders/.
     safe_name = re.sub(r"[^A-Za-z0-9._-]", "-", request.output_name)
-    if not safe_name.lower().endswith(".mp4"):
-        safe_name += ".mp4"
+    safe_stem = safe_name[:-4] if safe_name.lower().endswith(".mp4") else safe_name
+    safe_stem = safe_stem.strip("._-") or "render"
+    safe_name = f"{safe_stem}-{new_id().split('-', 1)[0]}.mp4"
     renders = _resolve_inside(root, "renders")
     renders.mkdir(parents=True, exist_ok=True)
     output = _resolve_inside(root, f"renders/{safe_name}")

@@ -115,9 +115,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def get_tasks(request: Request) -> TaskManager:
         return request.app.state.tasks
 
-    async def authorize(x_session_token: str | None = Header(default=None)) -> None:
+    async def authorize(
+        x_session_token: str | None = Header(default=None),
+        x_protocol_version: str | None = Header(default=None),
+    ) -> None:
         if settings.session_token and x_session_token != settings.session_token:
             raise ServiceError("INVALID_REQUEST", "本地会话凭证无效", 401)
+        if x_protocol_version not in {None, "v1"}:
+            raise ServiceError("INVALID_REQUEST", "不支持的协议版本", 400)
 
     @app.exception_handler(ServiceError)
     async def service_error(request: Request, exc: ServiceError):

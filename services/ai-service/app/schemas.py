@@ -53,6 +53,12 @@ class LyricLine(StrictModel):
     emotion: str = "neutral"
     metadata: dict[str, Any] = Field(default_factory=dict)
 
+    @model_validator(mode="after")
+    def times_are_ordered(self):
+        if self.start_time is not None and self.end_time is not None and self.end_time <= self.start_time:
+            raise ValueError("歌词结束时间必须晚于开始时间")
+        return self
+
 
 class EmotionPoint(StrictModel):
     timestamp: float

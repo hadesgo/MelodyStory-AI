@@ -249,45 +249,43 @@ pub fn build_impact_report(
             let value = singleton("analysis")?;
             let id = ensure_id(value, "id")?;
             let analysis = value;
-            if detail["story"].is_object() {
-                if text(&detail["story"], "analysis_id") == id {
+            if detail["story"].is_object() && text(&detail["story"], "analysis_id") == id {
+                collector.push(
+                    "story",
+                    &text(&detail["story"], "id"),
+                    format!("故事 · {}", text(&detail["story"], "title")),
+                    "音乐段落、拍点或歌词变化后，故事的音乐映射与事件时间需要重新核对",
+                    1,
+                    boolean(&detail["story"], "is_locked"),
+                    None,
+                    Some("story"),
+                );
+                if detail["visual_bible"].is_object() {
                     collector.push(
-                        "story",
-                        &text(&detail["story"], "id"),
-                        format!("故事 · {}", text(&detail["story"], "title")),
-                        "音乐段落、拍点或歌词变化后，故事的音乐映射与事件时间需要重新核对",
-                        1,
-                        boolean(&detail["story"], "is_locked"),
+                        "visual_bible",
+                        &text(&detail["visual_bible"], "id"),
+                        format!("视觉规范 · {}", art_style_label(&detail["visual_bible"])),
+                        "视觉节奏与角色、场景锚点需要随新的叙事同步复核",
+                        2,
+                        boolean(&detail["visual_bible"], "is_locked"),
                         None,
-                        Some("story"),
+                        Some("visual_bible"),
                     );
-                    if detail["visual_bible"].is_object() {
-                        collector.push(
-                            "visual_bible",
-                            &text(&detail["visual_bible"], "id"),
-                            format!("视觉规范 · {}", art_style_label(&detail["visual_bible"])),
-                            "视觉节奏与角色、场景锚点需要随新的叙事同步复核",
-                            2,
-                            boolean(&detail["visual_bible"], "is_locked"),
-                            None,
-                            Some("visual_bible"),
-                        );
-                    }
-                    if detail["storyboard"].is_object() {
-                        let board_id = text(&detail["storyboard"], "id");
-                        collector.push(
-                            "storyboard",
-                            &board_id,
-                            format!("分镜 · {}", text(&detail["storyboard"], "title")),
-                            "镜头时间与拍点映射需要重新对齐",
-                            3,
-                            boolean(&detail["storyboard"], "is_locked"),
-                            None,
-                            Some("storyboard"),
-                        );
-                        let shots = current_board_shots(detail, &board_id);
-                        add_shot_downstream(&mut collector, detail, &shots);
-                    }
+                }
+                if detail["storyboard"].is_object() {
+                    let board_id = text(&detail["storyboard"], "id");
+                    collector.push(
+                        "storyboard",
+                        &board_id,
+                        format!("分镜 · {}", text(&detail["storyboard"], "title")),
+                        "镜头时间与拍点映射需要重新对齐",
+                        3,
+                        boolean(&detail["storyboard"], "is_locked"),
+                        None,
+                        Some("storyboard"),
+                    );
+                    let shots = current_board_shots(detail, &board_id);
+                    add_shot_downstream(&mut collector, detail, &shots);
                 }
             }
             (

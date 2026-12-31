@@ -270,6 +270,9 @@ def parse_lyrics(text: str | None, duration: float, sections: list[SongSection])
                 timed.append((-1.0, None, content, "estimated_timing"))
         timed.sort(key=lambda item: item[0])
         plain_indexes = [index for index, entry in enumerate(timed) if entry[0] < 0]
+    # LRC metadata can contain timestamps after the decoded audio ends. They do
+    # not form a valid lyric interval and must not leak into the analysis.
+    timed = [entry for entry in timed if entry[0] < duration - 0.001]
     if not timed:
         return []
     if len(plain_indexes) == len(timed):

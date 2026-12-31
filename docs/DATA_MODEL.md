@@ -155,6 +155,8 @@ task_id
 
 禁止通过修改旧表结构破坏已有项目。
 
+当前 `PRAGMA user_version = 2`。v2 保留 v1 迁移不变，重建 `shot_characters`、`shot_locations`、`lyrics` 与 `timeline_clips` 的子表关系，为角色、场景、分析、资产和镜头引用增加外键；升级时清理无法对应的关联行，可空引用则置为 `NULL`。`projects.schema_version` 与 `project.json` 的 `schemaVersion` 同步为 2。
+
 # 5. 数据表设计
 
 ## 5.1 projects
@@ -757,6 +759,8 @@ project.melodystory
 - 数据库版本。
 - 资产文件完整性。
 - 路径合法性。
+
+当前 `.melodystory` 备份先使用 SQLite `VACUUM INTO` 生成包含 WAL 已提交事务的一致性数据库快照，再写入 `manifest.json`；清单记录项目 ID、数据库版本以及每个文件的相对路径、大小和 SHA-256。恢复要求清单存在且所有负载文件与清单一致，旧版不含清单的备份会被明确拒绝。
 
 # 10. 数据库实施约束
 

@@ -45,6 +45,7 @@ impl ServiceClient {
             .http
             .request(method, format!("{}/api/v1{}", self.base_url, path))
             .header("X-Session-Token", &self.token)
+            .header("X-Protocol-Version", "v1")
             .header("X-Request-Id", Uuid::new_v4().to_string());
         let response = match body {
             Some(value) => request.json(&value),

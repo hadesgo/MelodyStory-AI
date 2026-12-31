@@ -108,8 +108,10 @@ def test_complete_music_to_render_workflow(tmp_path, audio_fixture, lrc_fixture)
         output = tmp_path / render_task["result"]["relative_path"]
         assert output.is_file() and output.stat().st_size > 10_000
         assert str(uuid.UUID(render_task["result"]["id"])) == render_task["result"]["id"]
-        assert render_task["result"]["subtitle_path"] == "renders/pytest-render.srt"
-        subtitles = (tmp_path / "renders/pytest-render.srt").read_text("utf-8")
+        subtitle_path = render_task["result"]["subtitle_path"]
+        assert subtitle_path.startswith("renders/pytest-render-") and subtitle_path.endswith(".srt")
+        assert output.stem == Path(subtitle_path).stem
+        subtitles = (tmp_path / subtitle_path).read_text("utf-8")
         assert "雨落在旧站台" in subtitles and "我看见黎明" in subtitles
         assert "画面标签" not in subtitles
 

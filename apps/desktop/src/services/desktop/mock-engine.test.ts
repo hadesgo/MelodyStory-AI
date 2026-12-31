@@ -58,6 +58,15 @@ describe("browser dependency impact preview", () => {
     expect(logs.at(-1)?.message).toBe("任务完成，结果已写入项目");
   });
 
+  it("rejects direct generation for a locked shot with the same error code as Rust", async () => {
+    const opened = await mockInvoke<ProjectDetail>("project_open", { project_id: "project-echo-station" });
+    const locked = opened.data?.shots.find((shot) => shot.is_locked);
+    expect(locked).toBeDefined();
+    const response = await mockInvoke<unknown>("shot_image_generate", { project_id: "project-echo-station", shot_id: locked!.id, prompt: "ignored" });
+    expect(response.success).toBe(false);
+    expect(response.error?.code).toBe("TASK_CONFLICT");
+  });
+
   it("versions and registers a reference image only after the visual bible is unlocked", async () => {
     const locked = await mockInvoke<unknown>("reference_asset_import", { project_id: "project-echo-station", entity_type: "character", entity_id: "character-linxia", source_path: "D:/Art/linxia.png" });
     expect(locked.success).toBe(false);

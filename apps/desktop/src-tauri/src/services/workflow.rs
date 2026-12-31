@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, HashSet},
     fs::{self, File},
-    io::{copy, Read},
+    io::{copy, Read, Write},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -408,18 +408,47 @@ pub fn import_reference_asset(
     }))
 }
 
+struct NewTask<'a> {
+    task_type: &'a str,
+    shot_id: Option<&'a str>,
+    prompt: &'a str,
+    parameters: &'a Value,
+    parent: Option<&'a str>,
+    retry_count: i64,
+    input_assets: Value,
+}
+
+fn task_provenance(task_type: &str, parameters: &Value) -> (String, String, String) {
+    let (provider, model_id, model_version) = match task_type {
+        "music_analysis" => ("MelodyStory", "melodystory-signal-v1", "1.0.0"),
+        "story_generation" => ("MelodyStory", "local-story-rules-v1", "1.0.0"),
+        "visual_bible_generation" => ("MelodyStory", "local-visual-rules-v1", "1.0.0"),
+        "storyboard_generation" => ("MelodyStory", "local-storyboard-rules-v1", "1.0.0"),
+        "final_render" => ("MelodyStory", "ffmpeg", "system"),
+        _ => (
+            "MelodyStory",
+            parameters["model_id"]
+                .as_str()
+                .filter(|value| !value.is_empty())
+                .unwrap_or("local-procedural-v1"),
+            "1.0.0",
+        ),
+    };
+    (
+        provider.to_string(),
+        model_id.to_string(),
+        model_version.to_string(),
+    )
+}
+
 fn insert_local_task(
     connection: &Connection,
     project_id: &str,
-    task_type: &str,
-    shot_id: Option<&str>,
-    prompt: &str,
-    parameters: &Value,
-    parent: Option<&str>,
-    retry_count: i64,
+    task: &NewTask<'_>,
 ) -> CoreResult<String> {
     let id = Uuid::new_v4().to_string();
-    connection.execute("INSERT INTO generation_tasks(id,project_id,parent_task_id,shot_id,task_type,provider,model_id,model_version,prompt,parameters_json,input_assets_json,output_assets_json,status,progress,retry_count,created_at) VALUES(?1,?2,?3,?4,?5,'melodystory','local-procedural-v1','1.0.0',?6,?7,'[]','[]','queued',0,?8,?9)", params![id, project_id, parent, shot_id, task_type, prompt, parameters.to_string(), retry_count, utc_now()])?;
+    let (provider, model_id, model_version) = task_provenance(task.task_type, task.parameters);
+    connection.execute("INSERT INTO generation_tasks(id,project_id,parent_task_id,shot_id,task_type,provider,model_id,model_version,prompt,parameters_json,input_assets_json,output_assets_json,status,progress,retry_count,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'[]','queued',0,?12,?13)", params![id, project_id, task.parent, task.shot_id, task.task_type, provider, model_id, model_version, task.prompt, task.parameters.to_string(), task.input_assets.to_string(), task.retry_count, utc_now()])?;
     connection.execute("INSERT INTO task_logs(id,task_id,level,message,created_at) VALUES(?1,?2,'info','任务已创建并持久化',?3)", params![Uuid::new_v4().to_string(), id, utc_now()])?;
     Ok(id)
 }
@@ -469,6 +498,7 @@ pub(crate) fn sync_remote_logs(connection: &Connection, local_id: &str, task: &V
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_remote(
     state: AppState,
     project_id: String,
@@ -500,7 +530,7 @@ fn spawn_remote_with_id(
         let root = match project_path(&state, &project_id) {
             Ok(value) => value,
             Err(error) => {
-                mark_failed(&state, &project_id, &local_id, error.to_string());
+                mark_failed(&state, &project_id, &local_id, &error);
                 return;
             }
         };
@@ -522,7 +552,7 @@ fn spawn_remote_with_id(
             let started = match state.service.post(&endpoint, body.clone()).await {
                 Ok(value) => value,
                 Err(error) => {
-                    mark_failed(&state, &project_id, &local_id, error.to_string());
+                    mark_failed(&state, &project_id, &local_id, &error);
                     return;
                 }
             };
@@ -532,7 +562,7 @@ fn spawn_remote_with_id(
                     &state,
                     &project_id,
                     &local_id,
-                    "AI 服务未返回任务 ID".into(),
+                    &CoreError::Invalid("AI 服务未返回任务 ID".into()),
                 );
                 return;
             }
@@ -591,8 +621,7 @@ fn spawn_remote_with_id(
                     {
                         "completed" => {
                             let result = task.get("result").cloned().unwrap_or(Value::Null);
-                            match apply_task_result(
-                                &state,
+                            if let Err(error) = apply_task_result(
                                 &project_id,
                                 &local_id,
                                 &root,
@@ -600,23 +629,7 @@ fn spawn_remote_with_id(
                                 &result,
                                 shot_id.as_deref(),
                             ) {
-                                Ok(outputs) => {
-                                    if let Ok(connection) =
-                                        open_project_database(&root.join("database/project.db"))
-                                    {
-                                        let _ = connection.execute("UPDATE generation_tasks SET status='completed',progress=100,result_json=?2,output_assets_json=?3,finished_at=?4 WHERE id=?1", params![local_id, result.to_string(), outputs.to_string(), utc_now()]);
-                                        update_task(
-                                            &connection,
-                                            &local_id,
-                                            "completed",
-                                            100.0,
-                                            "任务完成，结果已写入项目",
-                                        );
-                                    }
-                                }
-                                Err(error) => {
-                                    mark_failed(&state, &project_id, &local_id, error.to_string())
-                                }
+                                mark_failed(&state, &project_id, &local_id, &error);
                             }
                             return;
                         }
@@ -639,17 +652,16 @@ fn spawn_remote_with_id(
                         _ => {
                             let progress =
                                 task.get("progress").and_then(Value::as_f64).unwrap_or(5.0);
-                            let message = value_string(&task, "message");
                             if let Ok(connection) =
                                 open_project_database(&root.join("database/project.db"))
                             {
-                                let _ = connection.execute("UPDATE generation_tasks SET status='running',progress=?2,prompt=CASE WHEN ?3='' THEN prompt ELSE ?3 END WHERE id=?1", params![local_id, progress, message]);
+                                let _ = connection.execute("UPDATE generation_tasks SET status='running',progress=?2 WHERE id=?1", params![local_id, progress]);
                             }
                         }
                     }
                 }
                 Err(error) => {
-                    mark_failed(&state, &project_id, &local_id, error.to_string());
+                    mark_failed(&state, &project_id, &local_id, &error);
                     return;
                 }
             }
@@ -739,17 +751,14 @@ pub fn recover_pending_tasks(state: AppState) {
     }
 }
 
-fn mark_failed(state: &AppState, project_id: &str, local_id: &str, message: String) {
+fn mark_failed(state: &AppState, project_id: &str, local_id: &str, error: &CoreError) {
     if let Ok(path) = project_path(state, project_id) {
-        if let Ok(connection) = open_project_database(&path.join("database/project.db")) {
-            mark_failed_value(
-                state,
-                &path,
-                local_id,
-                &json!({"code":"SERVICE_UNAVAILABLE","message":message}),
-            );
-            let _ = connection;
-        }
+        mark_failed_value(
+            state,
+            &path,
+            local_id,
+            &json!({"code": error.code(), "message": error.to_string()}),
+        );
     }
 }
 fn mark_failed_value(_state: &AppState, root: &Path, local_id: &str, error: &Value) {
@@ -766,8 +775,7 @@ fn mark_failed_value(_state: &AppState, root: &Path, local_id: &str, error: &Val
     }
 }
 
-fn apply_task_result(
-    state: &AppState,
+pub(crate) fn apply_task_result(
     project_id: &str,
     local_id: &str,
     root: &Path,
@@ -777,14 +785,41 @@ fn apply_task_result(
 ) -> CoreResult<Value> {
     let mut connection = open_project_database(&root.join("database/project.db"))?;
     let now = utc_now();
-    match task_type {
-        "music_analysis" => apply_analysis(&mut connection, project_id, result, &now)?,
-        "story_generation" => apply_story(&mut connection, project_id, result, &now)?,
-        "visual_bible_generation" => apply_visual_bible(&mut connection, project_id, result, &now)?,
-        "storyboard_generation" => apply_storyboard(&mut connection, project_id, result, &now)?,
+    let tx = connection.transaction()?;
+    let current_status: Option<String> = tx
+        .query_row(
+            "SELECT status FROM generation_tasks WHERE id=?1 AND project_id=?2",
+            params![local_id, project_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let current_status = current_status.ok_or(CoreError::NotFound)?;
+    if current_status == "completed" || current_status == "cancelled" {
+        return Ok(Value::Null);
+    }
+    if current_status != "queued" && current_status != "running" && current_status != "created" {
+        return Err(CoreError::TaskConflict(current_status));
+    }
+    let outputs = match task_type {
+        "music_analysis" => {
+            apply_analysis(&tx, project_id, result, &now)?;
+            json!([])
+        }
+        "story_generation" => {
+            apply_story(&tx, project_id, result, &now)?;
+            json!([])
+        }
+        "visual_bible_generation" => {
+            apply_visual_bible(&tx, project_id, result, &now)?;
+            json!([])
+        }
+        "storyboard_generation" => {
+            apply_storyboard(&tx, project_id, result, &now)?;
+            json!([])
+        }
         "image_generation" | "video_generation" => {
             let asset = register_generated_asset(
-                &mut connection,
+                &tx,
                 project_id,
                 root,
                 result,
@@ -801,45 +836,53 @@ fn apply_task_result(
                 shot_id,
                 &now,
             )?;
-            return Ok(json!([{ "id": asset["id"] }]));
+            json!([{ "id": asset["id"] }])
         }
         "final_render" => {
             let asset = register_generated_asset(
-                &mut connection,
-                project_id,
-                root,
-                result,
-                "video",
-                "render",
-                None,
-                &now,
+                &tx, project_id, root, result, "video", "render", None, &now,
             )?;
-            connection.execute("UPDATE timelines SET status='rendered',updated_at=?2 WHERE id=(SELECT id FROM timelines WHERE project_id=?1 ORDER BY version DESC LIMIT 1)", params![project_id, now])?;
-            return Ok(json!([{ "id": asset["id"] }]));
+            tx.execute("UPDATE timelines SET status='rendered',updated_at=?2 WHERE id=(SELECT id FROM timelines WHERE project_id=?1 ORDER BY version DESC LIMIT 1)", params![project_id, now])?;
+            json!([{ "id": asset["id"] }])
         }
         _ => return Err(CoreError::Invalid(format!("未知任务类型：{task_type}"))),
+    };
+    if !matches!(
+        task_type,
+        "image_generation" | "video_generation" | "final_render"
+    ) {
+        tx.execute(
+            "UPDATE projects SET current_stage=?2,updated_at=?3 WHERE id=?1",
+            params![
+                project_id,
+                match task_type {
+                    "music_analysis" => "music",
+                    "story_generation" => "story",
+                    "visual_bible_generation" => "visual",
+                    "storyboard_generation" => "storyboard",
+                    _ => "creation",
+                },
+                now
+            ],
+        )?;
     }
-    connection.execute(
-        "UPDATE projects SET current_stage=?2,updated_at=?3 WHERE id=?1",
-        params![
-            project_id,
-            match task_type {
-                "music_analysis" => "music",
-                "story_generation" => "story",
-                "visual_bible_generation" => "visual",
-                "storyboard_generation" => "storyboard",
-                _ => "creation",
-            },
-            now
-        ],
+    let updated = tx.execute(
+        "UPDATE generation_tasks SET status='completed',progress=100,result_json=?2,output_assets_json=?3,error_json=NULL,finished_at=?4 WHERE id=?1 AND status IN ('created','queued','running')",
+        params![local_id, result.to_string(), outputs.to_string(), now],
     )?;
-    let _ = local_id;
-    let _ = state;
-    Ok(json!([]))
+    if updated != 1 {
+        return Err(CoreError::TaskConflict("任务状态已变化".into()));
+    }
+    tx.execute(
+        "INSERT INTO task_logs(id,task_id,level,message,created_at) VALUES(?1,?2,'info','任务完成，结果已写入项目',?3)",
+        params![Uuid::new_v4().to_string(), local_id, now],
+    )?;
+    tx.commit()?;
+    Ok(outputs)
 }
 
 fn apply_analysis(
-    connection: &mut Connection,
+    connection: &Connection,
     project_id: &str,
     result: &Value,
     now: &str,
@@ -856,7 +899,7 @@ fn apply_analysis(
             |row| row.get(0),
         )
         .optional()?;
-    let tx = connection.transaction()?;
+    let tx = connection;
     tx.execute("INSERT OR REPLACE INTO audio_analyses(id,project_id,audio_source_id,version,bpm,duration,key_signature,time_signature,analysis_json,status,created_at) VALUES(?1,?2,?3,COALESCE((SELECT MAX(version)+1 FROM audio_analyses WHERE project_id=?2),1),?4,?5,?6,?7,?8,'ready',?9)", params![id, project_id, audio_source, result["bpm"].as_f64().unwrap_or(0.0), result["duration"].as_f64().unwrap_or(0.0), value_string(result, "key_signature"), value_string(result, "time_signature"), result.to_string(), now])?;
     for (index, section) in result["sections"]
         .as_array()
@@ -885,7 +928,7 @@ fn apply_analysis(
         |row| row.get(0),
     )?;
     record_version(
-        &tx,
+        tx,
         project_id,
         "music_analysis",
         &id,
@@ -893,7 +936,6 @@ fn apply_analysis(
         result,
         "AI 音乐分析",
     )?;
-    tx.commit()?;
     Ok(())
 }
 
@@ -1173,6 +1215,45 @@ pub fn update_analysis(
         analysis["lyrics"] = Value::Array(normalized);
     }
 
+    // Validate the final combined state. A sections-only patch must not leave
+    // existing lyrics pointing at removed sections, and lyric IDs are database keys.
+    let section_ids: HashSet<String> = analysis["sections"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|section| value_string(section, "id"))
+        .collect();
+    let mut lyric_ids = HashSet::new();
+    for line in analysis["lyrics"].as_array().into_iter().flatten() {
+        let id = value_string(line, "id");
+        let text = value_string(line, "text");
+        if id.is_empty() || !lyric_ids.insert(id) || text.is_empty() {
+            return Err(CoreError::Invalid(
+                "歌词 ID 和文本不能为空，且 ID 不能重复".into(),
+            ));
+        }
+        match (
+            line.get("start_time").and_then(Value::as_f64),
+            line.get("end_time").and_then(Value::as_f64),
+        ) {
+            (Some(start), Some(end))
+                if start >= 0.0
+                    && end > start
+                    && end <= analysis["duration"].as_f64().unwrap_or(duration) + 0.02 => {}
+            (None, None) => {}
+            _ => {
+                return Err(CoreError::Invalid(
+                    "每条歌词必须同时提供有效的开始与结束时间".into(),
+                ));
+            }
+        }
+        if let Some(section_id) = line.get("section_id").and_then(Value::as_str) {
+            if !section_ids.contains(section_id) {
+                return Err(CoreError::Invalid("歌词引用了不存在的歌曲段落".into()));
+            }
+        }
+    }
+
     let now = utc_now();
     if !analysis["metadata"].is_object() {
         analysis["metadata"] = json!({});
@@ -1276,7 +1357,7 @@ pub fn update_analysis(
 }
 
 fn apply_story(
-    connection: &mut Connection,
+    connection: &Connection,
     project_id: &str,
     result: &Value,
     now: &str,
@@ -1290,7 +1371,7 @@ fn apply_story(
         params![project_id],
         |row| row.get(0),
     )?;
-    let tx = connection.transaction()?;
+    let tx = connection;
     tx.execute("INSERT INTO stories(id,project_id,version,title,synopsis,theme,narrative_mode,story_json,status,is_locked,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'draft',0,?9,?9)", params![id, project_id, version, value_string(result,"title"), value_string(result,"synopsis"), value_string(result,"theme"), value_string(result,"narrative_mode"), result.to_string(), now])?;
     for character in result["characters"].as_array().into_iter().flatten() {
         tx.execute("INSERT OR REPLACE INTO characters(id,project_id,name,description,appearance_json,personality_json,costume_json,character_json,status,is_locked) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'draft',0)", params![value_string(character,"id"), project_id, value_string(character,"name"), value_string(character,"description"), value_array(character.get("appearance")).to_string(), value_array(character.get("personality")).to_string(), value_array(character.get("costume")).to_string(), character.to_string()])?;
@@ -1299,12 +1380,11 @@ fn apply_story(
         tx.execute("INSERT OR REPLACE INTO story_events(id,story_id,title,description,event_type,start_time,end_time,order_index,emotion_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)", params![value_string(event,"id"), id, value_string(event,"title"), value_string(event,"description"), value_string(event,"event_type"), event["start_time"].as_f64().unwrap_or(0.0), event["end_time"].as_f64().unwrap_or(0.0), event["order_index"].as_i64().unwrap_or(0), json!({"label":value_string(event,"emotion")}).to_string()])?;
     }
     tx.execute("INSERT INTO project_versions(id,project_id,entity_type,entity_id,version,snapshot_json,change_summary,created_at) VALUES(?1,?2,'story',?3,?4,?5,'AI 生成故事提案',?6)", params![Uuid::new_v4().to_string(), project_id, id, version, result.to_string(), now])?;
-    tx.commit()?;
     Ok(())
 }
 
 pub(crate) fn apply_visual_bible(
-    connection: &mut Connection,
+    connection: &Connection,
     project_id: &str,
     result: &Value,
     now: &str,
@@ -1344,18 +1424,17 @@ pub(crate) fn apply_visual_bible(
         }
     }
     enriched["version"] = json!(version);
-    let tx = connection.transaction()?;
+    let tx = connection;
     tx.execute("INSERT INTO visual_bibles(id,project_id,version,art_style,color_palette_json,camera_style_json,lighting_style_json,global_prompt,bible_json,status,is_locked,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'draft',0,?10,?10)", params![id, project_id, version, enriched["art_style"]["primary"].as_str().unwrap_or("cinematic"), enriched["color_palette"].to_string(), value_array(enriched.get("camera_rules")).to_string(), value_array(enriched.get("lighting_rules")).to_string(), value_string(&enriched,"global_prompt"), enriched.to_string(), now])?;
     for location in enriched["location_bibles"].as_array().into_iter().flatten() {
         tx.execute("INSERT OR REPLACE INTO locations(id,project_id,name,description,environment_json,lighting_json,location_json,reference_asset_id,is_locked) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,0)", params![value_string(location,"id"), project_id, value_string(location,"name"), value_string(location,"description"), value_array(location.get("motifs")).to_string(), json!({"rule":value_string(location,"lighting")}).to_string(), location.to_string(), location.get("reference_asset_id").and_then(Value::as_str)])?;
     }
     tx.execute("INSERT INTO project_versions(id,project_id,entity_type,entity_id,version,snapshot_json,change_summary,created_at) VALUES(?1,?2,'visual_bible',?3,?4,?5,'AI 生成视觉规范',?6)", params![Uuid::new_v4().to_string(), project_id, id, version, enriched.to_string(), now])?;
-    tx.commit()?;
     Ok(())
 }
 
 fn apply_storyboard(
-    connection: &mut Connection,
+    connection: &Connection,
     project_id: &str,
     result: &Value,
     now: &str,
@@ -1369,7 +1448,7 @@ fn apply_storyboard(
         params![project_id],
         |row| row.get(0),
     )?;
-    let tx = connection.transaction()?;
+    let tx = connection;
     tx.execute("INSERT INTO storyboards(id,project_id,story_id,visual_bible_id,version,title,status,settings_json,storyboard_json,is_locked,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,'draft',?7,?8,0,?9,?9)", params![id, project_id, result["story_id"].as_str(), result["visual_bible_id"].as_str(), version, value_string(result,"title"), result["settings"].to_string(), result.to_string(), now])?;
     for (index, shot) in result["shots"].as_array().into_iter().flatten().enumerate() {
         let shot_id = value_string(shot, "id");
@@ -1398,12 +1477,12 @@ fn apply_storyboard(
         }
     }
     tx.execute("INSERT INTO project_versions(id,project_id,entity_type,entity_id,version,snapshot_json,change_summary,created_at) VALUES(?1,?2,'storyboard',?3,?4,?5,'AI 生成音乐驱动分镜',?6)", params![Uuid::new_v4().to_string(), project_id, id, version, result.to_string(), now])?;
-    tx.commit()?;
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn register_generated_asset(
-    connection: &mut Connection,
+    connection: &Connection,
     project_id: &str,
     root: &Path,
     result: &Value,
@@ -1419,9 +1498,13 @@ fn register_generated_asset(
     {
         return Err(CoreError::File("生成结果路径无效".into()));
     }
-    let full_path = root.join(&relative);
-    if !full_path.is_file() {
-        return Err(CoreError::File(format!("生成文件不存在：{relative}")));
+    let canonical_root = root.canonicalize()?;
+    let canonical_file = root
+        .join(&relative)
+        .canonicalize()
+        .map_err(|_| CoreError::File(format!("生成文件不存在：{relative}")))?;
+    if !canonical_file.is_file() || !canonical_file.starts_with(&canonical_root) {
+        return Err(CoreError::File("生成结果路径越出项目目录".into()));
     }
     let id = value_string(result, "id");
     let id = if id.is_empty() {
@@ -1429,16 +1512,22 @@ fn register_generated_asset(
     } else {
         id
     };
-    let size = fs::metadata(&full_path)?.len() as i64;
-    let checksum = sha256_file(&full_path)?;
-    let tx = connection.transaction()?;
+    let size = fs::metadata(&canonical_file)?.len() as i64;
+    let checksum = sha256_file(&canonical_file)?;
+    let tx = connection;
     tx.execute("INSERT OR REPLACE INTO assets(id,project_id,asset_type,relative_path,mime_type,file_size,checksum,width,height,duration,metadata_json,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)", params![id, project_id, asset_type, relative, result["mime_type"].as_str().unwrap_or(if asset_type == "image" {"image/png"} else {"video/mp4"}), size, checksum, result["width"].as_i64(), result["height"].as_i64(), result["duration"].as_f64(), result.to_string(), now])?;
     if let Some(shot) = shot_id {
-        if tx
-            .query_row("SELECT 1 FROM shots WHERE id=?1", params![shot], |_| Ok(()))
-            .optional()?
-            .is_some()
-        {
+        let locked: Option<i64> = tx
+            .query_row(
+                "SELECT is_locked FROM shots WHERE id=?1",
+                params![shot],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if locked == Some(1) {
+            return Err(CoreError::Locked);
+        }
+        if locked.is_some() {
             tx.execute(
                 "UPDATE shot_assets SET is_primary=0 WHERE shot_id=?1 AND role=?2",
                 params![shot, role],
@@ -1450,7 +1539,6 @@ fn register_generated_asset(
             )?;
         }
     }
-    tx.commit()?;
     Ok(
         json!({"id":id,"asset_type":asset_type,"relative_path":relative,"file_size":size,"checksum":checksum}),
     )
@@ -1480,12 +1568,15 @@ pub fn start_analysis(
     let local_id = insert_local_task(
         &connection,
         project_id,
-        "music_analysis",
-        None,
-        "分析歌曲结构、节拍、歌词与情绪",
-        &body,
-        None,
-        0,
+        &NewTask {
+            task_type: "music_analysis",
+            shot_id: None,
+            prompt: "分析歌曲结构、节拍、歌词与情绪",
+            parameters: &body,
+            parent: None,
+            retry_count: 0,
+            input_assets: json!([{"id": asset_id, "role": "audio"}]),
+        },
     )?;
     spawn_remote(
         state.clone(),
@@ -1524,12 +1615,15 @@ pub fn start_story(state: &AppState, project_id: &str, request: StoryRequest) ->
     let local_id = insert_local_task(
         &connection,
         project_id,
-        "story_generation",
-        None,
-        "根据音乐分析生成故事提案",
-        &body,
-        None,
-        0,
+        &NewTask {
+            task_type: "story_generation",
+            shot_id: None,
+            prompt: "根据音乐分析生成故事提案",
+            parameters: &body,
+            parent: None,
+            retry_count: 0,
+            input_assets: json!([{"id": analysis["id"], "role": "analysis"}]),
+        },
     )?;
     spawn_remote(
         state.clone(),
@@ -1559,12 +1653,15 @@ pub fn start_visual(
     let local_id = insert_local_task(
         &connection,
         project_id,
-        "visual_bible_generation",
-        None,
-        "生成 Visual Bible",
-        &body,
-        None,
-        0,
+        &NewTask {
+            task_type: "visual_bible_generation",
+            shot_id: None,
+            prompt: "生成 Visual Bible",
+            parameters: &body,
+            parent: None,
+            retry_count: 0,
+            input_assets: json!([{"id": story["id"], "role": "story"}]),
+        },
     )?;
     spawn_remote(
         state.clone(),
@@ -1602,12 +1699,19 @@ pub fn start_storyboard(
     let local_id = insert_local_task(
         &connection,
         project_id,
-        "storyboard_generation",
-        None,
-        "将故事节拍映射为音乐驱动分镜",
-        &body,
-        None,
-        0,
+        &NewTask {
+            task_type: "storyboard_generation",
+            shot_id: None,
+            prompt: "将故事节拍映射为音乐驱动分镜",
+            parameters: &body,
+            parent: None,
+            retry_count: 0,
+            input_assets: json!([
+                {"id": story["id"], "role": "story"},
+                {"id": bible["id"], "role": "visual_bible"},
+                {"id": analysis["id"], "role": "analysis"}
+            ]),
+        },
     )?;
     spawn_remote(
         state.clone(),
@@ -1634,6 +1738,96 @@ fn get_shot(connection: &Connection, shot_id: &str) -> CoreResult<Value> {
     Ok(serde_json::from_str(&raw)?)
 }
 
+fn validate_shot_slot(
+    connection: &Connection,
+    shot_id: &str,
+    storyboard_id: &str,
+    start: f64,
+    end: f64,
+) -> CoreResult<()> {
+    if !start.is_finite() || !end.is_finite() || start < 0.0 || end <= start {
+        return Err(CoreError::Invalid("镜头起止时间无效".into()));
+    }
+    let mut statement = connection.prepare(
+        "SELECT id,start_time,end_time FROM shots WHERE storyboard_id=?1 ORDER BY start_time,id",
+    )?;
+    let mut intervals: Vec<(String, f64, f64)> = statement
+        .query_map(params![storyboard_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if intervals.is_empty() {
+        return Err(CoreError::NotFound);
+    }
+    let total_start = intervals
+        .iter()
+        .map(|(_, start, _)| *start)
+        .fold(f64::INFINITY, f64::min);
+    let total_end = intervals
+        .iter()
+        .map(|(_, _, end)| *end)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let mut found = false;
+    for interval in &mut intervals {
+        if interval.0 == shot_id {
+            interval.1 = start;
+            interval.2 = end;
+            found = true;
+        }
+    }
+    if !found {
+        return Err(CoreError::NotFound);
+    }
+    intervals.sort_by(|left, right| {
+        left.1
+            .partial_cmp(&right.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    if (intervals[0].1 - total_start).abs() > 0.02
+        || (intervals.last().map_or(0.0, |item| item.2) - total_end).abs() > 0.02
+    {
+        return Err(CoreError::Invalid("镜头必须连续覆盖完整歌曲时长".into()));
+    }
+    for pair in intervals.windows(2) {
+        if (pair[1].1 - pair[0].2).abs() > 0.02 {
+            return Err(CoreError::Invalid(
+                "镜头时间与相邻镜头重叠或留下空档".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_shot_relations(
+    connection: &Connection,
+    project_id: &str,
+    shot: &Value,
+) -> CoreResult<()> {
+    for (key, table) in [("characters", "characters"), ("locations", "locations")] {
+        for id in shot[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            let exists: Option<i64> = connection
+                .query_row(
+                    &format!("SELECT 1 FROM {table} WHERE id=?1 AND project_id=?2"),
+                    params![id, project_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if exists.is_none() {
+                return Err(CoreError::Invalid(format!(
+                    "镜头引用了不存在的{key} ID：{id}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn generate_shot_image(
     state: &AppState,
     project_id: &str,
@@ -1646,6 +1840,9 @@ pub fn generate_shot_image(
     let connection = project_connection(state, project_id)?;
     let root = project_path(state, project_id)?;
     let shot = get_shot(&connection, shot_id)?;
+    if shot["is_locked"].as_bool().unwrap_or(false) {
+        return Err(CoreError::Locked);
+    }
     let selected_prompt = prompt
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| value_string(&shot, "image_prompt"));
@@ -1653,12 +1850,15 @@ pub fn generate_shot_image(
     let local_id = insert_local_task(
         &connection,
         project_id,
-        "image_generation",
-        Some(shot_id),
-        &selected_prompt,
-        &body,
-        None,
-        0,
+        &NewTask {
+            task_type: "image_generation",
+            shot_id: Some(shot_id),
+            prompt: &selected_prompt,
+            parameters: &body,
+            parent: None,
+            retry_count: 0,
+            input_assets: json!([]),
+        },
     )?;
     spawn_remote(
         state.clone(),
@@ -1682,8 +1882,12 @@ pub fn generate_shot_video(
     let connection = project_connection(state, project_id)?;
     let root = project_path(state, project_id)?;
     let shot = get_shot(&connection, shot_id)?;
-    let source: Option<String> = connection.query_row("SELECT a.relative_path FROM shot_assets sa JOIN assets a ON a.id=sa.asset_id WHERE sa.shot_id=?1 AND sa.role='keyframe' ORDER BY sa.is_primary DESC,sa.order_index DESC LIMIT 1", params![shot_id], |row| row.get(0)).optional()?;
-    let source = source.ok_or_else(|| CoreError::Invalid("请先为该镜头生成关键帧".into()))?;
+    if shot["is_locked"].as_bool().unwrap_or(false) {
+        return Err(CoreError::Locked);
+    }
+    let source: Option<(String, String)> = connection.query_row("SELECT a.id,a.relative_path FROM shot_assets sa JOIN assets a ON a.id=sa.asset_id WHERE sa.shot_id=?1 AND sa.role='keyframe' ORDER BY sa.is_primary DESC,sa.order_index DESC LIMIT 1", params![shot_id], |row| Ok((row.get(0)?,row.get(1)?))).optional()?;
+    let (source_asset_id, source) =
+        source.ok_or_else(|| CoreError::Invalid("请先为该镜头生成关键帧".into()))?;
     let duration = (shot["end_time"].as_f64().unwrap_or(4.0)
         - shot["start_time"].as_f64().unwrap_or(0.0))
     .clamp(1.0, 30.0);
@@ -1694,12 +1898,15 @@ pub fn generate_shot_video(
     let local_id = insert_local_task(
         &connection,
         project_id,
-        "video_generation",
-        Some(shot_id),
-        &selected_prompt,
-        &body,
-        None,
-        0,
+        &NewTask {
+            task_type: "video_generation",
+            shot_id: Some(shot_id),
+            prompt: &selected_prompt,
+            parameters: &body,
+            parent: None,
+            retry_count: 0,
+            input_assets: json!([{"id": source_asset_id, "role": "keyframe"}]),
+        },
     )?;
     spawn_remote(
         state.clone(),
@@ -1898,12 +2105,15 @@ pub fn retry_task(state: &AppState, project_id: &str, task_id: &str) -> CoreResu
     let id = insert_local_task(
         &connection,
         project_id,
-        &task_type,
-        shot.as_deref(),
-        &prompt,
-        &body,
-        Some(task_id),
-        task["retry_count"].as_i64().unwrap_or(0) + 1,
+        &NewTask {
+            task_type: &task_type,
+            shot_id: shot.as_deref(),
+            prompt: &prompt,
+            parameters: &body,
+            parent: Some(task_id),
+            retry_count: task["retry_count"].as_i64().unwrap_or(0) + 1,
+            input_assets: task["input_assets"].clone(),
+        },
     )?;
     spawn_remote(
         state.clone(),
@@ -2037,8 +2247,9 @@ pub fn restore_version(state: &AppState, project_id: &str, version_id: &str) -> 
             }
             let current: Value = serde_json::from_str(&raw)?;
             let next_version = current_version + 1;
+            let tx = connection.transaction()?;
             record_version(
-                &connection,
+                &tx,
                 project_id,
                 "story",
                 &current_id,
@@ -2051,8 +2262,9 @@ pub fn restore_version(state: &AppState, project_id: &str, version_id: &str) -> 
             restored["version"] = json!(next_version);
             restored["status"] = json!("draft");
             restored["is_locked"] = json!(false);
-            connection.execute("UPDATE stories SET version=?2,title=?3,synopsis=?4,theme=?5,story_json=?6,status='draft',is_locked=0,updated_at=?7 WHERE id=?1", params![current_id, next_version, value_string(&restored,"title"), value_string(&restored,"synopsis"), value_string(&restored,"theme"), restored.to_string(), now])?;
-            sync_story_content(&connection, project_id, &current_id, &restored)?;
+            tx.execute("UPDATE stories SET version=?2,title=?3,synopsis=?4,theme=?5,story_json=?6,status='draft',is_locked=0,updated_at=?7 WHERE id=?1", params![current_id, next_version, value_string(&restored,"title"), value_string(&restored,"synopsis"), value_string(&restored,"theme"), restored.to_string(), now])?;
+            sync_story_content(&tx, project_id, &current_id, &restored)?;
+            tx.commit()?;
             (current_id, next_version, restored)
         }
         "visual_bible" => {
@@ -2069,8 +2281,9 @@ pub fn restore_version(state: &AppState, project_id: &str, version_id: &str) -> 
             }
             let current: Value = serde_json::from_str(&raw)?;
             let next_version = current_version + 1;
+            let tx = connection.transaction()?;
             record_version(
-                &connection,
+                &tx,
                 project_id,
                 "visual_bible",
                 &current_id,
@@ -2083,7 +2296,6 @@ pub fn restore_version(state: &AppState, project_id: &str, version_id: &str) -> 
             restored["version"] = json!(next_version);
             restored["status"] = json!("draft");
             restored["is_locked"] = json!(false);
-            let tx = connection.transaction()?;
             tx.execute("UPDATE visual_bibles SET version=?2,art_style=?3,color_palette_json=?4,camera_style_json=?5,lighting_style_json=?6,global_prompt=?7,bible_json=?8,status='draft',is_locked=0,updated_at=?9 WHERE id=?1", params![current_id, next_version, restored["art_style"]["primary"].as_str().unwrap_or("cinematic"), restored["color_palette"].to_string(), value_array(restored.get("camera_rules")).to_string(), value_array(restored.get("lighting_rules")).to_string(), value_string(&restored,"global_prompt"), restored.to_string(), now])?;
             tx.execute("UPDATE characters SET reference_asset_id=NULL,status=CASE WHEN status='reference_ready' THEN 'draft' ELSE status END WHERE project_id=?1", params![project_id])?;
             tx.execute(
@@ -2159,11 +2371,11 @@ pub fn restore_version(state: &AppState, project_id: &str, version_id: &str) -> 
             (version_entity_id, next_version, restored)
         }
         "shot" => {
-            let (raw, locked): (String, bool) = connection
+            let (raw, locked, storyboard_id): (String, bool, String) = connection
                 .query_row(
-                    "SELECT shot_json,is_locked FROM shots WHERE id=?1 AND storyboard_id=(SELECT id FROM storyboards WHERE project_id=?2 ORDER BY version DESC LIMIT 1)",
+                    "SELECT shot_json,is_locked,storyboard_id FROM shots WHERE id=?1 AND storyboard_id=(SELECT id FROM storyboards WHERE project_id=?2 ORDER BY version DESC LIMIT 1)",
                     params![version_entity_id, project_id],
-                    |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0)),
+                    |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0, row.get(2)?)),
                 )
                 .optional()?
                 .ok_or(CoreError::NotFound)?;
@@ -2171,9 +2383,19 @@ pub fn restore_version(state: &AppState, project_id: &str, version_id: &str) -> 
                 return Err(CoreError::Locked);
             }
             let current: Value = serde_json::from_str(&raw)?;
+            let mut restored = snapshot;
+            restored["id"] = json!(version_entity_id);
+            restored["storyboard_id"] = json!(storyboard_id);
+            restored["status"] = json!("draft");
+            restored["is_locked"] = json!(false);
+            let start = restored["start_time"].as_f64().unwrap_or(f64::NAN);
+            let end = restored["end_time"].as_f64().unwrap_or(f64::NAN);
+            validate_shot_slot(&connection, &version_entity_id, &storyboard_id, start, end)?;
+            validate_shot_relations(&connection, project_id, &restored)?;
             let next_version: i64 = connection.query_row("SELECT COALESCE(MAX(version),0)+1 FROM project_versions WHERE project_id=?1 AND entity_type='shot' AND entity_id=?2", params![project_id, version_entity_id], |row| row.get(0))?;
+            let tx = connection.transaction()?;
             record_version(
-                &connection,
+                &tx,
                 project_id,
                 "shot",
                 &version_entity_id,
@@ -2181,12 +2403,7 @@ pub fn restore_version(state: &AppState, project_id: &str, version_id: &str) -> 
                 &current,
                 "恢复历史版本前自动保存当前镜头",
             )?;
-            let mut restored = snapshot;
-            restored["id"] = json!(version_entity_id);
-            restored["status"] = json!("draft");
-            restored["is_locked"] = json!(false);
-            let tx = connection.transaction()?;
-            tx.execute("UPDATE shots SET shot_code=?2,title=?3,description=?4,start_time=?5,end_time=?6,shot_type=?7,shot_size=?8,camera_angle=?9,camera_motion=?10,action_json=?11,emotion_json=?12,visual_prompt=?13,video_prompt=?14,generation_strategy=?15,status='draft',is_locked=0,shot_json=?16 WHERE id=?1", params![version_entity_id, value_string(&restored,"shot_code"), value_string(&restored,"title"), value_string(&restored,"description"), restored["start_time"].as_f64().unwrap_or(0.0), restored["end_time"].as_f64().unwrap_or(0.0), value_string(&restored,"shot_type"), value_string(&restored,"shot_size"), value_string(&restored,"camera_angle"), value_string(&restored,"camera_motion"), json!(value_string(&restored,"action")).to_string(), json!(value_string(&restored,"emotion")).to_string(), value_string(&restored,"image_prompt"), value_string(&restored,"video_prompt"), value_string(&restored,"generation_strategy"), restored.to_string()])?;
+            update_shot_row(&tx, &restored)?;
             tx.execute(
                 "DELETE FROM shot_characters WHERE shot_id=?1",
                 params![version_entity_id],
@@ -2231,8 +2448,9 @@ pub fn restore_version(state: &AppState, project_id: &str, version_id: &str) -> 
                 .ok_or(CoreError::NotFound)?;
             let current: Value = serde_json::from_str(&raw)?;
             let next_version = current_version + 1;
+            let tx = connection.transaction()?;
             record_version(
-                &connection,
+                &tx,
                 project_id,
                 "timeline",
                 &current_id,
@@ -2252,8 +2470,9 @@ pub fn restore_version(state: &AppState, project_id: &str, version_id: &str) -> 
                 .flat_map(|track| track["clips"].as_array().into_iter().flatten())
                 .filter_map(|clip| clip["end_time"].as_f64())
                 .fold(0.0_f64, f64::max);
-            connection.execute("UPDATE timelines SET version=?2,name=?3,duration=?4,fps=?5,width=?6,height=?7,timeline_json=?8,status='draft',updated_at=?9 WHERE id=?1", params![current_id, next_version, value_string(&restored,"name"), duration, restored["fps"].as_f64().unwrap_or(24.0), restored["width"].as_i64().unwrap_or(1920), restored["height"].as_i64().unwrap_or(1080), restored.to_string(), now])?;
-            persist_timeline_children(&mut connection, &current_id, &restored)?;
+            tx.execute("UPDATE timelines SET version=?2,name=?3,duration=?4,fps=?5,width=?6,height=?7,timeline_json=?8,status='draft',updated_at=?9 WHERE id=?1", params![current_id, next_version, value_string(&restored,"name"), duration, restored["fps"].as_f64().unwrap_or(24.0), restored["width"].as_i64().unwrap_or(1920), restored["height"].as_i64().unwrap_or(1080), restored.to_string(), now])?;
+            persist_timeline_children(&tx, &current_id, &restored)?;
+            tx.commit()?;
             (current_id, next_version, restored)
         }
         _ => return Err(CoreError::Invalid("该历史版本类型暂不支持恢复".into())),
@@ -2289,11 +2508,10 @@ fn merge_patch(
     let source = patch
         .as_object()
         .ok_or_else(|| CoreError::Invalid("修改内容必须是对象".into()))?;
-    let unlocked = current
+    let unlocked = !current
         .get("is_locked")
         .and_then(Value::as_bool)
-        .unwrap_or(false)
-        == false;
+        .unwrap_or(false);
     if !unlocked && source.keys().any(|key| key != "is_locked") {
         return Err(CoreError::Locked);
     }
@@ -2325,7 +2543,11 @@ fn string_items(value: Option<&Value>, field: &str) -> CoreResult<Vec<String>> {
         .collect()
 }
 
-fn validate_story_content(story: &Value) -> CoreResult<()> {
+fn validate_story_content(
+    connection: &Connection,
+    project_id: &str,
+    story: &Value,
+) -> CoreResult<()> {
     for field in ["title", "logline", "synopsis", "theme"] {
         if value_string(story, field).trim().is_empty() {
             return Err(CoreError::Invalid(format!("故事字段 {field} 不能为空")));
@@ -2378,6 +2600,44 @@ fn validate_story_content(story: &Value) -> CoreResult<()> {
             }
         }
         previous_end = Some((end, index));
+    }
+    let mappings = story["music_mapping"]
+        .as_array()
+        .ok_or_else(|| CoreError::Invalid("music_mapping 必须是数组".into()))?;
+    let analysis_sections: Option<HashSet<String>> = connection
+        .query_row(
+            "SELECT analysis_json FROM audio_analyses WHERE project_id=?1 ORDER BY created_at DESC LIMIT 1",
+            params![project_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .map(|raw| serde_json::from_str::<Value>(&raw))
+        .transpose()?
+        .map(|analysis| {
+            analysis["sections"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|section| value_string(section, "id"))
+                .collect()
+        });
+    for mapping in mappings {
+        let section_id = value_string(mapping, "section_id");
+        let event_id = value_string(mapping, "story_event_id");
+        let intensity = mapping["intensity"].as_f64().unwrap_or(f64::NAN);
+        if section_id.is_empty()
+            || event_id.is_empty()
+            || !event_ids.contains(&event_id)
+            || !intensity.is_finite()
+            || !(0.0..=1.0).contains(&intensity)
+            || analysis_sections
+                .as_ref()
+                .is_some_and(|sections| !sections.contains(&section_id))
+        {
+            return Err(CoreError::Invalid(
+                "音乐映射必须引用有效的歌曲段落、故事事件和 0 到 1 的强度".into(),
+            ));
+        }
     }
     string_items(story.get("conflicts"), "conflicts")?;
     string_items(story.get("turning_points"), "turning_points")?;
@@ -2584,7 +2844,7 @@ pub fn update_story(
     } else {
         story["status"].as_str().unwrap_or("draft")
     };
-    validate_story_content(&story)?;
+    validate_story_content(&connection, project_id, &story)?;
     let tx = connection.transaction()?;
     tx.execute("UPDATE stories SET version=?2,title=?3,synopsis=?4,theme=?5,story_json=?6,status=?7,is_locked=?8,updated_at=?9 WHERE id=?1", params![story_id,new_version,value_string(&story,"title"),value_string(&story,"synopsis"),value_string(&story,"theme"),story.to_string(),status,locked as i64,utc_now()])?;
     sync_story_content(&tx, project_id, story_id, &story)?;
@@ -2718,12 +2978,12 @@ pub fn update_shot(
     patch: Value,
     summary: &str,
 ) -> CoreResult<Value> {
-    let connection = project_connection(state, project_id)?;
-    let raw: String = connection
+    let mut connection = project_connection(state, project_id)?;
+    let (raw, storyboard_id): (String, String) = connection
         .query_row(
-            "SELECT shot_json FROM shots WHERE id=?1",
+            "SELECT shot_json,storyboard_id FROM shots WHERE id=?1",
             params![shot_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?
         .ok_or(CoreError::NotFound)?;
@@ -2753,15 +3013,24 @@ pub fn update_shot(
         ],
         "shot",
     )?;
-    if shot["end_time"].as_f64().unwrap_or(0.0) <= shot["start_time"].as_f64().unwrap_or(0.0) {
-        return Err(CoreError::Invalid("镜头结束时间必须晚于开始时间".into()));
+    if !shot["characters"].is_array() || !shot["locations"].is_array() {
+        return Err(CoreError::Invalid(
+            "镜头 characters 和 locations 必须是数组".into(),
+        ));
     }
+    let start = shot["start_time"].as_f64().unwrap_or(f64::NAN);
+    let end = shot["end_time"].as_f64().unwrap_or(f64::NAN);
+    validate_shot_slot(&connection, shot_id, &storyboard_id, start, end)?;
+    validate_shot_relations(&connection, project_id, &shot)?;
     let locked = shot
         .get("is_locked")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    connection.execute("UPDATE shots SET title=?2,description=?3,start_time=?4,end_time=?5,shot_size=?6,camera_angle=?7,camera_motion=?8,visual_prompt=?9,video_prompt=?10,shot_json=?11,is_locked=?12,status=CASE WHEN ?12=1 THEN 'approved' ELSE 'edited' END WHERE id=?1", params![shot_id,value_string(&shot,"title"),value_string(&shot,"description"),shot["start_time"].as_f64().unwrap_or(0.0),shot["end_time"].as_f64().unwrap_or(0.0),value_string(&shot,"shot_size"),value_string(&shot,"camera_angle"),value_string(&shot,"camera_motion"),value_string(&shot,"image_prompt"),value_string(&shot,"video_prompt"),shot.to_string(),locked as i64])?;
-    connection.execute(
+    shot["status"] = json!(if locked { "approved" } else { "edited" });
+    shot["is_locked"] = json!(locked);
+    let tx = connection.transaction()?;
+    update_shot_row(&tx, &shot)?;
+    tx.execute(
         "DELETE FROM shot_characters WHERE shot_id=?1",
         params![shot_id],
     )?;
@@ -2771,12 +3040,12 @@ pub fn update_shot(
         .flatten()
         .filter_map(Value::as_str)
     {
-        connection.execute(
+        tx.execute(
             "INSERT OR IGNORE INTO shot_characters(shot_id,character_id) VALUES(?1,?2)",
             params![shot_id, character],
         )?;
     }
-    connection.execute(
+    tx.execute(
         "DELETE FROM shot_locations WHERE shot_id=?1",
         params![shot_id],
     )?;
@@ -2786,18 +3055,18 @@ pub fn update_shot(
         .flatten()
         .filter_map(Value::as_str)
     {
-        connection.execute(
+        tx.execute(
             "INSERT OR IGNORE INTO shot_locations(shot_id,location_id) VALUES(?1,?2)",
             params![shot_id, location],
         )?;
     }
-    let history_version: i64 = connection.query_row(
+    let history_version: i64 = tx.query_row(
         "SELECT COALESCE(MAX(version),0)+1 FROM project_versions WHERE project_id=?1 AND entity_type='shot' AND entity_id=?2",
         params![project_id, shot_id],
         |row| row.get(0),
     )?;
     record_version(
-        &connection,
+        &tx,
         project_id,
         "shot",
         shot_id,
@@ -2805,6 +3074,16 @@ pub fn update_shot(
         &serde_json::from_str(&raw)?,
         summary,
     )?;
+    let now = utc_now();
+    tx.execute(
+        "UPDATE timelines SET status='draft',updated_at=?2 WHERE project_id=?1 AND id=(SELECT id FROM timelines WHERE project_id=?1 ORDER BY version DESC LIMIT 1)",
+        params![project_id, now],
+    )?;
+    tx.execute(
+        "UPDATE projects SET updated_at=?2 WHERE id=?1",
+        params![project_id, now],
+    )?;
+    tx.commit()?;
     Ok(shot)
 }
 
@@ -2881,11 +3160,12 @@ fn insert_shot_row(connection: &Connection, storyboard_id: &str, shot: &Value) -
     Ok(())
 }
 
-fn mark_timeline_stale(connection: &Connection, project_id: &str) {
-    let _ = connection.execute(
-        "UPDATE timelines SET status='draft' WHERE project_id=?1 AND id=(SELECT id FROM timelines WHERE project_id=?1 ORDER BY version DESC LIMIT 1)",
-        params![project_id],
-    );
+fn mark_timeline_stale(connection: &Connection, project_id: &str) -> CoreResult<()> {
+    connection.execute(
+        "UPDATE timelines SET status='draft',updated_at=?2 WHERE project_id=?1 AND id=(SELECT id FROM timelines WHERE project_id=?1 ORDER BY version DESC LIMIT 1)",
+        params![project_id, utc_now()],
+    )?;
+    Ok(())
 }
 
 pub fn reorder_shot(
@@ -2952,8 +3232,8 @@ pub fn reorder_shot(
         "UPDATE projects SET updated_at=?2 WHERE id=?1",
         params![project_id, utc_now()],
     )?;
+    mark_timeline_stale(&tx, project_id)?;
     tx.commit()?;
-    mark_timeline_stale(&connection, project_id);
     Ok(Value::Array(shots))
 }
 
@@ -3024,8 +3304,8 @@ pub fn duplicate_shot(state: &AppState, project_id: &str, shot_id: &str) -> Core
         "UPDATE projects SET updated_at=?2 WHERE id=?1",
         params![project_id, utc_now()],
     )?;
+    mark_timeline_stale(&tx, project_id)?;
     tx.commit()?;
-    mark_timeline_stale(&connection, project_id);
     Ok(Value::Array(board_shots(&connection, &storyboard_id)?))
 }
 
@@ -3075,8 +3355,8 @@ pub fn delete_shot(state: &AppState, project_id: &str, shot_id: &str) -> CoreRes
         "UPDATE projects SET updated_at=?2 WHERE id=?1",
         params![project_id, utc_now()],
     )?;
+    mark_timeline_stale(&tx, project_id)?;
     tx.commit()?;
-    mark_timeline_stale(&connection, project_id);
     Ok(Value::Array(board_shots(&connection, &storyboard_id)?))
 }
 
@@ -3132,12 +3412,11 @@ pub fn approve_storyboard(
 }
 
 fn persist_timeline_children(
-    connection: &mut Connection,
+    connection: &Connection,
     timeline_id: &str,
     timeline: &Value,
 ) -> CoreResult<()> {
-    let tx = connection.transaction()?;
-    tx.execute(
+    connection.execute(
         "DELETE FROM timeline_tracks WHERE timeline_id=?1",
         params![timeline_id],
     )?;
@@ -3152,12 +3431,11 @@ fn persist_timeline_children(
         } else {
             value_string(track, "id")
         };
-        tx.execute("INSERT INTO timeline_tracks(id,timeline_id,name,track_type,order_index,muted,locked) VALUES(?1,?2,?3,?4,?5,?6,?7)", params![track_id,timeline_id,value_string(track,"name"),value_string(track,"track_type"),track_index as i64,track["muted"].as_bool().unwrap_or(false) as i64,track["locked"].as_bool().unwrap_or(false) as i64])?;
+        connection.execute("INSERT INTO timeline_tracks(id,timeline_id,name,track_type,order_index,muted,locked) VALUES(?1,?2,?3,?4,?5,?6,?7)", params![track_id,timeline_id,value_string(track,"name"),value_string(track,"track_type"),track_index as i64,track["muted"].as_bool().unwrap_or(false) as i64,track["locked"].as_bool().unwrap_or(false) as i64])?;
         for (clip_index, clip) in track["clips"].as_array().into_iter().flatten().enumerate() {
-            tx.execute("INSERT INTO timeline_clips(id,track_id,asset_id,shot_id,start_time,end_time,source_start,source_end,effects_json,transition_json,order_index,is_locked) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)", params![value_string(clip,"id"),track_id,clip.get("asset_id").and_then(Value::as_str),clip.get("shot_id").and_then(Value::as_str),clip["start_time"].as_f64().unwrap_or(0.0),clip["end_time"].as_f64().unwrap_or(0.0),clip["source_start"].as_f64().unwrap_or(0.0),clip["source_end"].as_f64().unwrap_or(clip["end_time"].as_f64().unwrap_or(0.0)-clip["start_time"].as_f64().unwrap_or(0.0)),clip.get("effects").cloned().unwrap_or_else(||json!({})).to_string(),clip.get("transition").cloned().unwrap_or_else(||json!({})).to_string(),clip_index as i64,clip["locked"].as_bool().unwrap_or(false) as i64])?;
+            connection.execute("INSERT INTO timeline_clips(id,track_id,asset_id,shot_id,start_time,end_time,source_start,source_end,effects_json,transition_json,order_index,is_locked) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)", params![value_string(clip,"id"),track_id,clip.get("asset_id").and_then(Value::as_str),clip.get("shot_id").and_then(Value::as_str),clip["start_time"].as_f64().unwrap_or(0.0),clip["end_time"].as_f64().unwrap_or(0.0),clip["source_start"].as_f64().unwrap_or(0.0),clip["source_end"].as_f64().unwrap_or(clip["end_time"].as_f64().unwrap_or(0.0)-clip["start_time"].as_f64().unwrap_or(0.0)),clip.get("effects").cloned().unwrap_or_else(||json!({})).to_string(),clip.get("transition").cloned().unwrap_or_else(||json!({})).to_string(),clip_index as i64,clip["locked"].as_bool().unwrap_or(false) as i64])?;
         }
     }
-    tx.commit()?;
     Ok(())
 }
 
@@ -3241,17 +3519,27 @@ pub(crate) fn render_subtitle_payload(timeline: &Value) -> Vec<Value> {
 }
 
 pub fn build_timeline(state: &AppState, project_id: &str) -> CoreResult<Value> {
-    let connection = project_connection(state, project_id)?;
+    let mut connection = project_connection(state, project_id)?;
     let settings = read_project(&connection, project_id)?.settings;
-    let analysis = connection.query_row("SELECT analysis_json FROM audio_analyses WHERE project_id=?1 ORDER BY created_at DESC LIMIT 1", params![project_id], |row| row.get::<_,String>(0)).optional()?.and_then(|raw|serde_json::from_str::<Value>(&raw).ok());
+    let analysis = connection
+        .query_row(
+            "SELECT analysis_json FROM audio_analyses WHERE project_id=?1 ORDER BY created_at DESC LIMIT 1",
+            params![project_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .map(|raw| serde_json::from_str::<Value>(&raw))
+        .transpose()?;
     let audio: Option<String> = connection.query_row("SELECT a.relative_path FROM assets a JOIN audio_sources s ON s.asset_id=a.id WHERE a.project_id=?1 ORDER BY a.created_at DESC LIMIT 1", params![project_id], |row| row.get(0)).optional()?;
     let audio = audio.ok_or_else(|| CoreError::Invalid("项目缺少音频素材".into()))?;
     let mut statement = connection.prepare("SELECT s.shot_json FROM shots s WHERE s.storyboard_id=(SELECT id FROM storyboards WHERE project_id=?1 ORDER BY version DESC LIMIT 1) ORDER BY s.order_index,s.shot_code")?;
-    let shots: Vec<Value> = statement
+    let shot_rows = statement
         .query_map(params![project_id], |row| row.get::<_, String>(0))?
-        .filter_map(Result::ok)
-        .filter_map(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .collect();
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let shots = shot_rows
+        .into_iter()
+        .map(|raw| serde_json::from_str::<Value>(&raw).map_err(CoreError::from))
+        .collect::<CoreResult<Vec<_>>>()?;
     if shots.is_empty() {
         return Err(CoreError::Invalid("分镜为空，无法自动剪辑".into()));
     }
@@ -3288,34 +3576,322 @@ pub fn build_timeline(state: &AppState, project_id: &str) -> CoreResult<Value> {
             None => (None, None, "color"),
         };
         let text: String = value_string(shot, "action").chars().take(28).collect();
-        video_clips.push(json!({"id":Uuid::new_v4().to_string(),"track_id":video_track_id,"asset_id":asset_id,"shot_id":shot_id,"kind":kind,"relative_path":relative,"start_time":start,"end_time":end,"source_start":0.0,"source_end":end-start,"text":text,"effects":{},"transition":{"type":"soft_cut","duration":0.2},"locked":false}));
+        let shot_locked = shot["is_locked"].as_bool().unwrap_or(false);
+        video_clips.push(json!({"id":Uuid::new_v4().to_string(),"track_id":video_track_id,"asset_id":asset_id,"shot_id":shot_id,"kind":kind,"relative_path":relative,"start_time":start,"end_time":end,"source_start":0.0,"source_end":end-start,"text":text,"effects":{},"transition":{"type":"soft_cut","duration":0.2},"locked":shot_locked}));
     }
     drop(statement);
     let subtitle_clips = lyric_subtitle_clips(analysis.as_ref(), duration, &subtitle_track_id);
     let timeline = json!({"id":timeline_id,"project_id":project_id,"version":version,"name":"音乐驱动自动剪辑","duration":duration,"fps":settings["fps"].as_f64().unwrap_or(24.0),"width":settings["width"].as_u64().unwrap_or(1920),"height":settings["height"].as_u64().unwrap_or(1080),"status":"draft","tracks":[{"id":video_track_id,"name":"画面 V1","track_type":"video","muted":false,"locked":false,"clips":video_clips},{"id":subtitle_track_id,"name":"歌词字幕 S1","track_type":"subtitle","muted":false,"locked":false,"clips":subtitle_clips},{"id":audio_track_id,"name":"原曲 A1","track_type":"audio","muted":false,"locked":false,"clips":[{"id":Uuid::new_v4().to_string(),"track_id":audio_track_id,"kind":"audio","relative_path":audio,"start_time":0.0,"end_time":duration,"source_start":0.0,"source_end":duration,"locked":true}]}]});
-    connection.execute("INSERT INTO timelines(id,project_id,version,name,duration,fps,width,height,timeline_json,status,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'draft',?10,?10)", params![timeline_id,project_id,version,value_string(&timeline,"name"),duration,timeline["fps"].as_f64().unwrap_or(24.0),timeline["width"].as_i64().unwrap_or(1920),timeline["height"].as_i64().unwrap_or(1080),timeline.to_string(),utc_now()])?;
-    let mut connection = connection;
-    persist_timeline_children(&mut connection, &timeline_id, &timeline)?;
-    connection.execute(
+    let now = utc_now();
+    let tx = connection.transaction()?;
+    tx.execute("INSERT INTO timelines(id,project_id,version,name,duration,fps,width,height,timeline_json,status,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'draft',?10,?10)", params![timeline_id,project_id,version,value_string(&timeline,"name"),duration,timeline["fps"].as_f64().unwrap_or(24.0),timeline["width"].as_i64().unwrap_or(1920),timeline["height"].as_i64().unwrap_or(1080),timeline.to_string(),now])?;
+    persist_timeline_children(&tx, &timeline_id, &timeline)?;
+    tx.execute(
         "UPDATE projects SET current_stage='edit',updated_at=?2 WHERE id=?1",
-        params![project_id, utc_now()],
+        params![project_id, now],
     )?;
+    tx.commit()?;
     Ok(timeline)
 }
 
 pub fn get_timeline(state: &AppState, project_id: &str) -> CoreResult<Value> {
     let connection = project_connection(state, project_id)?;
-    Ok(latest_json(
+    latest_json(
         &connection,
         "SELECT timeline_json FROM timelines WHERE project_id=?1 ORDER BY version DESC LIMIT 1",
         project_id,
-    )?)
+    )
+}
+
+fn clip_lock_signature(clip: &Value, track_type: &str) -> Value {
+    let start = clip["start_time"].as_f64().unwrap_or(0.0);
+    let end = clip["end_time"].as_f64().unwrap_or(0.0);
+    let source_start = clip["source_start"].as_f64().unwrap_or(0.0);
+    let source_end = clip["source_end"]
+        .as_f64()
+        .unwrap_or(end - start + source_start);
+    let kind = clip["kind"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .unwrap_or(match track_type {
+            "audio" => "audio",
+            "subtitle" => "subtitle",
+            _ => "color",
+        });
+    json!({
+        "id": value_string(clip, "id"),
+        "track_id": value_string(clip, "track_id"),
+        "asset_id": clip.get("asset_id").and_then(Value::as_str),
+        "shot_id": clip.get("shot_id").and_then(Value::as_str),
+        "kind": kind,
+        "relative_path": clip.get("relative_path").and_then(Value::as_str),
+        "text": value_string(clip, "text"),
+        "start_time": start,
+        "end_time": end,
+        "source_start": if track_type == "subtitle" { None } else { Some(source_start) },
+        "source_end": if track_type == "subtitle" { None } else { Some(source_end) },
+        "locked": clip["locked"].as_bool().unwrap_or(false),
+        "enabled": clip.get("enabled").and_then(Value::as_bool).unwrap_or(true)
+    })
+}
+
+fn track_lock_signature(track: &Value) -> Value {
+    let track_type = value_string(track, "track_type");
+    json!({
+        "id": value_string(track, "id"),
+        "name": value_string(track, "name"),
+        "track_type": track_type,
+        "muted": track["muted"].as_bool().unwrap_or(false),
+        "locked": track["locked"].as_bool().unwrap_or(false),
+        "clips": track["clips"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|clip| clip_lock_signature(clip, &track_type))
+            .collect::<Vec<_>>()
+    })
+}
+
+fn validate_timeline_save(
+    connection: &Connection,
+    root: &Path,
+    project_id: &str,
+    old: &Value,
+    timeline: &mut Value,
+) -> CoreResult<f64> {
+    let duration = old["duration"]
+        .as_f64()
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .ok_or_else(|| CoreError::Storage("原时间轴时长无效".into()))?;
+    if !timeline.is_object() {
+        return Err(CoreError::Invalid("时间轴必须是对象".into()));
+    }
+    timeline["project_id"] = json!(project_id);
+    timeline["duration"] = json!(duration);
+    for key in ["fps", "width", "height"] {
+        timeline[key] = old.get(key).cloned().unwrap_or(Value::Null);
+    }
+    if value_string(timeline, "name").trim().is_empty() {
+        timeline["name"] = old["name"].clone();
+    }
+    let canonical_root = root.canonicalize()?;
+    let mut locked_shots = HashSet::new();
+    {
+        let mut statement = connection.prepare("SELECT id FROM shots WHERE is_locked=1")?;
+        for id in statement.query_map([], |row| row.get::<_, String>(0))? {
+            locked_shots.insert(id?);
+        }
+    }
+    let mut track_ids = HashSet::new();
+    let mut clip_ids = HashSet::new();
+    let mut clip_signatures = BTreeMap::new();
+
+    let tracks = timeline
+        .get_mut("tracks")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| CoreError::Invalid("tracks 必须是数组".into()))?;
+    if tracks.is_empty() {
+        return Err(CoreError::Invalid("时间轴至少需要一条轨道".into()));
+    }
+    for track in tracks.iter_mut() {
+        if !track.is_object() {
+            return Err(CoreError::Invalid("轨道结构无效".into()));
+        }
+        let track_id = value_string(track, "id");
+        let track_type = value_string(track, "track_type");
+        if track_id.is_empty()
+            || !matches!(track_type.as_str(), "video" | "audio" | "subtitle")
+            || !track_ids.insert(track_id.clone())
+        {
+            return Err(CoreError::Invalid("轨道 ID 或类型无效".into()));
+        }
+        if value_string(track, "name").trim().is_empty() {
+            return Err(CoreError::Invalid("轨道名称不能为空".into()));
+        }
+        track["muted"] = json!(track["muted"].as_bool().unwrap_or(false));
+        track["locked"] = json!(track["locked"].as_bool().unwrap_or(false));
+        let clips = track
+            .get_mut("clips")
+            .and_then(Value::as_array_mut)
+            .ok_or_else(|| CoreError::Invalid("轨道 clips 必须是数组".into()))?;
+        let mut intervals = Vec::with_capacity(clips.len());
+        for clip in clips.iter_mut() {
+            if !clip.is_object() {
+                return Err(CoreError::Invalid("时间轴片段结构无效".into()));
+            }
+            let clip_id = value_string(clip, "id");
+            if clip_id.is_empty()
+                || !clip_ids.insert(clip_id.clone())
+                || value_string(clip, "track_id") != track_id
+            {
+                return Err(CoreError::Invalid("片段 ID 无效、重复或轨道不匹配".into()));
+            }
+            let start = clip["start_time"].as_f64().unwrap_or(f64::NAN);
+            let end = clip["end_time"].as_f64().unwrap_or(f64::NAN);
+            if !start.is_finite()
+                || !end.is_finite()
+                || start < 0.0
+                || end <= start
+                || end > duration + 0.02
+            {
+                return Err(CoreError::Invalid(format!(
+                    "片段 {clip_id} 的时间超出歌曲范围"
+                )));
+            }
+            let default_kind = match track_type.as_str() {
+                "audio" => "audio",
+                "subtitle" => "subtitle",
+                _ => "color",
+            };
+            let kind = clip["kind"]
+                .as_str()
+                .filter(|value| !value.is_empty())
+                .unwrap_or(default_kind)
+                .to_string();
+            clip["kind"] = json!(kind);
+            let compatible = match track_type.as_str() {
+                "video" => matches!(kind.as_str(), "video" | "image" | "color"),
+                "audio" => kind == "audio",
+                "subtitle" => kind == "subtitle",
+                _ => false,
+            };
+            if !compatible {
+                return Err(CoreError::Invalid(format!(
+                    "片段 {clip_id} 的类型与轨道不兼容"
+                )));
+            }
+            if track_type != "subtitle" {
+                let source_start = clip["source_start"].as_f64().unwrap_or(0.0);
+                let source_end = clip["source_end"]
+                    .as_f64()
+                    .unwrap_or(source_start + end - start);
+                if !source_start.is_finite()
+                    || !source_end.is_finite()
+                    || source_start < 0.0
+                    || source_end <= source_start
+                    || ((source_end - source_start) - (end - start)).abs() > 0.05
+                {
+                    return Err(CoreError::Invalid(format!(
+                        "片段 {clip_id} 的素材源时间与时间轴时长不一致"
+                    )));
+                }
+                clip["source_start"] = json!(source_start);
+                clip["source_end"] = json!(source_end);
+                intervals.push((start, end));
+            }
+            clip["locked"] = json!(clip["locked"].as_bool().unwrap_or(false));
+            if let Some(asset_id) = clip
+                .get("asset_id")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+            {
+                let exists: Option<i64> = connection
+                    .query_row(
+                        "SELECT 1 FROM assets WHERE id=?1 AND project_id=?2",
+                        params![asset_id, project_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if exists.is_none() {
+                    return Err(CoreError::Invalid(format!(
+                        "片段 {clip_id} 引用了不存在的资产"
+                    )));
+                }
+            }
+            if let Some(shot_id) = clip
+                .get("shot_id")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+            {
+                let exists: Option<i64> = connection
+                    .query_row("SELECT 1 FROM shots WHERE id=?1", params![shot_id], |row| {
+                        row.get(0)
+                    })
+                    .optional()?;
+                if exists.is_none() {
+                    return Err(CoreError::Invalid(format!(
+                        "片段 {clip_id} 引用了不存在的镜头，请重新编排时间轴"
+                    )));
+                }
+            }
+            if let Some(relative) = clip
+                .get("relative_path")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+            {
+                let relative_path = Path::new(relative);
+                if relative_path.is_absolute()
+                    || relative_path
+                        .components()
+                        .any(|part| matches!(part, std::path::Component::ParentDir))
+                {
+                    return Err(CoreError::Invalid(format!("片段 {clip_id} 的素材路径无效")));
+                }
+                let resolved = root
+                    .join(relative_path)
+                    .canonicalize()
+                    .map_err(|_| CoreError::Invalid(format!("片段 {clip_id} 的素材不存在")))?;
+                if !resolved.is_file() || !resolved.starts_with(&canonical_root) {
+                    return Err(CoreError::Invalid(format!(
+                        "片段 {clip_id} 的素材越过项目目录"
+                    )));
+                }
+            }
+            clip_signatures.insert(clip_id, clip_lock_signature(clip, &track_type));
+        }
+        if track_type != "subtitle" {
+            intervals.sort_by(|left, right| {
+                left.0
+                    .partial_cmp(&right.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            for pair in intervals.windows(2) {
+                if pair[1].0 < pair[0].1 - 0.02 {
+                    return Err(CoreError::Invalid("同一轨道中的片段不能重叠".into()));
+                }
+            }
+        }
+    }
+
+    let tracks = timeline["tracks"]
+        .as_array()
+        .ok_or_else(|| CoreError::Invalid("tracks 必须是数组".into()))?;
+    for old_track in old["tracks"].as_array().into_iter().flatten() {
+        let old_track_id = value_string(old_track, "id");
+        if old_track["locked"].as_bool().unwrap_or(false) {
+            let new_track = tracks
+                .iter()
+                .find(|track| value_string(track, "id") == old_track_id)
+                .ok_or(CoreError::Locked)?;
+            if track_lock_signature(old_track) != track_lock_signature(new_track) {
+                return Err(CoreError::Locked);
+            }
+        }
+        let old_track_type = value_string(old_track, "track_type");
+        for old_clip in old_track["clips"].as_array().into_iter().flatten() {
+            let shot_locked = old_clip
+                .get("shot_id")
+                .and_then(Value::as_str)
+                .is_some_and(|shot_id| locked_shots.contains(shot_id));
+            if !old_clip["locked"].as_bool().unwrap_or(false) && !shot_locked {
+                continue;
+            }
+            let clip_id = value_string(old_clip, "id");
+            let new_signature = clip_signatures.get(&clip_id).ok_or(CoreError::Locked)?;
+            if clip_lock_signature(old_clip, &old_track_type) != *new_signature {
+                return Err(CoreError::Locked);
+            }
+        }
+    }
+    Ok(duration)
 }
 
 pub fn save_timeline(state: &AppState, project_id: &str, mut timeline: Value) -> CoreResult<Value> {
     let mut connection = project_connection(state, project_id)?;
+    let root = project_path(state, project_id)?;
     let id = value_string(&timeline, "id");
-    let (current_version, raw): (i64, String) = connection
+    let tx = connection.transaction()?;
+    let (current_version, raw): (i64, String) = tx
         .query_row(
             "SELECT version,timeline_json FROM timelines WHERE id=?1 AND project_id=?2",
             params![id, project_id],
@@ -3324,21 +3900,28 @@ pub fn save_timeline(state: &AppState, project_id: &str, mut timeline: Value) ->
         .optional()?
         .ok_or(CoreError::NotFound)?;
     let old: Value = serde_json::from_str(&raw)?;
+    let duration = validate_timeline_save(&tx, &root, project_id, &old, &mut timeline)?;
     let next_version = current_version + 1;
     timeline["version"] = json!(next_version);
     timeline["status"] = json!("draft");
-    let clips = &timeline["tracks"];
-    let duration = clips
-        .as_array()
-        .into_iter()
-        .flatten()
-        .flat_map(|track| track["clips"].as_array().into_iter().flatten())
-        .filter_map(|clip| clip["end_time"].as_f64())
-        .fold(0.0_f64, f64::max);
-    connection.execute("UPDATE timelines SET version=?2,duration=?3,timeline_json=?4,status='draft',updated_at=?5 WHERE id=?1", params![id,next_version,duration,timeline.to_string(),utc_now()])?;
-    persist_timeline_children(&mut connection, &id, &timeline)?;
+    let now = utc_now();
+    tx.execute(
+        "UPDATE timelines SET version=?2,name=?3,duration=?4,fps=?5,width=?6,height=?7,timeline_json=?8,status='draft',updated_at=?9 WHERE id=?1",
+        params![
+            id,
+            next_version,
+            value_string(&timeline, "name"),
+            duration,
+            timeline["fps"].as_f64().unwrap_or(24.0),
+            timeline["width"].as_i64().unwrap_or(1920),
+            timeline["height"].as_i64().unwrap_or(1080),
+            timeline.to_string(),
+            now
+        ],
+    )?;
+    persist_timeline_children(&tx, &id, &timeline)?;
     record_version(
-        &connection,
+        &tx,
         project_id,
         "timeline",
         &id,
@@ -3346,6 +3929,7 @@ pub fn save_timeline(state: &AppState, project_id: &str, mut timeline: Value) ->
         &old,
         "手动调整时间轴",
     )?;
+    tx.commit()?;
     Ok(timeline)
 }
 
@@ -3427,12 +4011,15 @@ pub fn create_export(
     let local_id = insert_local_task(
         &connection,
         project_id,
-        "final_render",
-        None,
-        "渲染最终 MV",
-        &body,
-        None,
-        0,
+        &NewTask {
+            task_type: "final_render",
+            shot_id: None,
+            prompt: "渲染最终 MV",
+            parameters: &body,
+            parent: None,
+            retry_count: 0,
+            input_assets: json!([{"id": timeline["id"], "role": "timeline"}]),
+        },
     )?;
     spawn_remote(
         state.clone(),
@@ -3447,44 +4034,164 @@ pub fn create_export(
     Ok(json!({"task_id":local_id,"status":"queued"}))
 }
 
-fn archive_directory(zip: &mut ZipWriter<File>, root: &Path, directory: &Path) -> CoreResult<()> {
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
+struct BackupEntry {
+    source: PathBuf,
+    relative: String,
+    size: u64,
+    checksum: String,
+}
+
+fn collect_backup_files(
+    root: &Path,
+    directory: &Path,
+    entries: &mut Vec<BackupEntry>,
+    for_backup: bool,
+) -> CoreResult<()> {
+    let mut children = fs::read_dir(directory)?.collect::<Result<Vec<_>, _>>()?;
+    children.sort_by_key(|entry| entry.path());
+    for entry in children {
         let path = entry.path();
-        if path.is_dir() {
-            archive_directory(zip, root, &path)?;
-        } else if path.is_file() {
-            let relative = path
-                .strip_prefix(root)
-                .map_err(|error| CoreError::File(error.to_string()))?
-                .to_string_lossy()
-                .replace('\\', "/");
-            if relative.ends_with("-wal") || relative.ends_with("-shm") {
-                continue;
-            }
-            zip.start_file(
-                relative,
-                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
-            )?;
-            let mut source = File::open(&path)?;
-            copy(&mut source, zip)?;
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.file_type().is_symlink() {
+            return Err(CoreError::File(format!(
+                "项目包含符号链接，无法安全备份：{}",
+                path.to_string_lossy()
+            )));
         }
+        if metadata.is_dir() {
+            collect_backup_files(root, &path, entries, for_backup)?;
+            continue;
+        }
+        if !metadata.is_file() {
+            continue;
+        }
+        let relative = path
+            .strip_prefix(root)
+            .map_err(|error| CoreError::File(error.to_string()))?
+            .to_string_lossy()
+            .replace('\\', "/");
+        if for_backup
+            && (relative == "database/project.db"
+                || relative == "manifest.json"
+                || relative.ends_with("-wal")
+                || relative.ends_with("-shm"))
+        {
+            continue;
+        }
+        entries.push(BackupEntry {
+            source: path,
+            relative,
+            size: metadata.len(),
+            checksum: String::new(),
+        });
     }
     Ok(())
 }
 
 pub fn backup_project(state: &AppState, project_id: &str) -> CoreResult<Value> {
     let root = project_path(state, project_id)?;
-    fs::create_dir_all(root.join("backups"))?;
     let backup_dir = state.data_root.join("backups");
+    let mut entries = Vec::new();
+    collect_backup_files(&root, &root, &mut entries, true)?;
     fs::create_dir_all(&backup_dir)?;
-    let timestamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
-    let output = backup_dir.join(format!("{project_id}-{timestamp}.melodystory"));
-    let mut zip = ZipWriter::new(File::create(&output)?);
-    archive_directory(&mut zip, &root, &root)?;
-    zip.finish()
-        .map_err(|error| CoreError::File(error.to_string()))?;
+
+    let unique = Uuid::new_v4().simple().to_string();
+    let snapshot = backup_dir.join(format!(".snapshot-{unique}.db"));
+    let snapshot_result = (|| -> CoreResult<i64> {
+        let connection = open_project_database(&root.join("database/project.db"))?;
+        connection.execute(
+            "VACUUM INTO ?1",
+            params![snapshot.to_string_lossy().to_string()],
+        )?;
+        let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        Ok(version)
+    })();
+    let schema_version = match snapshot_result {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = fs::remove_file(&snapshot);
+            return Err(error);
+        }
+    };
+
+    for entry in &mut entries {
+        entry.checksum = sha256_file(&entry.source)?;
+    }
+    let snapshot_size = fs::metadata(&snapshot)?.len();
+    let snapshot_checksum = sha256_file(&snapshot)?;
+    let files = entries
+        .iter()
+        .map(|entry| {
+            json!({
+                "path": entry.relative,
+                "size": entry.size,
+                "sha256": entry.checksum
+            })
+        })
+        .chain(std::iter::once(json!({
+            "path": "database/project.db",
+            "size": snapshot_size,
+            "sha256": snapshot_checksum
+        })))
+        .collect::<Vec<_>>();
+    let manifest = json!({
+        "format": "MelodyStoryBackup",
+        "version": 1,
+        "projectId": project_id,
+        "databaseSchemaVersion": schema_version,
+        "createdAt": utc_now(),
+        "files": files
+    });
+
+    let timestamp = chrono::Utc::now()
+        .format("%Y%m%dT%H%M%S%.3fZ")
+        .to_string()
+        .replace('.', "");
+    let output = backup_dir.join(format!(
+        "{project_id}-{timestamp}-{}.melodystory",
+        &unique[..8]
+    ));
+    let temporary = backup_dir.join(format!(".backup-{unique}.tmp"));
+    let build = (|| -> CoreResult<()> {
+        let file = File::create(&temporary)?;
+        let mut zip = ZipWriter::new(file);
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zip.start_file("manifest.json", options)?;
+        zip.write_all(serde_json::to_vec_pretty(&manifest)?.as_slice())?;
+        zip.start_file("database/project.db", options)?;
+        let mut database_snapshot = File::open(&snapshot)?;
+        copy(&mut database_snapshot, &mut zip)?;
+        for entry in &entries {
+            zip.start_file(entry.relative.as_str(), options)?;
+            let mut source = File::open(&entry.source)?;
+            copy(&mut source, &mut zip)?;
+        }
+        let finished = zip
+            .finish()
+            .map_err(|error| CoreError::File(error.to_string()))?;
+        finished.sync_all()?;
+        fs::rename(&temporary, &output)?;
+        Ok(())
+    })();
+    let _ = fs::remove_file(&snapshot);
+    if let Err(error) = build {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
     Ok(json!({"backup_path":output.to_string_lossy(),"file_size":fs::metadata(&output)?.len()}))
+}
+
+fn safe_manifest_path(value: &str) -> CoreResult<PathBuf> {
+    let path = Path::new(value);
+    if value.is_empty()
+        || path.is_absolute()
+        || path
+            .components()
+            .any(|part| !matches!(part, std::path::Component::Normal(_)))
+    {
+        return Err(CoreError::File("备份清单包含不安全的路径".into()));
+    }
+    Ok(path.to_path_buf())
 }
 
 pub fn restore_project(state: &AppState, backup_path: &str) -> CoreResult<Value> {
@@ -3492,57 +4199,129 @@ pub fn restore_project(state: &AppState, backup_path: &str) -> CoreResult<Value>
         .registry_lock
         .lock()
         .map_err(|_| CoreError::Storage("项目注册表锁失败".into()))?;
-    let mut archive = ZipArchive::new(File::open(backup_path)?)
-        .map_err(|error| CoreError::File(error.to_string()))?;
     let id = state
         .data_root
         .join("projects")
         .join(Uuid::new_v4().to_string());
     fs::create_dir_all(&id)?;
-    for index in 0..archive.len() {
-        let mut entry = archive
-            .by_index(index)
+    let restore = (|| -> CoreResult<(String, String)> {
+        let mut archive = ZipArchive::new(File::open(backup_path)?)
             .map_err(|error| CoreError::File(error.to_string()))?;
-        let relative = entry
-            .enclosed_name()
-            .ok_or_else(|| CoreError::File("备份包含不安全的相对路径".into()))?
-            .to_path_buf();
-        let destination = id.join(&relative);
-        if entry.is_dir() {
-            fs::create_dir_all(&destination)?;
-        } else {
-            if let Some(parent) = destination.parent() {
-                fs::create_dir_all(parent)?;
+        let mut extracted = HashSet::new();
+        for index in 0..archive.len() {
+            let mut entry = archive
+                .by_index(index)
+                .map_err(|error| CoreError::File(error.to_string()))?;
+            let relative = entry
+                .enclosed_name()
+                .ok_or_else(|| CoreError::File("备份包含不安全的相对路径".into()))?
+                .to_path_buf();
+            let key = relative.to_string_lossy().replace('\\', "/");
+            if !extracted.insert(key.clone()) {
+                return Err(CoreError::File(format!("备份包含重复条目：{key}")));
             }
-            let mut output = File::create(destination)?;
-            copy(&mut entry, &mut output)?;
+            let destination = id.join(&relative);
+            if entry.is_dir() {
+                fs::create_dir_all(&destination)?;
+            } else {
+                if let Some(parent) = destination.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut output = File::create(destination)?;
+                copy(&mut entry, &mut output)?;
+            }
+        }
+
+        let manifest: Value = serde_json::from_str(
+            &fs::read_to_string(id.join("manifest.json"))
+                .map_err(|_| CoreError::File("备份缺少 manifest.json".into()))?,
+        )?;
+        let project_id = value_string(&manifest, "projectId");
+        if value_string(&manifest, "format") != "MelodyStoryBackup"
+            || manifest["version"].as_i64() != Some(1)
+            || project_id.is_empty()
+        {
+            return Err(CoreError::File("备份清单格式或版本无效".into()));
+        }
+        let manifest_version = manifest["databaseSchemaVersion"].as_i64().unwrap_or(0);
+        let mut expected = BTreeMap::new();
+        for file in manifest["files"]
+            .as_array()
+            .ok_or_else(|| CoreError::File("备份清单缺少 files".into()))?
+        {
+            let path = value_string(file, "path");
+            let relative = safe_manifest_path(&path)?;
+            let size = file["size"]
+                .as_u64()
+                .ok_or_else(|| CoreError::File("备份清单文件大小无效".into()))?;
+            let checksum = value_string(file, "sha256");
+            if checksum.len() != 64
+                || !checksum
+                    .chars()
+                    .all(|character| character.is_ascii_hexdigit())
+                || expected
+                    .insert(path.clone(), (relative, size, checksum))
+                    .is_some()
+            {
+                return Err(CoreError::File("备份清单包含无效或重复的文件记录".into()));
+            }
+        }
+        let mut actual = Vec::new();
+        collect_backup_files(&id, &id, &mut actual, false)?;
+        let actual = actual
+            .into_iter()
+            .filter(|entry| entry.relative != "manifest.json")
+            .collect::<Vec<_>>();
+        if actual.len() != expected.len()
+            || actual
+                .iter()
+                .any(|entry| !expected.contains_key(&entry.relative))
+        {
+            return Err(CoreError::File("备份包含清单之外的文件".into()));
+        }
+        for entry in actual {
+            let (_, size, checksum) = expected
+                .get(&entry.relative)
+                .ok_or_else(|| CoreError::File("备份文件不在清单中".into()))?;
+            if entry.size != *size || sha256_file(&entry.source)? != *checksum {
+                return Err(CoreError::File(format!(
+                    "备份文件完整性校验失败：{}",
+                    entry.relative
+                )));
+            }
+        }
+
+        let project_manifest: Value =
+            serde_json::from_str(&fs::read_to_string(id.join("project.json"))?)?;
+        if value_string(&project_manifest, "id") != project_id {
+            return Err(CoreError::File("project.json 与备份清单不一致".into()));
+        }
+        let database = id.join("database/project.db");
+        let connection = open_project_database(&database)?;
+        let migrated_version: i64 =
+            connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if manifest_version != migrated_version {
+            return Err(CoreError::File("备份数据库版本与清单不一致".into()));
+        }
+        read_project(&connection, &project_id)
+            .map_err(|_| CoreError::File("项目数据库与清单不一致".into()))?;
+        let mut registry = super::project::read_registry(state)?;
+        if registry.contains_key(&project_id) {
+            return Err(CoreError::Invalid(
+                "该项目已存在；请先归档原项目再恢复备份".into(),
+            ));
+        }
+        registry.insert(project_id.clone(), id.to_string_lossy().to_string());
+        super::project::write_registry(state, &registry)?;
+        Ok((project_id, id.to_string_lossy().to_string()))
+    })();
+    match restore {
+        Ok((project_id, restored_to)) => {
+            Ok(json!({"project_id":project_id,"restored_to":restored_to}))
+        }
+        Err(error) => {
+            let _ = fs::remove_dir_all(&id);
+            Err(error)
         }
     }
-    let manifest: Value = serde_json::from_str(&fs::read_to_string(id.join("project.json"))?)?;
-    let project_id = value_string(&manifest, "id");
-    let database = id.join("database/project.db");
-    if project_id.is_empty() || !database.is_file() {
-        return Err(CoreError::File(
-            "备份缺少有效的 project.json 或项目数据库".into(),
-        ));
-    }
-    let connection = open_project_database(&database)?;
-    read_project(&connection, &project_id)
-        .map_err(|_| CoreError::File("项目数据库与清单不一致".into()))?;
-    let mut registry = serde_json::from_str::<BTreeMap<String, String>>(
-        &fs::read_to_string(state.data_root.join("registry.json")).unwrap_or_else(|_| "{}".into()),
-    )
-    .unwrap_or_default();
-    if registry.contains_key(&project_id) {
-        let _ = fs::remove_dir_all(&id);
-        return Err(CoreError::Invalid(
-            "该项目已存在；请先归档原项目再恢复备份".into(),
-        ));
-    }
-    registry.insert(project_id.clone(), id.to_string_lossy().to_string());
-    fs::write(
-        state.data_root.join("registry.json"),
-        serde_json::to_vec_pretty(&registry)?,
-    )?;
-    Ok(json!({"project_id":project_id,"restored_to":id.to_string_lossy()}))
 }

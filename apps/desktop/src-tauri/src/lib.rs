@@ -6,6 +6,8 @@ mod error;
 mod models;
 mod services;
 
+use tauri::Manager;
+
 fn data_root() -> std::path::PathBuf {
     if let Ok(explicit) = std::env::var("MELODYSTORY_DATA_DIR") {
         return explicit.into();
@@ -18,7 +20,7 @@ fn data_root() -> std::path::PathBuf {
 pub fn run() {
     let state = services::initialize(data_root());
     let recovery_state = state.clone();
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(state)
         .setup(move |_app| {
@@ -81,8 +83,19 @@ pub fn run() {
             commands::system_resources,
             commands::service_status
         ])
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         .expect("failed to start MelodyStory AI");
+    app.run(|handle, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            let state = handle.state::<services::AppState>();
+            if let Ok(mut guard) = state.service_process.lock() {
+                if let Some(child) = guard.as_mut() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            };
+        }
+    });
 }
 
 #[cfg(test)]
@@ -90,7 +103,7 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
-    use crate::models::{ProjectCreateInput, ProjectSettings};
+    use crate::models::{ProjectCreateInput, ProjectSettings, ProjectUpdateInput};
     use crate::services::workflow;
 
     fn test_state(root: &std::path::Path) -> services::AppState {
@@ -161,22 +174,108 @@ mod tests {
             .unwrap_or_default()
             .contains("旧站台"));
 
+        // Keep a live connection open while backing up so the latest committed
+        // change is still represented by WAL frames at snapshot time.
+        let live_connection =
+            services::project_connection(&reopened, &created.id).expect("live project connection");
+        live_connection
+            .execute(
+                "UPDATE projects SET name='WAL 最新状态' WHERE id=?1",
+                rusqlite::params![created.id],
+            )
+            .expect("write through WAL");
         let backup = workflow::backup_project(&reopened, &created.id).expect("backup");
         let backup_path = backup["backup_path"]
             .as_str()
             .expect("backup path")
             .to_string();
         assert!(std::path::Path::new(&backup_path).is_file());
+        {
+            let mut archive =
+                zip::ZipArchive::new(std::fs::File::open(&backup_path).expect("open backup"))
+                    .expect("zip backup");
+            let mut manifest_text = String::new();
+            let mut manifest_entry = archive.by_name("manifest.json").expect("backup manifest");
+            std::io::Read::read_to_string(&mut manifest_entry, &mut manifest_text)
+                .expect("read manifest");
+            let manifest: serde_json::Value =
+                serde_json::from_str(&manifest_text).expect("manifest json");
+            assert_eq!(manifest["format"], "MelodyStoryBackup");
+            assert_eq!(manifest["databaseSchemaVersion"], 2);
+            assert!(manifest["files"]
+                .as_array()
+                .expect("manifest files")
+                .iter()
+                .any(|entry| entry["path"] == "database/project.db"));
+        }
+        drop(live_connection);
         services::delete_project(&reopened, &created.id).expect("archive project");
         let restored = workflow::restore_project(&reopened, &backup_path).expect("restore backup");
         assert_eq!(restored["project_id"], created.id);
         let restored_detail =
             workflow::get_project_detail(&reopened, &created.id).expect("open restored project");
-        assert_eq!(restored_detail["project"]["name"], "回声车站");
+        assert_eq!(restored_detail["project"]["name"], "WAL 最新状态");
         assert!(restored_detail["lyrics_text"]
             .as_str()
             .unwrap_or_default()
             .contains("旧站台"));
+    }
+
+    #[test]
+    fn restore_rejects_backup_payload_that_does_not_match_its_manifest() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let state = test_state(directory.path());
+        let project = services::create_project(
+            &state,
+            ProjectCreateInput {
+                name: "完整性".into(),
+                description: None,
+                project_path: None,
+                settings: ProjectSettings::default(),
+            },
+        )
+        .expect("create project");
+        let backup = workflow::backup_project(&state, &project.id).expect("backup");
+        let backup_path =
+            std::path::PathBuf::from(backup["backup_path"].as_str().expect("backup path"));
+        let mut archive =
+            zip::ZipArchive::new(std::fs::File::open(&backup_path).expect("open backup"))
+                .expect("zip backup");
+        let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index).expect("zip entry");
+            let name = entry.name().expect("zip entry name").to_string();
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut bytes).expect("read entry");
+            entries.push((name, bytes));
+        }
+        for (name, bytes) in &mut entries {
+            if name == "manifest.json" {
+                let mut manifest: serde_json::Value =
+                    serde_json::from_slice(bytes).expect("manifest");
+                let project_json = manifest["files"]
+                    .as_array_mut()
+                    .expect("files")
+                    .iter_mut()
+                    .find(|entry| entry["path"] == "project.json")
+                    .expect("project.json entry");
+                project_json["sha256"] = serde_json::json!("0".repeat(64));
+                *bytes = serde_json::to_vec(&manifest).expect("tampered manifest");
+            }
+        }
+        let tampered = directory.path().join("tampered.melodystory");
+        let mut zip =
+            zip::ZipWriter::new(std::fs::File::create(&tampered).expect("tampered archive"));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, bytes) in entries {
+            zip.start_file(name, options).expect("write entry");
+            std::io::Write::write_all(&mut zip, &bytes).expect("write bytes");
+        }
+        zip.finish().expect("finish tampered archive");
+        let error = workflow::restore_project(&state, &tampered.to_string_lossy())
+            .expect_err("tampered backup must fail");
+        assert!(error.to_string().contains("完整性校验失败"));
     }
 
     #[test]
@@ -757,9 +856,8 @@ mod tests {
         assert!(names.contains(&imported["relative_path"].as_str().unwrap().to_string()));
         assert!(names.contains(&location["relative_path"].as_str().unwrap().to_string()));
 
-        let mut connection =
-            crate::database::open_project_database(&root.join("database/project.db"))
-                .expect("database for regeneration");
+        let connection = crate::database::open_project_database(&root.join("database/project.db"))
+            .expect("database for regeneration");
         let regenerated = serde_json::json!({
             "id": "bible-ref-2", "story_id": "story-ref", "version": 1,
             "art_style": {"primary": "cinematic"}, "color_palette": [], "camera_rules": [], "lighting_rules": [], "global_prompt": "",
@@ -767,7 +865,7 @@ mod tests {
             "location_bibles": [{"id": "location-1", "name": "旧站"}]
         });
         workflow::apply_visual_bible(
-            &mut connection,
+            &connection,
             &project.id,
             &regenerated,
             "2027-01-01T00:00:00.000Z",
@@ -916,6 +1014,8 @@ mod tests {
         });
         let connection = services::project_connection(&state, &project.id).expect("connection");
         connection.execute("INSERT INTO storyboards(id,project_id,version,title,status,settings_json,storyboard_json,is_locked,created_at,updated_at) VALUES('board-r',?1,1,'分镜','draft','{}','{}',0,?2,?2)", rusqlite::params![project.id, stamp]).expect("insert storyboard");
+        connection.execute("INSERT INTO characters(id,project_id,name,character_json) VALUES('character-1',?1,'角色','{}')", rusqlite::params![project.id]).expect("insert character");
+        connection.execute("INSERT INTO locations(id,project_id,name,location_json) VALUES('location-1',?1,'场景','{}')", rusqlite::params![project.id]).expect("insert location");
         connection.execute("INSERT INTO shots(id,storyboard_id,shot_code,title,description,start_time,end_time,shot_type,shot_size,camera_angle,camera_motion,action_json,emotion_json,visual_prompt,video_prompt,generation_strategy,order_index,status,is_locked,shot_json) VALUES('shot-r','board-r','S001','第一镜','',0,2,'narrative','wide','eye_level','locked','{}','{}','','','image_to_video',0,'draft',0,?1)", rusqlite::params![shot.to_string()]).expect("insert shot");
         connection.execute("INSERT INTO timelines(id,project_id,version,name,duration,fps,width,height,timeline_json,status,created_at,updated_at) VALUES('timeline-r',?1,1,'旧时间轴',2,24,1920,1080,?2,'draft',?3,?3)", rusqlite::params![project.id, old_timeline.to_string(), stamp]).expect("insert timeline");
         drop(connection);
@@ -1017,6 +1117,8 @@ mod tests {
         let stamp = "2026-12-31T00:00:00.000Z";
         let connection = services::project_connection(&state, &project.id).expect("connection");
         connection.execute("INSERT INTO storyboards(id,project_id,version,title,status,settings_json,storyboard_json,is_locked,created_at,updated_at) VALUES('board-edit',?1,1,'可编辑分镜','draft','{}','{}',0,?2,?2)", rusqlite::params![project.id, stamp]).expect("insert storyboard");
+        connection.execute("INSERT INTO characters(id,project_id,name,character_json) VALUES('character-1',?1,'角色','{}')", rusqlite::params![project.id]).expect("insert character");
+        connection.execute("INSERT INTO locations(id,project_id,name,location_json) VALUES('location-1',?1,'场景','{}')", rusqlite::params![project.id]).expect("insert location");
         for (index, id, start, end, locked) in [
             (0, "shot-a", 0.0, 2.0, 0),
             (1, "shot-b", 2.0, 4.0, 0),
@@ -1228,5 +1330,285 @@ mod tests {
         )
         .expect_err("unrelated shot is rejected");
         assert!(unrelated.to_string().contains("不在本次影响范围内"));
+    }
+
+    #[test]
+    fn remote_error_codes_and_project_validation_are_preserved() {
+        let response: crate::error::ApiResponse<serde_json::Value> = crate::error::respond(
+            Err(crate::error::CoreError::Remote {
+                code: "MODEL_TIMEOUT".into(),
+                message: "模型超时".into(),
+            }),
+            "request-1".into(),
+        );
+        assert_eq!(response.error.expect("error").code, "MODEL_TIMEOUT");
+
+        let directory = tempfile::tempdir().expect("temp directory");
+        let state = test_state(directory.path());
+        let project = services::create_project(
+            &state,
+            ProjectCreateInput {
+                name: "设置校验".into(),
+                description: None,
+                project_path: None,
+                settings: ProjectSettings::default(),
+            },
+        )
+        .expect("create project");
+        let invalid = services::update_project(
+            &state,
+            &project.id,
+            ProjectUpdateInput {
+                settings: Some(ProjectSettings {
+                    fps: 0,
+                    ..ProjectSettings::default()
+                }),
+                ..ProjectUpdateInput::default()
+            },
+        )
+        .expect_err("invalid settings are rejected");
+        assert!(matches!(invalid, crate::error::CoreError::Invalid(_)));
+        std::fs::write(directory.path().join("registry.json"), "{broken")
+            .expect("corrupt registry");
+        let error = services::list_projects(&state).expect_err("corrupt registry is visible");
+        assert!(matches!(error, crate::error::CoreError::Storage(_)));
+    }
+
+    #[test]
+    fn task_result_and_completion_status_are_atomic_and_idempotent() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let state = test_state(directory.path());
+        let project = services::create_project(
+            &state,
+            ProjectCreateInput {
+                name: "任务幂等".into(),
+                description: None,
+                project_path: None,
+                settings: ProjectSettings::default(),
+            },
+        )
+        .expect("create project");
+        let root = services::project_path(&state, &project.id).expect("root");
+        std::fs::write(
+            root.join("assets/generated/images/task.png"),
+            b"fake-png-content",
+        )
+        .expect("write generated asset");
+        let connection = services::project_connection(&state, &project.id).expect("connection");
+        connection
+            .execute(
+                "INSERT INTO generation_tasks(id,project_id,task_type,status,prompt,created_at) VALUES('task-ok',?1,'image_generation','running','原提示词',?2)",
+                rusqlite::params![project.id, "2026-01-01T00:00:00Z"],
+            )
+            .expect("insert running task");
+        connection
+            .execute(
+                "INSERT INTO generation_tasks(id,project_id,task_type,status,prompt,created_at) VALUES('task-bad',?1,'image_generation','running','原提示词',?2)",
+                rusqlite::params![project.id, "2026-01-01T00:00:00Z"],
+            )
+            .expect("insert failing task");
+        drop(connection);
+        let result = serde_json::json!({"id":"asset-task-ok","asset_type":"image","relative_path":"assets/generated/images/task.png","mime_type":"image/png","width":640,"height":360});
+        workflow::apply_task_result(
+            &project.id,
+            "task-ok",
+            &root,
+            "image_generation",
+            &result,
+            None,
+        )
+        .expect("apply result and status");
+        workflow::apply_task_result(
+            &project.id,
+            "task-ok",
+            &root,
+            "image_generation",
+            &result,
+            None,
+        )
+        .expect("completed task is idempotent");
+        let missing = workflow::apply_task_result(
+            &project.id,
+            "task-bad",
+            &root,
+            "image_generation",
+            &serde_json::json!({"id":"missing","relative_path":"assets/generated/images/missing.png"}),
+            None,
+        )
+        .expect_err("missing output rolls back");
+        assert!(matches!(missing, crate::error::CoreError::File(_)));
+        let connection = services::project_connection(&state, &project.id).expect("reconnect");
+        let asset_count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM assets WHERE id='asset-task-ok'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("asset count");
+        assert_eq!(asset_count, 1);
+        let (status, logs, prompt): (String, i64, String) = connection
+            .query_row(
+                "SELECT g.status,(SELECT COUNT(*) FROM task_logs l WHERE l.task_id='task-ok' AND l.message='任务完成，结果已写入项目'),g.prompt FROM generation_tasks g WHERE g.id='task-ok'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("task state");
+        assert_eq!(status, "completed");
+        assert_eq!(logs, 1);
+        assert_eq!(prompt, "原提示词");
+        let failed_status: String = connection
+            .query_row(
+                "SELECT status FROM generation_tasks WHERE id='task-bad'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("failed task still running");
+        assert_eq!(failed_status, "running");
+    }
+
+    #[test]
+    fn locked_shot_protection_and_timeline_validation_are_enforced_in_the_core() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let state = test_state(directory.path());
+        let project = services::create_project(
+            &state,
+            ProjectCreateInput {
+                name: "锁定与时间轴".into(),
+                description: None,
+                project_path: None,
+                settings: ProjectSettings::default(),
+            },
+        )
+        .expect("create project");
+        let input_audio = directory.path().join("input.wav");
+        std::fs::write(&input_audio, b"fake-audio").expect("write input");
+        workflow::import_audio(&state, &project.id, &input_audio.to_string_lossy())
+            .expect("import audio");
+        let analysis_task = workflow::start_analysis(&state, &project.id, None, None, None, None)
+            .expect("queue analysis");
+        let stored_task = workflow::get_task(
+            &state,
+            &project.id,
+            analysis_task["task_id"].as_str().expect("task id"),
+        )
+        .expect("stored task");
+        assert_eq!(stored_task["model_id"], "melodystory-signal-v1");
+        assert_eq!(stored_task["prompt"], "分析歌曲结构、节拍、歌词与情绪");
+        assert_eq!(stored_task["input_assets"][0]["role"], "audio");
+        let stamp = "2026-01-01T00:00:00Z";
+        let connection = services::project_connection(&state, &project.id).expect("connection");
+        connection
+            .execute("INSERT INTO storyboards(id,project_id,version,title,status,settings_json,storyboard_json,is_locked,created_at,updated_at) VALUES('board-lock',?1,1,'锁定测试','draft','{}','{}',0,?2,?2)", rusqlite::params![project.id, stamp])
+            .expect("board");
+        connection
+            .execute("INSERT INTO characters(id,project_id,name,character_json) VALUES('char-lock',?1,'角色','{}')", rusqlite::params![project.id])
+            .expect("character");
+        connection
+            .execute("INSERT INTO locations(id,project_id,name,location_json) VALUES('loc-lock',?1,'场景','{}')", rusqlite::params![project.id])
+            .expect("location");
+        for (id, code, start, end, locked) in [
+            ("shot-free", "S001", 0.0, 2.0, 0),
+            ("shot-locked", "S002", 2.0, 4.0, 1),
+        ] {
+            let shot = serde_json::json!({
+                "id":id,"storyboard_id":"board-lock","shot_code":code,"title":code,"description":"","story_event_id":"event-1",
+                "start_time":start,"end_time":end,"shot_type":"narrative","shot_size":"wide","camera_angle":"eye_level","camera_motion":"locked",
+                "characters":["char-lock"],"locations":["loc-lock"],"action":"动作","emotion":"平静","visual_description":"","image_prompt":"p","video_prompt":"v",
+                "generation_strategy":"image_to_video","continuity_constraints":[],"order_index":if locked==1 {1} else {0},"status":if locked==1 {"approved"} else {"draft"},"is_locked":locked==1
+            });
+            connection
+                .execute("INSERT INTO shots(id,storyboard_id,shot_code,title,start_time,end_time,action_json,emotion_json,order_index,status,is_locked,shot_json) VALUES(?1,'board-lock',?2,?2,?3,?4,'{}','{}',?5,?6,?7,?8)", rusqlite::params![id, code, start, end, if locked==1 {1} else {0}, if locked==1 {"approved"} else {"draft"}, locked, shot.to_string()])
+                .expect("shot");
+        }
+        drop(connection);
+        let locked_error = workflow::generate_shot_image(
+            &state,
+            &project.id,
+            "shot-locked",
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect_err("locked shot cannot generate");
+        assert!(matches!(locked_error, crate::error::CoreError::Locked));
+
+        let timeline = workflow::build_timeline(&state, &project.id).expect("auto timeline");
+        let locked_clip = timeline["tracks"][0]["clips"]
+            .as_array()
+            .expect("clips")
+            .iter()
+            .find(|clip| clip["shot_id"] == "shot-locked")
+            .expect("locked clip");
+        assert_eq!(locked_clip["locked"], true);
+        let mut tampered = timeline.clone();
+        let clip = tampered["tracks"][0]["clips"]
+            .as_array_mut()
+            .expect("clips")
+            .iter_mut()
+            .find(|clip| clip["shot_id"] == "shot-locked")
+            .expect("locked clip");
+        clip["end_time"] = serde_json::json!(3.0);
+        clip["source_end"] = serde_json::json!(1.0);
+        assert!(matches!(
+            workflow::save_timeline(&state, &project.id, tampered),
+            Err(crate::error::CoreError::Locked)
+        ));
+
+        let mut overlapping = timeline;
+        let free_clip = overlapping["tracks"][0]["clips"]
+            .as_array_mut()
+            .expect("clips")
+            .iter_mut()
+            .find(|clip| clip["shot_id"] == "shot-free")
+            .expect("free clip");
+        free_clip["end_time"] = serde_json::json!(2.5);
+        free_clip["source_end"] = serde_json::json!(2.5);
+        let overlap =
+            workflow::save_timeline(&state, &project.id, overlapping).expect_err("overlap");
+        assert!(overlap.to_string().contains("不能重叠"));
+    }
+
+    #[test]
+    fn restoring_a_single_shot_cannot_create_overlap_or_gaps() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let state = test_state(directory.path());
+        let project = services::create_project(
+            &state,
+            ProjectCreateInput {
+                name: "恢复连续覆盖".into(),
+                description: None,
+                project_path: None,
+                settings: ProjectSettings::default(),
+            },
+        )
+        .expect("create project");
+        let stamp = "2026-01-01T00:00:00Z";
+        let first = serde_json::json!({
+            "id":"shot-1","storyboard_id":"board-1","shot_code":"S001","title":"第一镜","start_time":0.0,"end_time":2.0,
+            "characters":[],"locations":[],"order_index":0,"status":"draft","is_locked":false
+        });
+        let connection = services::project_connection(&state, &project.id).expect("connection");
+        connection.execute("INSERT INTO storyboards(id,project_id,version,title,status,settings_json,storyboard_json,is_locked,created_at,updated_at) VALUES('board-1',?1,1,'恢复连续性','draft','{}','{}',0,?2,?2)", rusqlite::params![project.id, stamp]).expect("board");
+        for (id, code, start, end, order) in [
+            ("shot-1", "S001", 0.0, 2.0, 0),
+            ("shot-2", "S002", 2.0, 4.0, 1),
+        ] {
+            let shot = serde_json::json!({"id":id,"storyboard_id":"board-1","shot_code":code,"title":code,"start_time":start,"end_time":end,"characters":[],"locations":[],"order_index":order,"status":"draft","is_locked":false});
+            connection.execute("INSERT INTO shots(id,storyboard_id,shot_code,title,start_time,end_time,order_index,status,is_locked,shot_json) VALUES(?1,'board-1',?2,?2,?3,?4,?5,'draft',0,?6)", rusqlite::params![id, code, start, end, order, shot.to_string()]).expect("shot");
+        }
+        let mut overlapping_snapshot = first.clone();
+        overlapping_snapshot["end_time"] = serde_json::json!(3.0);
+        connection.execute("INSERT INTO project_versions(id,project_id,entity_type,entity_id,version,snapshot_json,change_summary,created_at) VALUES('bad-shot-version',?1,'shot','shot-1',1,?2,'旧镜头','2026-01-01T00:00:00Z')", rusqlite::params![project.id, overlapping_snapshot.to_string()]).expect("version");
+        drop(connection);
+        let error = workflow::restore_version(&state, &project.id, "bad-shot-version")
+            .expect_err("overlap is rejected");
+        assert!(matches!(error, crate::error::CoreError::Invalid(_)));
+        let detail = workflow::get_project_detail(&state, &project.id).expect("detail");
+        assert_eq!(detail["shots"][0]["end_time"], 2.0);
+        let first = detail["shots"]
+            .as_array()
+            .and_then(|shots| shots.iter().find(|shot| shot["id"] == "shot-1"));
+        assert!(first.is_some());
     }
 }

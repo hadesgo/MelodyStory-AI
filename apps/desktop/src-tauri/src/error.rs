@@ -23,7 +23,7 @@ pub enum CoreError {
 }
 
 impl CoreError {
-    pub fn code(&self) -> &'static str {
+    pub fn code(&self) -> &str {
         match self {
             Self::ProjectNotFound => "PROJECT_NOT_FOUND",
             Self::NotFound => "FILE_NOT_FOUND",
@@ -31,7 +31,8 @@ impl CoreError {
             Self::Invalid(_) => "INVALID_REQUEST",
             Self::File(_) => "FILE_INVALID",
             Self::Storage(_) => "STORAGE_ERROR",
-            Self::ServiceUnavailable(_) | Self::Remote { .. } => "SERVICE_UNAVAILABLE",
+            Self::ServiceUnavailable(_) => "SERVICE_UNAVAILABLE",
+            Self::Remote { code, .. } => code,
         }
     }
 }
@@ -46,7 +47,7 @@ pub struct ApiError {
 impl From<CoreError> for ApiError {
     fn from(value: CoreError) -> Self {
         Self {
-            code: value.code().into(),
+            code: value.code().to_string(),
             message: value.to_string(),
             details: serde_json::json!({}),
         }

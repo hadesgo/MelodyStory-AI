@@ -95,8 +95,8 @@ Node 26（固定为 26.15.1，见 .nvmrc）/ npm 11；Python 3.13 / uv；Rust st
 
 ## 数据库迁移
 
-- schema 入口是 apps/desktop/src-tauri/src/database/schema.rs，当前 PRAGMA user_version = 1。
-- 已发布迁移 SQL 不应重写。新结构增加下一版本迁移：version < 2 时在事务中执行 DDL，再设置 user_version = 2。
+- schema 入口是 apps/desktop/src-tauri/src/database/schema.rs，当前 PRAGMA user_version = 2。
+- 已发布迁移 SQL 不应重写。新结构增加下一版本迁移：version < 3 时在事务中执行 DDL，再设置 user_version = 3。
 - 为旧预览数据兼容时保留幂等 ADD COLUMN 检查；不要把新列硬编码进旧 v1 再依赖运行时检查掩盖版本语义。
 - 修改结构后同步 DATA_MODEL.md、Rust SQL、备份恢复测试与 README。
 - 连接启用外键、WAL、busy_timeout。结果落库用事务。不要跨 await 持有 rusqlite::Connection，它也不是 Send。

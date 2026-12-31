@@ -43,6 +43,14 @@ def test_plain_lyrics_receive_deterministic_timing():
     assert lines[-1].end_time == 30
 
 
+def test_lrc_timestamps_after_audio_end_are_ignored():
+    from app.media import parse_lyrics
+
+    lines = parse_lyrics("[00:01.00]inside\n[00:20.00]outside", 10, [])
+    assert [(line.text, line.start_time, line.end_time) for line in lines] == [("inside", 1.0, 10.0)]
+    assert parse_lyrics("[00:20.00]outside", 10, []) == []
+
+
 def test_srt_lyrics_keep_explicit_timing_bom_crlf_and_multiline_text():
     from app.media import parse_lyrics
     from app.schemas import SongSection
