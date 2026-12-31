@@ -97,7 +97,7 @@ export const api = {
   timeline: {
     async build(projectId: string): Promise<Timeline> { return timelineSchema.parse(await desktopInvoke("timeline_auto_build", { project_id: projectId })); },
     async get(projectId: string): Promise<Timeline> { return timelineSchema.parse(await desktopInvoke("timeline_get", { project_id: projectId })); },
-    async suggest(projectId: string): Promise<TimelineSuggestionResult> { return timelineSuggestionResultSchema.parse(await desktopInvoke("timeline_suggest", { project_id: projectId })); },
+    async suggest(projectId: string, timeline?: Timeline): Promise<TimelineSuggestionResult> { return timelineSuggestionResultSchema.parse(await desktopInvoke("timeline_suggest", { project_id: projectId, timeline: timeline ?? null })); },
     async save(projectId: string, timeline: Timeline): Promise<Timeline> { return timelineSchema.parse(await desktopInvoke("timeline_save", { project_id: projectId, timeline })); },
   },
   impact: {

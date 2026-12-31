@@ -300,7 +300,7 @@ export async function mockInvoke<T>(command: string, rawArgs: Record<string, unk
   const ok = (data: unknown) => success(data as T);
   try {
     switch (command) {
-      case "service_status": return ok({ status: "healthy", health: { version: "0.4.0" }, managed: false });
+      case "service_status": return ok({ status: "healthy", health: { version: "0.5.0" }, managed: false });
       case "project_list": return ok(Object.values(state.projects).map((item) => item.project).sort((a, b) => b.updated_at.localeCompare(a.updated_at)));
       case "project_open": if (!detail) return failure("PROJECT_NOT_FOUND", "项目不存在"); return ok(clone(detail));
       case "project_create": {
@@ -428,10 +428,10 @@ export async function mockInvoke<T>(command: string, rawArgs: Record<string, unk
       case "shot_image_generate": { const shot = detail?.shots.find((item) => item.id === args.shot_id); if (!detail || !shot) return failure("FILE_NOT_FOUND", "镜头不存在"); if (shot.is_locked) return failure("TASK_CONFLICT", "镜头已锁定，请先解锁"); const modelId = String(args.model_id ?? "local-procedural-v1"); const external = state.models[modelId]; if (external?.registered) return failure("MODEL_UNAVAILABLE", "浏览器演示模式不会调用外部生成模型；请在桌面版 ComfyUI 适配器中执行"); return ok(queueMockImage(state, detail, shot, String(args.prompt ?? ""), Number(args.width ?? 1280), Number(args.height ?? 720), Number(args.seed ?? 42), String(args.negative_prompt ?? ""), modelId)); }
       case "shot_video_generate": { const shot = detail?.shots.find((item) => item.id === args.shot_id); if (!detail || !shot) return failure("FILE_NOT_FOUND", "镜头不存在"); if (shot.is_locked) return failure("TASK_CONFLICT", "镜头已锁定，请先解锁"); const modelId = String(args.model_id ?? "local-procedural-v1"); const external = state.models[modelId]; if (external?.registered) return failure("MODEL_UNAVAILABLE", "浏览器演示模式不会调用外部视频模型；请在桌面版 ComfyUI 适配器中执行"); const mode = String(args.generation_mode ?? "image_to_video"); if (mode === "text_to_video") return failure("MODEL_UNAVAILABLE", "离线关键帧运镜引擎只支持图生视频"); if (!activeAsset(detail, shot.id, "keyframe")) return failure("INVALID_REQUEST", "请先为该镜头批准或生成一个可用关键帧"); return ok(queueMockVideo(state, detail, shot, String(args.prompt ?? ""), { negativePrompt: String(args.negative_prompt ?? ""), generationMode: "image_to_video", duration: args.duration == null ? undefined : Number(args.duration), fps: args.fps == null ? undefined : Number(args.fps), width: args.width == null ? undefined : Number(args.width), height: args.height == null ? undefined : Number(args.height), seed: args.seed == null ? undefined : Number(args.seed), modelId })); }
       case "generation_asset_review": { const decision = String(args.decision); if (!["approve", "reject"].includes(decision)) return failure("INVALID_REQUEST", "素材审核结论仅支持 approve 或 reject"); const asset = detail?.assets.find((item) => item.id === args.asset_id && ["image", "video"].includes(item.asset_type)); if (!detail || !asset) return failure("FILE_NOT_FOUND", "生成素材不存在"); const shotId = String(asset.metadata?.shot_id ?? ""); const shot = detail.shots.find((item) => item.id === shotId); if (!shot) return failure("FILE_NOT_FOUND", "素材所属镜头不存在"); if (shot.is_locked) return failure("TASK_CONFLICT", "镜头已锁定，请先解锁"); const role = asset.asset_type === "image" ? "keyframe" : "video"; const peers = detail.assets.filter((item) => item.metadata?.shot_id === shot.id && item.metadata?.role === role); if (decision === "approve") peers.forEach((item) => { item.is_primary = item.id === asset.id; }); else { const wasPrimary = Boolean(asset.is_primary); asset.is_primary = false; if (wasPrimary) { const fallback = peers.filter((item) => item.id !== asset.id && item.review_status !== "reject").sort((left, right) => Number(right.review_status === "approve") - Number(left.review_status === "approve") || String(right.created_at).localeCompare(String(left.created_at)))[0]; peers.forEach((item) => { item.is_primary = item.id === fallback?.id; }); } } asset.review_status = decision as "approve" | "reject"; asset.review_comment = String(args.comment ?? ""); detail.project.updated_at = now(); saveState(state); return ok(clone(asset)); }
-      case "timeline_auto_build": { if (!detail?.shots.length) return failure("INVALID_REQUEST", "分镜为空，无法自动剪辑"); const timeline = buildTimeline(detail); detail.timeline = timeline; detail.project.current_stage = "edit"; saveState(state); return ok(timeline); }
+      case "timeline_auto_build": { if (!detail?.shots.length) return failure("INVALID_REQUEST", "分镜为空，无法自动剪辑"); const timeline = buildTimeline(detail, (detail.timeline?.version ?? 0) + 1); detail.timeline = timeline; detail.project.current_stage = "edit"; saveState(state); return ok(timeline); }
       case "timeline_get": if (!detail?.timeline) return failure("FILE_NOT_FOUND", "尚未生成时间轴"); return ok(detail.timeline);
-      case "timeline_suggest": if (!detail?.timeline) return failure("FILE_NOT_FOUND", "尚未生成时间轴"); return ok(buildTimelineSuggestions(detail));
-      case "timeline_save": { if (!detail?.timeline) return failure("FILE_NOT_FOUND", "尚未生成时间轴"); const timeline = args.timeline as Timeline; recordMockVersion(state, projectId, "timeline", detail.timeline.id, detail.timeline.version, detail.timeline, "手动调整时间轴"); timeline.id = detail.timeline.id; timeline.version = detail.timeline.version + 1; timeline.status = "draft"; detail.timeline = clone(timeline); saveState(state); return ok(timeline); }
+      case "timeline_suggest": { if (!detail?.timeline) return failure("FILE_NOT_FOUND", "尚未生成时间轴"); if (args.timeline != null && (typeof args.timeline !== "object" || Array.isArray(args.timeline))) return failure("INVALID_REQUEST", "时间轴草稿必须是对象"); return ok(buildTimelineSuggestions(detail, (args.timeline as Timeline | null | undefined) ?? detail.timeline)); }
+      case "timeline_save": { if (!detail?.timeline) return failure("FILE_NOT_FOUND", "尚未生成时间轴"); const timeline = args.timeline as Timeline; const validationError = normalizeMockTimeline(timeline); if (validationError) return failure("INVALID_REQUEST", validationError); recordMockVersion(state, projectId, "timeline", detail.timeline.id, detail.timeline.version, detail.timeline, "手动调整时间轴"); timeline.id = detail.timeline.id; timeline.version = detail.timeline.version + 1; timeline.status = "draft"; detail.timeline = clone(timeline); saveState(state); return ok(timeline); }
       case "export_create": { if (!detail) return failure("PROJECT_NOT_FOUND", "项目不存在"); if (!detail.timeline) detail.timeline = buildTimeline(detail); const options = (args.options ?? {}) as { width?: number; height?: number; fps?: number; outputName?: string }; return ok(enqueue(state, projectId, "final_render", null, (current) => { const renderId = crypto.randomUUID().slice(0, 8); const stem = String(options.outputName || "mv-1080p").replace(/\.mp4$/i, "").replace(/[^A-Za-z0-9._-]/g, "-").replace(/^[._-]+|[._-]+$/g, "") || "render"; const relativePath = `renders/${stem}-${renderId}.mp4`; const transitionCount = current.timeline?.tracks.filter((track) => track.track_type === "video").flatMap((track) => track.clips).filter((clip) => clip.transition.type !== "cut" && clip.transition.type !== "soft_cut" && clip.transition.duration > 0).length ?? 0; const asset: Asset = { id: `render-${renderId}`, asset_type: "video", relative_path: relativePath, mime_type: "video/mp4", file_size: 84_122_960, checksum: crypto.randomUUID(), width: Number(options.width ?? current.project.settings.width), height: Number(options.height ?? current.project.settings.height), duration: current.timeline?.duration ?? 218, metadata: { render: true, subtitle_path: relativePath.replace(/\.mp4$/i, ".srt"), transition_count: transitionCount }, created_at: now() }; current.assets.unshift(asset); if (current.timeline) current.timeline.status = "rendered"; return { result: { ...asset, subtitle_path: asset.metadata?.subtitle_path ?? null, video_codec: "h264", audio_codec: "aac", transition_count: transitionCount }, outputs: [{ id: asset.id }] }; }, 1200)); }
       case "impact_analyze": {
         if (!detail) return failure("PROJECT_NOT_FOUND", "项目不存在");
@@ -522,21 +522,58 @@ export async function mockInvoke<T>(command: string, rawArgs: Record<string, unk
   } catch (error) { return failure("INTERNAL_ERROR", error instanceof Error ? error.message : "预览引擎错误"); }
 }
 
-function buildTimeline(detail: ProjectDetail): Timeline {
+function buildTimeline(detail: ProjectDetail, version = 1): Timeline {
   const duration = detail.analysis?.duration ?? detail.shots.reduce((max, shot) => Math.max(max, shot.end_time), 0); const videoId = `track-video-${crypto.randomUUID().slice(0, 6)}`; const subtitleId = `track-subtitle-${crypto.randomUUID().slice(0, 6)}`; const audioId = `track-audio-${crypto.randomUUID().slice(0, 6)}`;
   const video = detail.shots.map((shot) => { const videoAsset = activeAsset(detail, shot.id, "video"); const imageAsset = activeAsset(detail, shot.id, "keyframe"); const selected = videoAsset ?? imageAsset; return { id: `clip-${crypto.randomUUID().slice(0, 8)}`, track_id: videoId, shot_id: shot.id, asset_id: selected?.id ?? null, kind: videoAsset ? "video" : imageAsset ? "image" : "color", relative_path: selected?.relative_path ?? null, text: shot.action.slice(0, 28), start_time: shot.start_time, end_time: shot.end_time, source_start: 0, source_end: shot.end_time - shot.start_time, transition: { type: "cut" as const, duration: 0 }, effects: {}, enabled: true, locked: shot.is_locked }; });
   const subtitles = (detail.analysis?.lyrics ?? []).filter((line) => line.text.trim() && line.start_time != null && line.end_time != null && line.end_time > line.start_time).map((line) => ({ id: `sub-${crypto.randomUUID().slice(0, 8)}`, track_id: subtitleId, kind: "subtitle", text: line.text.trim(), start_time: line.start_time!, end_time: line.end_time!, transition: { type: "cut" as const, duration: 0 }, effects: {}, enabled: true, locked: false }));
   const tracks: TimelineTrack[] = [{ id: videoId, name: "画面 V1", track_type: "video", muted: false, locked: false, clips: video }, { id: subtitleId, name: "歌词字幕 S1", track_type: "subtitle", muted: false, locked: false, clips: subtitles }, { id: audioId, name: "原曲 A1", track_type: "audio", muted: false, locked: false, clips: [{ id: `audio-${crypto.randomUUID().slice(0, 8)}`, track_id: audioId, kind: "audio", relative_path: detail.assets.find((asset) => asset.asset_type === "audio")?.relative_path ?? null, text: "回声车站 · 原曲", start_time: 0, end_time: duration, transition: { type: "cut" as const, duration: 0 }, effects: {}, enabled: true, locked: true }] }];
-  return { id: `timeline-${crypto.randomUUID().slice(0, 8)}`, project_id: detail.project.id, version: 1, name: "音乐驱动自动剪辑", duration, fps: detail.project.settings.fps, width: detail.project.settings.width, height: detail.project.settings.height, status: "draft", tracks };
+  return { id: `timeline-${crypto.randomUUID().slice(0, 8)}`, project_id: detail.project.id, version, name: "音乐驱动自动剪辑", duration, fps: detail.project.settings.fps, width: detail.project.settings.width, height: detail.project.settings.height, status: "draft", tracks };
 }
 
-function buildTimelineSuggestions(detail: ProjectDetail): TimelineSuggestionResult {
-  const timeline = detail.timeline!;
+function normalizeMockTimeline(timeline: Timeline): string | null {
+  const allowedTransitions = new Set(["cut", "soft_cut", "dissolve", "fade", "wipe_left", "slide_left"]);
+  if (!timeline || !Array.isArray(timeline.tracks) || !timeline.tracks.length) return "时间轴至少需要一条轨道";
+  for (const track of timeline.tracks) {
+    if (!track || !["video", "audio", "subtitle"].includes(track.track_type) || !Array.isArray(track.clips)) return "轨道结构无效";
+    track.muted = track.muted === true;
+    track.locked = track.locked === true;
+    for (const clip of track.clips) {
+      const rawTransition = clip.transition as Partial<TimelineTrack["clips"][number]["transition"]> | undefined;
+      if (rawTransition != null && (typeof rawTransition !== "object" || Array.isArray(rawTransition))) return `片段 ${clip.id} 的转场结构无效`;
+      const rawType = rawTransition?.type ?? "cut";
+      const rawDuration = rawTransition?.duration ?? 0;
+      if (typeof rawType !== "string" || !allowedTransitions.has(rawType)) return `片段 ${clip.id} 使用了不支持的转场类型`;
+      if (typeof rawDuration !== "number" || !Number.isFinite(rawDuration) || rawDuration < 0 || rawDuration > 2) return `片段 ${clip.id} 的转场时长必须在 0 到 2 秒之间`;
+      const normalizedType = rawType === "soft_cut" ? "cut" : rawType;
+      const duration = track.track_type === "video" && normalizedType !== "cut" ? rawDuration : 0;
+      if (duration > 0) {
+        if (duration > clip.end_time - clip.start_time + 0.001) return `片段 ${clip.id} 的转场不能长于片段本身`;
+        if (clip.start_time > 0.02 && duration > clip.start_time + 0.02) return `片段 ${clip.id} 的转场早于时间轴起点`;
+      }
+      clip.transition = { type: normalizedType as TimelineTrack["clips"][number]["transition"]["type"], duration };
+      if (clip.enabled === undefined) clip.enabled = true;
+      else if (typeof clip.enabled !== "boolean") return `片段 ${clip.id} 的 enabled 必须是布尔值`;
+      if (clip.effects === undefined) clip.effects = {};
+      else if (clip.effects == null || typeof clip.effects !== "object" || Array.isArray(clip.effects)) return `片段 ${clip.id} 的效果参数必须是对象`;
+      const requiresMedia = track.track_type === "audio" || (track.track_type === "video" && ["video", "image"].includes(clip.kind ?? ""));
+      if (requiresMedia && (typeof clip.relative_path !== "string" || !clip.relative_path)) return `片段 ${clip.id} 的素材类型缺少素材路径`;
+      if (clip.relative_path != null && typeof clip.relative_path !== "string") return `片段 ${clip.id} 的素材路径必须是字符串`;
+      if (track.track_type !== "subtitle") {
+        if (clip.source_start !== undefined && (typeof clip.source_start !== "number" || !Number.isFinite(clip.source_start) || clip.source_start < 0)) return `片段 ${clip.id} 的素材源起点无效`;
+        if (clip.source_end !== undefined && (typeof clip.source_end !== "number" || !Number.isFinite(clip.source_end) || clip.source_end <= (clip.source_start ?? 0))) return `片段 ${clip.id} 的素材源终点无效`;
+      }
+    }
+  }
+  return null;
+}
+
+function buildTimelineSuggestions(detail: ProjectDetail, timeline: Timeline): TimelineSuggestionResult {
   const track = timeline.tracks.find((item) => item.track_type === "video" && !item.muted);
   if (!track) return { timeline_id: timeline.id, timeline_version: timeline.version, generator: "local-edit-planner-v1", bpm: null, summary: { total: 0, applicable: 0, locked: 0 }, suggestions: [] };
   const bpm = detail.analysis?.bpm && detail.analysis.bpm >= 20 && detail.analysis.bpm <= 300 ? detail.analysis.bpm : null;
   const beatLength = bpm ? 60 / bpm : 0.5;
   const beats = detail.analysis?.beats.map((beat) => beat.timestamp) ?? [];
+  const sections = detail.analysis?.sections ?? [];
   const clips = [...track.clips].filter((clip) => clip.enabled).sort((left, right) => left.start_time - right.start_time);
   const lockedShots = new Set(detail.shots.filter((shot) => shot.is_locked).map((shot) => shot.id));
   const suggestions: TimelineSuggestionResult["suggestions"] = [];
@@ -544,7 +581,8 @@ function buildTimelineSuggestions(detail: ProjectDetail): TimelineSuggestionResu
     const start = clip.start_time;
     const length = clip.end_time - start;
     if (length <= 0) return;
-    const section = detail.analysis?.sections.find((item) => item.start_time <= start + 0.001 && start < item.end_time);
+    const section = sections.find((item) => item.start_time <= start + 0.001 && start < item.end_time)
+      ?? [...sections].sort((left, right) => Math.abs(left.start_time - start) - Math.abs(right.start_time - start))[0];
     let recommendedType: "cut" | "dissolve" | "fade" = "cut";
     let beatUnits = 0;
     if (section?.section_type === "intro" || section?.section_type === "outro") { recommendedType = "fade"; beatUnits = 1; }

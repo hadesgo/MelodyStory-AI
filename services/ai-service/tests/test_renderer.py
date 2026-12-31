@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 from PIL import Image
+from pydantic import ValidationError
 
 from app.errors import ServiceError
 from app.renderer import render_movie
@@ -144,3 +145,45 @@ def test_render_rejects_transition_longer_than_its_clip(audio_fixture, tmp_path:
         asyncio.run(render_movie(invalid, "missing-ffmpeg", _noop_progress))
     assert invalid_transition.value.code == "INVALID_REQUEST"
     assert "转场不能长于片段" in invalid_transition.value.message
+
+
+def test_render_contract_rejects_ambiguous_media_and_oversized_output_names():
+    with pytest.raises(ValidationError, match="不能同时指定图片和视频"):
+        RenderClip(start=0, end=1, image_path="frame.png", video_path="shot.mp4")
+    with pytest.raises(ValidationError, match="不能为空"):
+        RenderClip(start=0, end=1, image_path="   ")
+    with pytest.raises(ValidationError):
+        RenderRequest(project_id="project-1", project_dir="project", audio_path="song.wav", clips=[], output_name="x" * 121)
+
+
+def test_transition_after_a_gap_keeps_scheduled_boundaries_and_music_duration(audio_fixture, tmp_path: Path):
+    audio = tmp_path / "song.wav"
+    shutil.copyfile(audio_fixture, audio)
+    Image.new("RGB", (320, 180), "#c43b3b").save(tmp_path / "first.png")
+    Image.new("RGB", (320, 180), "#3d69bd").save(tmp_path / "second.png")
+    request = RenderRequest(
+        project_id="project-1",
+        project_dir=str(tmp_path),
+        audio_path=audio.name,
+        clips=[
+            RenderClip(start=0, end=1, image_path="first.png"),
+            RenderClip(start=1.5, end=2.5, image_path="second.png", transition_type="wipe_left", transition_duration=0.4),
+        ],
+        duration=3,
+        width=320,
+        height=180,
+        fps=12,
+        output_name="gap-transition.mp4",
+    )
+    result = asyncio.run(render_movie(request, "ffmpeg", _noop_progress))
+    output = tmp_path / result["relative_path"]
+    assert output.is_file() and output.stat().st_size > 0
+    assert result["duration"] == 3 and result["transition_count"] == 1
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", str(output)],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert abs(float(probe.stdout.strip()) - 3) < 0.15

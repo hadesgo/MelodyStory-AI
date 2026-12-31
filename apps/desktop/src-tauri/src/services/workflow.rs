@@ -4582,13 +4582,22 @@ pub fn get_timeline(state: &AppState, project_id: &str) -> CoreResult<Value> {
 /// Return transient, deterministic edit advice for the latest timeline. Advice is
 /// intentionally not persisted: it is always evaluated against current locks,
 /// transitions and analysis so a stale suggestion cannot survive a manual edit.
-pub fn get_timeline_suggestions(state: &AppState, project_id: &str) -> CoreResult<Value> {
+pub fn get_timeline_suggestions(
+    state: &AppState,
+    project_id: &str,
+    draft: Option<Value>,
+) -> CoreResult<Value> {
     let connection = project_connection(state, project_id)?;
-    let timeline: Value = latest_json(
+    let saved: Value = latest_json(
         &connection,
         "SELECT timeline_json FROM timelines WHERE project_id=?1 ORDER BY version DESC LIMIT 1",
         project_id,
     )?;
+    let timeline = match draft {
+        Some(value) if value.is_object() => value,
+        Some(_) => return Err(CoreError::Invalid("时间轴草稿必须是对象".into())),
+        None => saved,
+    };
     let analysis = connection
         .query_row(
             "SELECT analysis_json FROM audio_analyses WHERE project_id=?1 ORDER BY created_at DESC LIMIT 1",
@@ -4797,13 +4806,26 @@ fn validate_timeline_save(
             if !raw_transition.is_object() {
                 return Err(CoreError::Invalid(format!("片段 {clip_id} 的转场结构无效")));
             }
-            let transition_type = raw_transition["type"].as_str().unwrap_or("cut");
+            let transition_type = match raw_transition.get("type") {
+                None => "cut",
+                Some(Value::String(value)) => value.as_str(),
+                Some(_) => {
+                    return Err(CoreError::Invalid(format!(
+                        "片段 {clip_id} 的转场类型必须是字符串"
+                    )));
+                }
+            };
             if canonical_transition_type(transition_type).is_none() {
                 return Err(CoreError::Invalid(format!(
                     "片段 {clip_id} 使用了不支持的转场类型"
                 )));
             }
-            let raw_transition_duration = raw_transition["duration"].as_f64().unwrap_or(0.0);
+            let raw_transition_duration = match raw_transition.get("duration") {
+                None => 0.0,
+                Some(value) => value.as_f64().ok_or_else(|| {
+                    CoreError::Invalid(format!("片段 {clip_id} 的转场时长必须是数字"))
+                })?,
+            };
             if !raw_transition_duration.is_finite()
                 || raw_transition_duration < 0.0
                 || raw_transition_duration > 2.0
@@ -4830,6 +4852,15 @@ fn validate_timeline_save(
                 }
             }
             clip["transition"] = transition;
+            clip["enabled"] = match clip.get("enabled") {
+                None => json!(true),
+                Some(Value::Bool(value)) => json!(*value),
+                Some(_) => {
+                    return Err(CoreError::Invalid(format!(
+                        "片段 {clip_id} 的 enabled 必须是布尔值"
+                    )));
+                }
+            };
             match clip.get("effects") {
                 Some(Value::Object(_)) | None => {
                     if clip.get("effects").is_none() {
@@ -4843,10 +4874,18 @@ fn validate_timeline_save(
                 }
             }
             if track_type != "subtitle" {
-                let source_start = clip["source_start"].as_f64().unwrap_or(0.0);
-                let source_end = clip["source_end"]
-                    .as_f64()
-                    .unwrap_or(source_start + end - start);
+                let source_start = match clip.get("source_start") {
+                    None => 0.0,
+                    Some(value) => value.as_f64().ok_or_else(|| {
+                        CoreError::Invalid(format!("片段 {clip_id} 的素材源起点必须是数字"))
+                    })?,
+                };
+                let source_end = match clip.get("source_end") {
+                    None => source_start + end - start,
+                    Some(value) => value.as_f64().ok_or_else(|| {
+                        CoreError::Invalid(format!("片段 {clip_id} 的素材源终点必须是数字"))
+                    })?,
+                };
                 if !source_start.is_finite()
                     || !source_end.is_finite()
                     || source_start < 0.0
@@ -4896,11 +4935,25 @@ fn validate_timeline_save(
                     )));
                 }
             }
-            if let Some(relative) = clip
-                .get("relative_path")
-                .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())
-            {
+            let requires_media = track_type == "audio"
+                || (track_type == "video" && matches!(kind.as_str(), "video" | "image"));
+            let relative_value = clip.get("relative_path");
+            let relative = match relative_value {
+                None | Some(Value::Null) => None,
+                Some(Value::String(value)) if value.is_empty() => None,
+                Some(Value::String(value)) => Some(value.as_str()),
+                Some(_) => {
+                    return Err(CoreError::Invalid(format!(
+                        "片段 {clip_id} 的素材路径必须是字符串"
+                    )));
+                }
+            };
+            if requires_media && relative.is_none() {
+                return Err(CoreError::Invalid(format!(
+                    "片段 {clip_id} 的素材类型缺少素材路径"
+                )));
+            }
+            if let Some(relative) = relative {
                 let relative_path = Path::new(relative);
                 if relative_path.is_absolute()
                     || relative_path

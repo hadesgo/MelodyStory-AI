@@ -473,8 +473,16 @@ pub fn timeline_get(state: State<'_, AppState>, project_id: String) -> ApiRespon
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn timeline_suggest(state: State<'_, AppState>, project_id: String) -> ApiResponse<Value> {
-    envelope(workflow::get_timeline_suggestions(&state, &project_id))
+pub fn timeline_suggest(
+    state: State<'_, AppState>,
+    project_id: String,
+    timeline: Option<Value>,
+) -> ApiResponse<Value> {
+    envelope(workflow::get_timeline_suggestions(
+        &state,
+        &project_id,
+        timeline,
+    ))
 }
 
 #[tauri::command(rename_all = "snake_case")]

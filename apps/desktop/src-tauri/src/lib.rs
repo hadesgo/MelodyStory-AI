@@ -131,6 +131,13 @@ mod tests {
     }
 
     #[test]
+    fn tauri_manifest_version_matches_the_compiled_desktop_crate() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).expect("tauri config");
+        assert_eq!(config["version"], env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
     fn project_persists_survives_restart_and_restores_from_backup() {
         let directory = tempfile::tempdir().expect("temp directory");
         let state = test_state(directory.path());
@@ -1880,6 +1887,44 @@ mod tests {
             .expect_err("unsupported transition");
         assert!(invalid_transition.to_string().contains("不支持的转场类型"));
 
+        let mut malformed_transition = timeline.clone();
+        malformed_transition["tracks"][0]["clips"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|clip| clip["shot_id"] == "shot-free")
+            .unwrap()["transition"] = serde_json::json!({"type": "dissolve", "duration": "0.4"});
+        let malformed_transition =
+            workflow::save_timeline(&state, &project.id, malformed_transition)
+                .expect_err("transition duration must be numeric");
+        assert!(malformed_transition
+            .to_string()
+            .contains("转场时长必须是数字"));
+
+        let mut malformed_enabled = timeline.clone();
+        malformed_enabled["tracks"][0]["clips"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|clip| clip["shot_id"] == "shot-free")
+            .unwrap()["enabled"] = serde_json::json!("false");
+        let malformed_enabled = workflow::save_timeline(&state, &project.id, malformed_enabled)
+            .expect_err("enabled must be boolean");
+        assert!(malformed_enabled.to_string().contains("必须是布尔值"));
+
+        let mut missing_media = timeline.clone();
+        let missing_media_clip = missing_media["tracks"][0]["clips"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|clip| clip["shot_id"] == "shot-free")
+            .unwrap();
+        missing_media_clip["kind"] = serde_json::json!("image");
+        missing_media_clip["relative_path"] = serde_json::Value::Null;
+        let missing_media = workflow::save_timeline(&state, &project.id, missing_media)
+            .expect_err("media clips need a path");
+        assert!(missing_media.to_string().contains("缺少素材路径"));
+
         let mut styled = timeline.clone();
         let free_transition = styled["tracks"][0]["clips"]
             .as_array_mut()
@@ -1903,6 +1948,15 @@ mod tests {
         let render_clips = workflow::render_video_clip_payload(&styled);
         assert_eq!(render_clips[0]["transition_type"], "dissolve");
         assert_eq!(render_clips[0]["transition_duration"], 0.4);
+        let mut draft = styled.clone();
+        draft["version"] = serde_json::json!(99);
+        let suggestions = workflow::get_timeline_suggestions(&state, &project.id, Some(draft))
+            .expect("draft suggestions");
+        assert_eq!(suggestions["timeline_version"], 99);
+        assert!(matches!(
+            workflow::get_timeline_suggestions(&state, &project.id, Some(serde_json::json!([]))),
+            Err(crate::error::CoreError::Invalid(_))
+        ));
 
         let mut locked_transition = timeline.clone();
         let clip = locked_transition["tracks"][0]["clips"]

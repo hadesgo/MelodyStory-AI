@@ -169,6 +169,7 @@ pub fn timeline_suggestions(
             .filter(|beat| (beat - start).abs() <= beat_length * 0.75);
         let section_label = section
             .and_then(|value| value["label"].as_str())
+            .map(str::trim)
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| section.map(section_kind).unwrap_or("音乐"));
         let energy = section

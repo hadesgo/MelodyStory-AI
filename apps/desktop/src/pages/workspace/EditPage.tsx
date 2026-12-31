@@ -54,6 +54,7 @@ export function EditPage() {
   const queryClient = useQueryClient();
   const remoteTimeline = detail.timeline;
   const [timeline, setTimeline] = useState<Timeline | null>(remoteTimeline);
+  const [suggestionTimeline, setSuggestionTimeline] = useState<Timeline | null>(remoteTimeline);
   const [selectedClipId, setSelectedClipId] = useState<string | null>(remoteTimeline?.tracks.find((track) => track.track_type === "video")?.clips[0]?.id ?? null);
   const [undoStack, setUndoStack] = useState<Timeline[]>([]);
   const [redoStack, setRedoStack] = useState<Timeline[]>([]);
@@ -118,9 +119,9 @@ export function EditPage() {
     onError: (error) => setMessage(error.message),
   });
   const suggestionsQuery = useQuery({
-    queryKey: ["timeline-suggestions", projectId, remoteTimeline?.id, remoteTimeline?.version],
-    queryFn: () => api.timeline.suggest(projectId),
-    enabled: Boolean(remoteTimeline),
+    queryKey: ["timeline-suggestions", projectId, suggestionTimeline],
+    queryFn: () => api.timeline.suggest(projectId, suggestionTimeline!),
+    enabled: Boolean(suggestionTimeline),
   });
 
   useEffect(() => {
@@ -134,6 +135,16 @@ export function EditPage() {
       setRedoStack([]);
     }
   }, [remoteTimeline?.id, remoteTimeline?.version]);
+
+  useEffect(() => {
+    if (!timeline) {
+      setSuggestionTimeline(null);
+      return;
+    }
+    if (dragging) return;
+    const timer = window.setTimeout(() => setSuggestionTimeline(structuredClone(timeline)), 220);
+    return () => window.clearTimeout(timer);
+  }, [timeline, dragging]);
 
   useEffect(() => {
     const audio = audioRef.current;
@@ -165,7 +176,8 @@ export function EditPage() {
   async function togglePlayback() { const audio = audioRef.current; if (!playableAudio || !audio) { setMessage("当前为浏览器演示数据；桌面版可播放原曲并同步预览画面"); return; } if (playing) { audio.pause(); setPlaying(false); return; } try { await audio.play(); setPlaying(true); } catch { setMessage("无法播放原曲，请检查音频素材是否可用"); } }
   function toggleMuted() { const next = !muted; setMuted(next); if (audioRef.current) audioRef.current.muted = next; }
   const activeSubtitle = selectedSubtitle ?? subtitleTrack?.clips.find((clip) => clip.start_time <= playhead && playhead < clip.end_time && clip.text.trim());
-  const pendingSuggestions = timeline && suggestionsQuery.data
+  const suggestionsStale = Boolean(timeline && suggestionTimeline && JSON.stringify(timeline) !== JSON.stringify(suggestionTimeline));
+  const pendingSuggestions = timeline && !suggestionsStale && suggestionsQuery.data
     ? suggestionsQuery.data.suggestions.filter((suggestion) => {
       const clip = findClip(timeline, suggestion.clip_id);
       return clip ? !sameTransition(clip, suggestion.transition.type, suggestion.transition.duration) : false;
@@ -456,8 +468,8 @@ export function EditPage() {
     {message && <div className="inline-message dismissible">{message}<button onClick={() => setMessage(null)}><X size={13} /></button></div>}
     <audio ref={audioRef} src={audioUrl ?? undefined} preload="metadata" onTimeUpdate={(event) => { const next = event.currentTarget.currentTime; if (next >= duration) { setPlaying(false); setPlayhead(duration); } else setPlayhead(next); }} onEnded={() => setPlaying(false)} hidden /><section className="edit-viewer panel"><div className="viewer-canvas"><MediaSurface projectId={projectId} asset={previewAsset} index={Math.max(0, detail.shots.findIndex((shot) => shot.id === previewShot?.id))} shot={previewShot} playing={playing} playbackTime={previewTime} compact /><div className="viewer-safe-frame"><span /><span /><span /><span /></div><div className="viewer-timecode"><span>{selectedShot?.shot_code ?? "MV"}</span><strong>{formatTime(playhead, true)}</strong></div><div className="viewer-subtitle">{activeSubtitle?.text ?? ""}{playing && <i />}</div></div><div className="transport"><div className="transport-left"><button onClick={toggleMuted} title={muted ? "取消静音" : "静音"} aria-pressed={muted}><Volume2 size={15} /></button><span><strong>{detail.analysis?.bpm ?? 92}</strong> BPM</span><span><i className="beat-led" />{detail.analysis?.key_signature && detail.analysis.key_signature !== "unknown" ? detail.analysis.key_signature : "未识别"}</span></div><div className="transport-center"><button onClick={() => seekTo(playhead - 5)}><SkipBack size={16} /></button><button className="transport-play" onClick={() => void togglePlayback()} disabled={!playableAudio}>{playing ? <Pause size={17} fill="currentColor" /> : <Play size={17} fill="currentColor" />}</button><button onClick={() => seekTo(playhead + 5)}><SkipForward size={16} /></button><span>{formatTime(playhead, true)} <small>/ {formatTime(duration)}</small></span></div><div className="transport-right"><button onClick={() => setZoom(Math.max(0.6, zoom - 0.2))}><Minus size={14} /></button><span>{Math.round(zoom * 100)}%</span><button onClick={() => setZoom(Math.min(2, zoom + 0.2))}><Plus size={14} /></button><button><Maximize2 size={15} /></button></div></div></section>
     <section className="edit-suggestions panel">
-      <div className="edit-suggestions-head"><div className="edit-suggestions-title"><Lightbulb size={16} /><span><small>AUTO EDIT PLAN · LOCAL RULES</small><strong>自动剪辑建议</strong></span></div><div className="edit-suggestions-actions"><button className="btn btn-secondary btn-small" onClick={() => void suggestionsQuery.refetch()} disabled={suggestionsQuery.isFetching}><RefreshCw size={12} className={suggestionsQuery.isFetching ? "spin" : ""} />重新分析</button><button className="btn btn-primary btn-small" onClick={applyAllTransitionSuggestions} disabled={!applicableSuggestions.length}><Check size={12} />应用可用建议{applicableSuggestions.length ? `（${applicableSuggestions.length}）` : ""}</button></div></div>
-      {suggestionsQuery.isError ? <div className="inline-message error">无法生成剪辑建议：{suggestionsQuery.error.message}</div> : !suggestionsQuery.data ? <div className="suggestions-empty"><RefreshCw size={13} className="spin" />正在结合歌曲段落、能量与拍点分析转场建议…</div> : pendingSuggestions.length ? <div className="suggestions-list">{pendingSuggestions.slice(0, 6).map((suggestion) => { const shot = detail.shots.find((item) => item.id === findClip(timeline, suggestion.clip_id)?.shot_id); const locked = suggestion.locked || !canEditTimelineClip(timeline, suggestion.clip_id); return <article className={`suggestion-row ${locked ? "is-locked" : ""}`} key={suggestion.id}><span className="suggestion-index">{shot?.shot_code ?? suggestion.title.split(" · ")[0]}</span><div className="suggestion-copy"><strong>{suggestion.title.split(" · ").slice(1).join(" · ") || suggestion.title}</strong><p>{suggestion.reason}</p></div><span className="suggestion-chip">{transitionLabel(suggestion.transition.type)} · {suggestion.transition.duration.toFixed(2)}s</span><button className="btn btn-secondary btn-small" onClick={() => applyTransitionSuggestion(suggestion)} disabled={locked}>{locked ? <Lock size={11} /> : <Check size={11} />}{locked ? "已锁定" : "应用"}</button></article>; })}</div> : <div className="suggestions-empty"><Check size={13} />当前转场已采纳全部可用建议；段落与拍点变化后可重新分析。</div>}
+      <div className="edit-suggestions-head"><div className="edit-suggestions-title"><Lightbulb size={16} /><span><small>AUTO EDIT PLAN · LOCAL RULES</small><strong>自动剪辑建议</strong></span></div><div className="edit-suggestions-actions"><button className="btn btn-secondary btn-small" onClick={() => void suggestionsQuery.refetch()} disabled={!suggestionTimeline || suggestionsStale || suggestionsQuery.isFetching}><RefreshCw size={12} className={suggestionsQuery.isFetching ? "spin" : ""} />重新分析</button><button className="btn btn-primary btn-small" onClick={applyAllTransitionSuggestions} disabled={!applicableSuggestions.length}><Check size={12} />应用可用建议{applicableSuggestions.length ? `（${applicableSuggestions.length}）` : ""}</button></div></div>
+      {suggestionsStale || !suggestionTimeline ? <div className="suggestions-empty"><RefreshCw size={13} className="spin" />正在按当前未保存的时间轴重新计算建议…</div> : suggestionsQuery.isError ? <div className="inline-message error">无法生成剪辑建议：{suggestionsQuery.error.message}</div> : !suggestionsQuery.data ? <div className="suggestions-empty"><RefreshCw size={13} className="spin" />正在结合歌曲段落、能量与拍点分析转场建议…</div> : pendingSuggestions.length ? <div className="suggestions-list">{pendingSuggestions.slice(0, 6).map((suggestion) => { const shot = detail.shots.find((item) => item.id === findClip(timeline, suggestion.clip_id)?.shot_id); const locked = suggestion.locked || !canEditTimelineClip(timeline, suggestion.clip_id); return <article className={`suggestion-row ${locked ? "is-locked" : ""}`} key={suggestion.id}><span className="suggestion-index">{shot?.shot_code ?? suggestion.title.split(" · ")[0]}</span><div className="suggestion-copy"><strong>{suggestion.title.split(" · ").slice(1).join(" · ") || suggestion.title}</strong><p>{suggestion.reason}</p></div><span className="suggestion-chip">{transitionLabel(suggestion.transition.type)} · {suggestion.transition.duration.toFixed(2)}s</span><button className="btn btn-secondary btn-small" onClick={() => applyTransitionSuggestion(suggestion)} disabled={locked}>{locked ? <Lock size={11} /> : <Check size={11} />}{locked ? "已锁定" : "应用"}</button></article>; })}</div> : <div className="suggestions-empty"><Check size={13} />当前转场已采纳全部可用建议；段落与拍点变化后可重新分析。</div>}
       {suggestionsQuery.data && <p className="suggestions-note">由 {suggestionsQuery.data.generator} 根据 {suggestionsQuery.data.bpm ? `${suggestionsQuery.data.bpm} BPM` : "歌曲时长"}、段落能量和半拍网格生成。建议只修改所选片段的入点转场，应用前不会写入项目，锁定项会被跳过。</p>}
     </section>
     <section className="timeline-panel panel"><div className="timeline-toolbar"><div><button className={snap ? "active" : ""} onClick={() => setSnap(!snap)}><Magnet size={14} />吸附拍点</button><button onClick={() => nudge(-1)} disabled={!selectedVideoClip || selectedVideoClip.locked || videoTrack?.locked}><ArrowLeft size={14} />左移</button><button onClick={() => nudge(1)} disabled={!selectedVideoClip || selectedVideoClip.locked || videoTrack?.locked}><ArrowRight size={14} />右移</button><button onClick={trimSelectedEnd} disabled={!selectedVideoClip || selectedVideoClip.locked || videoTrack?.locked}><Scissors size={14} />缩短 0.5s</button><button onClick={splitAtPlayhead} disabled={!selectedVideoClip || selectedVideoClip.locked || videoTrack?.locked}><Scissors size={14} />在播放头分割</button></div><span><CircleDot size={13} />{selectedClip ? `${selectedSubtitle ? "字幕" : selectedShot?.shot_code ?? "片段"} · ${formatTime(selectedClip.start_time)} — ${formatTime(selectedClip.end_time)}` : "选择时间轴片段"}</span></div>

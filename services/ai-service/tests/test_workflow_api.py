@@ -3,12 +3,14 @@ from __future__ import annotations
 import json
 import shutil
 import time
+import tomllib
 import uuid
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
+from app import __version__
 from app.config import Settings
 from app.main import create_app
 
@@ -31,7 +33,11 @@ def wait_for_task(client: TestClient, task_id: str, timeout: float = 45):
 def test_protocol_auth_and_validation(tmp_path):
     app = create_app(Settings("test-session", tmp_path / "state", "ffmpeg", "ffprobe", 1))
     with TestClient(app) as client:
-        assert client.get("/api/v1/health").json()["status"] == "healthy"
+        health = client.get("/api/v1/health").json()
+        assert health["status"] == "healthy"
+        assert health["version"] == __version__
+        project = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text("utf-8"))
+        assert project["project"]["version"] == __version__
         denied = client.get("/api/v1/models")
         assert denied.status_code == 401
         assert denied.json()["error"]["code"] == "INVALID_REQUEST"

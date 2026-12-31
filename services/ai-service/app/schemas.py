@@ -468,6 +468,14 @@ class RenderClip(StrictModel):
     transition_type: Literal["cut", "soft_cut", "dissolve", "fade", "wipe_left", "slide_left"] = "cut"
     transition_duration: float = Field(default=0, ge=0, le=2)
 
+    @model_validator(mode="after")
+    def validate_media_choice(self) -> "RenderClip":
+        if self.image_path == "" or self.video_path == "":
+            raise ValueError("渲染素材路径不能为空")
+        if self.image_path is not None and self.video_path is not None:
+            raise ValueError("同一片段不能同时指定图片和视频素材")
+        return self
+
 
 class RenderSubtitle(StrictModel):
     start: float = Field(ge=0)
@@ -485,7 +493,7 @@ class RenderRequest(StrictModel):
     width: int = Field(default=1280, ge=320, le=3840)
     height: int = Field(default=720, ge=180, le=2160)
     fps: int = Field(default=24, ge=12, le=60)
-    output_name: str = "mv-1080p.mp4"
+    output_name: str = Field(default="mv-1080p.mp4", min_length=1, max_length=120)
 
 
 class TaskLogView(StrictModel):
