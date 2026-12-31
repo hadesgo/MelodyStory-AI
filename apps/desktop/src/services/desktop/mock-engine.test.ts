@@ -280,6 +280,32 @@ describe("browser dependency impact preview", () => {
     expect(invalid).toMatchObject({ success: false, error: { code: "INVALID_REQUEST" } });
   });
 
+  it("registers Nunchux Optimized image and LTX video models without pretending browser preview can call them", async () => {
+    const image = await mockInvoke<Record<string, unknown>>("model_register", { input: { name: "Nunchux 文生图", provider: "Nunchux AI", model_type: "image", adapter_type: "nunchux", deployment_type: "cloud", endpoint: "https://api.nunchux.com", model_name: "nunchux-qwen-image-2.1", credential_env: "NUNCHUX_API_KEY" } });
+    expect(image.success).toBe(true);
+    expect(String(image.data?.id)).toMatch(/^nunchux-/);
+    expect(image.data).toMatchObject({ adapter_type: "nunchux", generation_mode: null, credential_env: "NUNCHUX_API_KEY", capabilities: { supported_tasks: ["text_to_image"], supports_negative_prompt: true, supports_seed: true, transport: "nunchux_optimized_sync" } });
+    const tested = await mockInvoke<Record<string, unknown>>("model_test", { model_id: String(image.data?.id) });
+    expect(tested.data).toMatchObject({ connected: true, visible_models: 0, account: { plan_level: "preview", credits_remaining: 0 } });
+
+    const video = await mockInvoke<Record<string, unknown>>("model_register", { input: { name: "Nunchux LTX 图生视频", provider: "Nunchux AI", model_type: "video", adapter_type: "nunchux", generation_mode: "image_to_video", deployment_type: "cloud", endpoint: "https://api.nunchux.com", model_name: "nunchux-ltx-2.5-video", credential_env: "NUNCHUX_API_KEY" } });
+    expect(video.success).toBe(true);
+    expect(video.data).toMatchObject({ generation_mode: "image_to_video", capabilities: { supported_tasks: ["image_to_video"], supported_resolutions: ["1280x720", "1920x1080"], supported_frame_rates: [24], max_duration: 15, supports_negative_prompt: false, supports_reference_images: true, transport: "nunchux_optimized_sync" } });
+
+    const missingMode = await mockInvoke("model_register", { input: { name: "缺少模式", provider: "Nunchux AI", model_type: "video", adapter_type: "nunchux", endpoint: "https://api.nunchux.com", model_name: "nunchux-ltx-2.5-video", credential_env: "NUNCHUX_API_KEY" } });
+    expect(missingMode).toMatchObject({ success: false, error: { code: "INVALID_REQUEST" } });
+    const publicUrlOnly = await mockInvoke("model_register", { input: { name: "本地关键帧不支持", provider: "Nunchux AI", model_type: "video", adapter_type: "nunchux", generation_mode: "image_to_video", endpoint: "https://api.nunchux.com", model_name: "nunchux-cosmos-3-super-i2v", credential_env: "NUNCHUX_API_KEY" } });
+    expect(publicUrlOnly).toMatchObject({ success: false, error: { code: "INVALID_REQUEST" } });
+    const missingCredential = await mockInvoke("model_register", { input: { name: "缺少凭证变量", provider: "Nunchux AI", model_type: "image", adapter_type: "nunchux", endpoint: "https://api.nunchux.com", model_name: "nunchux-flux.2-klein-4b" } });
+    expect(missingCredential).toMatchObject({ success: false, error: { code: "INVALID_REQUEST" } });
+
+    await mockInvoke("model_load", { model_id: String(image.data?.id) });
+    const opened = await mockInvoke<ProjectDetail>("project_open", { project_id: "project-echo-station" });
+    const shot = opened.data!.shots.find((item) => !item.is_locked)!;
+    const externalCall = await mockInvoke<unknown>("shot_image_generate", { project_id: "project-echo-station", shot_id: shot.id, model_id: String(image.data?.id), prompt: "浏览器不得伪造远端生成", width: 1024, height: 1024 });
+    expect(externalCall).toMatchObject({ success: false, error: { code: "MODEL_UNAVAILABLE" } });
+  });
+
   it("routes browser preview requests by tier and cost without silently downgrading", async () => {
     const registered = await mockInvoke<Record<string, unknown>>("model_register", { input: { name: "预览标准图像模型", provider: "Preview", model_type: "image", adapter_type: "comfyui", deployment_type: "local", endpoint: "http://127.0.0.1:8188", model_name: "preview.safetensors", quality_tier: "standard", estimated_cost_usd: 0.6, expected_latency_seconds: 5, min_vram_gb: 2, license_name: "Preview License" } });
     expect(registered.data).toMatchObject({ quality_tier: "standard", estimated_cost_usd: 0.6, min_vram_gb: 2, license_name: "Preview License" });

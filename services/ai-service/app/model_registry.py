@@ -19,6 +19,7 @@ from .adapters import ModelAdapter, run_adapter
 from .comfy import ComfyUIAdapter, default_image_workflow, validate_workflow
 from .errors import ServiceError
 from .modelscope_aigc import ModelScopeAIGCAdapter
+from .nunchux import NunchuxOptimizedAdapter, validate_nunchux_configuration
 from .protocol import new_id, utc_now
 from .schemas import GenerateImageRequest, GenerateVideoRequest, ModelRegisterRequest, ModelUpdateRequest
 
@@ -393,6 +394,12 @@ class ModelRegistry:
         return _validated_endpoint(endpoint), credential_env
 
     def _adapter(self, record: RegisteredModel) -> ModelAdapter:
+        if record.adapter_type == "nunchux":
+            adapter = self._adapters.get(record.id)
+            if adapter is None:
+                adapter = NunchuxOptimizedAdapter(record, self.ffprobe)
+                self._adapters[record.id] = adapter
+            return adapter
         if record.adapter_type == "modelscope":
             if record.model_type == "text":
                 return ModelScopeTextAdapter(record)
@@ -460,11 +467,13 @@ class ModelRegistry:
     async def register(self, payload: ModelRegisterRequest) -> dict[str, Any]:
         endpoint, credential_env = self._validate_record_fields(payload.name, payload.provider, payload.model_name, payload.endpoint, payload.credential_env)
         workflow = payload.workflow_json
+        if payload.adapter_type == "nunchux":
+            validate_nunchux_configuration(payload.model_type, payload.model_name.strip(), payload.generation_mode)
         if payload.adapter_type == "comfyui":
             workflow = workflow if workflow is not None else default_image_workflow()
             validate_workflow(workflow, payload.model_type)
         stamp = utc_now()
-        id_prefix = {"comfyui": "comfy", "modelscope": "modelscope"}.get(payload.adapter_type, "http-llm")
+        id_prefix = {"comfyui": "comfy", "modelscope": "modelscope", "nunchux": "nunchux"}.get(payload.adapter_type, "http-llm")
         record = RegisteredModel(
             id=f"{id_prefix}-{new_id()[:8]}", name=payload.name.strip(), provider=payload.provider.strip(),
             model_type=payload.model_type, model_version=payload.model_version.strip(), deployment_type=payload.deployment_type,
@@ -488,11 +497,11 @@ class ModelRegistry:
         missing = object()
         generation_mode = changes.pop("generation_mode", missing)
         next_generation_mode = record.generation_mode if generation_mode is missing else generation_mode
-        if record.adapter_type == "modelscope" and record.model_type == "video":
+        if record.adapter_type in {"modelscope", "nunchux"} and record.model_type == "video":
             if next_generation_mode not in {"image_to_video", "text_to_video"}:
-                raise ServiceError("INVALID_REQUEST", "魔塔视频模型必须保留 text_to_video 或 image_to_video 模式", 422)
+                raise ServiceError("INVALID_REQUEST", "视频模型必须保留 text_to_video 或 image_to_video 模式", 422)
         elif next_generation_mode is not None:
-            raise ServiceError("INVALID_REQUEST", "generation_mode 只适用于魔塔视频模型", 422)
+            raise ServiceError("INVALID_REQUEST", "generation_mode 只适用于魔塔或 Nunchux 视频模型", 422)
         endpoint = changes.get("endpoint")
         endpoint = record.endpoint if endpoint is None else endpoint
         credential_env = changes.get("credential_env", record.credential_env) or None
@@ -502,6 +511,10 @@ class ModelRegistry:
         provider = record.provider if provider is None else provider
         model_name = changes.get("model_name")
         model_name = record.model_name if model_name is None else model_name
+        if record.adapter_type == "nunchux" and not credential_env:
+            raise ServiceError("INVALID_REQUEST", "Nunchux 适配器必须保留读取 API Key 的环境变量名", 422)
+        if record.adapter_type == "nunchux":
+            validate_nunchux_configuration(record.model_type, model_name.strip(), next_generation_mode)
         endpoint, credential_env = self._validate_record_fields(name, provider, model_name, endpoint, credential_env)
         next_workflow = changes["workflow_json"] if changes.get("workflow_json") is not None else record.workflow_json
         if record.adapter_type == "comfyui" and next_workflow is None:

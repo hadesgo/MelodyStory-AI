@@ -29,6 +29,7 @@
 - **双端 Schema 校验**：TypeScript + Zod 校验前端业务响应，Python Pydantic 严格校验请求与结构化输出，Rust Serde 校验命令输入。
 
 - **ModelScope 魔塔 AIGC 图像与视频生成**：模型管理页可在魔塔预设下登记文生图、文生视频和图生视频模型；视频必须显式登记生成模式。适配器按官方异步协议提交 `/v1/images/generations` 或 `/v1/videos/generations`，携带 `X-ModelScope-Task-Type` 轮询任务，再从返回 URL 下载产物。图生视频只把项目目录内可解码的关键帧编码为 data URL；输出下载不携带 Bearer 凭证。图像会用 Pillow 重新解码并核对实际尺寸，视频会用 FFprobe 核对实际尺寸、时长、帧率和 H.264/AV1 等可播放编码；失败、流式状态异常、无产物或损坏文件都不会回退到本地程序化引擎。当前官方文档未提供可确认停止任务的取消接口，因此运行中取消会明确返回 `TASK_CANCEL_FAILED`，不会伪装成本地已停止。
+- **Nunchux Optimized 图像与 LTX 视频生成**：模型管理页新增 `Nunchux AI · Optimized` 预设，凭证只引用 `NUNCHUX_API_KEY`，连接测试读取官方 `GET /v1/credits` 返回套餐与额度，不消耗生成额度。文生图支持官方列出的 Nunchux Optimized 模型 ID，并把请求差异保留在适配器内（模型支持的 tier、反向提示词、种子和可选采样参数）；模型未声明支持反向提示词时会明确拒绝非空输入。视频当前支持 LTX 2.5/2.3 的同步文生视频与图生视频：固定 24 FPS、1–15 秒、1280×720 或 1920×1080；图生视频只读取项目内可解码的 PNG/JPEG 并编码为 data URL。同步响应只接受 `url` 产物，立即以不带 API Key、拒绝重定向的请求下载，再用 Pillow 或 FFprobe 重新校验。需要公网图片 URL 的 MiniMax/Cosmos 图生视频和当前产品没有入口的图生图未接入。Nunchux 同步请求没有可确认停止的远端任务接口，取消会明确返回 `TASK_CANCEL_FAILED`，不会伪称远端已停止；真实云端画质、模型可用性或账号额度仍需配置真实 `NUNCHUX_API_KEY` 后验证。
 
 ## 当前能力与边界
 
@@ -213,6 +214,7 @@ uv run uvicorn app.main:app --host 127.0.0.1 --port 8765
 | `MELODYSTORY_TASK_TIMEOUT_SECONDS` | `1800` | 单个 Python 后台任务的执行上限；超时后取消任务并终止其媒体子进程 |
 | `MELODYSTORY_AI_PORT` | `8765` | `melodystory-ai` 入口端口；桌面自动启动时会显式传端口 |
 | `MODELSCOPE_API_KEY` | 未设置 | 模型管理选择“ModelScope 魔塔”预设时读取的访问令牌；由启动桌面应用的进程继承，不写入模型注册表或项目数据库 |
+| `NUNCHUX_API_KEY` | 未设置 | 模型管理选择“Nunchux AI · Optimized”预设时读取的访问令牌；仅由服务进程从环境变量读取，不写入模型注册表、项目数据库或响应 |
 
 ## 桌面命令与 HTTP 接口
 
@@ -236,11 +238,11 @@ Python 服务统一前缀 `/api/v1`，提供健康/资源、内部音频探测�
 
 | 检查 | 结果 | 覆盖重点 |
 |---|---|---|
-| `uv run --offline --no-sync pytest` | **42 passed** | 音频/歌词/任务/模型、真实 FFmpeg/FFprobe 回归；覆盖路由本地优先、档位不降级、未知估价预算拒绝、能力/显存/模式/种子与反向提示词约束、旧注册表默认值与结果溯源，以及远端停止无法确认时仍保留稳定 `TASK_TIMEOUT`。受限环境沿用已锁定 `.venv` 与 `--no-sync`。 |
+| `uv run --offline --no-sync pytest` | **50 passed** | 音频/歌词/任务/模型、真实 FFmpeg/FFprobe 回归；覆盖路由预算与档位不降级、魔塔 AIGC/ComfyUI 生命周期，以及新增 Nunchux 的凭证隔离、免费账户连接测试、同步文生图、LTX 文生/图生视频、真实输出校验、损坏文件清理与未确认取消语义。受限环境沿用已锁定 `.venv` 与 `--no-sync`。 |
 | `cargo test --offline` / `cargo clippy -D warnings` | **39 passed / 通过** | 原有持久化、迁移、备份、锁定、版本、影响分析与任务回归；新增故事路由参数持久化，以及仅重试瞬时轮询故障、不放弃远端任务的恢复策略测试。 |
-| Vitest | **30 passed** | 原有时间轴、历史、影响分析与 mock 测试；新增浏览器预览的档位绑定、元数据、预算拒绝与不回退到本地引擎验证。 |
+| Vitest | **32 passed** | 原有时间轴、历史、影响分析与 mock 测试；新增 Nunchux Optimized 图像与 LTX 视频注册、能力声明、配置拒绝，以及浏览器预览不得伪装调用外部模型的验证。 |
 | `tsc -b` / Vite build | **通过** | React/TypeScript 严格模式、SCSS 与生产打包；v1.0 路由契约与界面构建通过。 |
-| Vite 浏览器冒烟 | **通过** | 在约 776×864 的窄视口打开示例工程，模型管理页实际显示内置图像/视频模型的质量档位、单次估价、显存要求、许可证与自动路由说明；画面生成页正常加载已有镜头和任务记录，未出现运行时错误。窄视口下 Inspector 按约定隐藏，路由档位、费用上限和预算拒绝行为由 Vitest 与浏览器 mock 回归覆盖；浏览器模式不替代真实桌面或外部模型调用 |
+| Vite 浏览器冒烟 | **通过** | 在真实浏览器预览中打开示例工程，确认模型管理页可选择 Nunchux Optimized 预设、凭证字段只显示 `NUNCHUX_API_KEY`，图像/视频模式切换会更新模型 ID 与生成模式；浏览器 mock 注册、连接测试和清理成功，画面生成页选中 LTX 后只展示 24 FPS、1280×720/1920×1080 与最长 15 秒约束。浏览器模式不替代真实桌面或外部模型调用。 |
 
 Python 测试中有一条来自上游 Starlette TestClient 的 `httpx` 弃用提示，不影响运行结果。测试会真实调用 FFmpeg 生成小尺寸视频和渲染短 MP4；不需要 FFmpeg 以外的模型或 API Key。
 

@@ -661,6 +661,42 @@ interface ProjectSettings {
 
 提交成功后适配器按任务类型携带 `X-ModelScope-Task-Type: image_generation | video_generation` 查询 `/v1/tasks/{task_id}`，后台轮询间隔为 5 秒，避免远端的慢任务被高频状态请求触发限流。图像成功读取 `output_images[0]`，视频成功读取 `outputs.url`；下载地址只接受 HTTPS，本机测试服务可例外使用 loopback HTTP，且下载请求不携带魔塔 Bearer 凭证、不跟随重定向。图像下载上限 32 MB，经 Pillow 重新解码并记录实际宽高；视频下载上限 512 MB，文件头必须是 MP4/WebM，并经 FFprobe 读取实际宽高、时长、帧率和可播放编码。上游 `FAILED`、未知状态、空产物、损坏文件或越界输出均返回 `MODEL_UNAVAILABLE` 并清理本次半成品。官方当前公开文档未定义任务取消确认接口，因此运行中取消返回 `TASK_CANCEL_FAILED`；这不影响任务失败后的显式重试，重试会创建新的远端任务。
 
+Nunchux Optimized 使用 `adapter_type = "nunchux"`，支持 `model_type = "image" | "video"`，不接受文本模型。`credential_env` 必填且只保存环境变量名，模型管理预设使用 `NUNCHUX_API_KEY`；真实密钥仅由 Python 服务从进程环境读取，并通过 `X-API-Key` 发送到所登记的 Nunchux 地址，不进入 `models.json`、项目数据库、任务结果或错误详情。连接测试与加载检查调用 `GET /v1/credits`，返回套餐、剩余 credits、请求与并发上限，不消耗生成额度。
+
+```json
+{
+  "name": "Nunchux Qwen Image 关键帧",
+  "provider": "Nunchux AI",
+  "model_type": "image",
+  "adapter_type": "nunchux",
+  "deployment_type": "cloud",
+  "endpoint": "https://api.nunchux.com",
+  "model_name": "nunchux-qwen-image-2.1",
+  "credential_env": "NUNCHUX_API_KEY",
+  "generation_mode": null,
+  "enabled": true
+}
+```
+
+```json
+{
+  "name": "Nunchux LTX 图生视频",
+  "provider": "Nunchux AI",
+  "model_type": "video",
+  "adapter_type": "nunchux",
+  "deployment_type": "cloud",
+  "endpoint": "https://api.nunchux.com",
+  "model_name": "nunchux-ltx-2.5-video",
+  "credential_env": "NUNCHUX_API_KEY",
+  "generation_mode": "image_to_video",
+  "enabled": true
+}
+```
+
+文生图只接受官方 Optimized 文生图模型 ID，向 `POST /v1/images/generations` 发送 `model`、`prompt`、`width`、`height`、`seed`、模型允许的 `tier` 和 `response_format = "url"`；仅对声明支持该能力的模型发送 `negative_prompt`，并可按请求转发白名单内的 `steps`、`guidance_scale`、`true_cfg_scale`、`prompt_expansion`。视频当前只接受 `nunchux-ltx-2.5-video`、`nunchux-ltx-2.3-video`，注册时必须显式给出且只暴露一种 `generation_mode`。文生视频调用 `/v1/video/generations`；图生视频调用 `/v1/video/animations`，通过 `messages[].content[].image_url.url` 发送项目内 PNG/JPEG 的 data URL，不发送本地路径或项目外文件。LTX 请求固定 24 FPS、1–15 秒，尺寸只能是 1280×720 或 1920×1080，且不接收 `negative_prompt`。需要公网素材 URL 的 MiniMax/Cosmos 图生视频以及图生图没有在这套本地素材安全边界内接入，会明确返回 `INVALID_REQUEST`。
+
+Nunchux Optimized 响应是同步的；适配器要求响应中的实际 `model` 与登记模型一致、`data` 恰好包含一个 `url` 结果。输出地址只接受 HTTPS（本机模拟服务例外使用 loopback HTTP），下载请求不携带 API Key 且拒绝重定向。图像最大 32 MB，经 Pillow 重新解码并核对实际尺寸；视频最大 512 MB，要求 MP4 文件头、H.264/AV1 可播放编码，并由 FFprobe 核对实际尺寸、时长、帧率和编码。失败、损坏文件或越界地址会清理本次半成品并返回 `MODEL_UNAVAILABLE`。同步生成请求没有平台侧任务 ID 或可确认停止的取消接口，因此运行中取消会返回 `TASK_CANCEL_FAILED`，并明确提示远端可能继续完成与计费；任务超时时仍保留 `TASK_TIMEOUT` 且 `details.cancellation_confirmed = false`。
+
 ComfyUI 示例：
 
 ```json

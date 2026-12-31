@@ -536,7 +536,7 @@ class ModelRegisterRequest(StrictModel):
     name: str = Field(min_length=1, max_length=80)
     provider: str = Field(min_length=1, max_length=80)
     model_type: Literal["text", "image", "video"] = "text"
-    adapter_type: Literal["openai_compatible", "modelscope", "comfyui"] = "openai_compatible"
+    adapter_type: Literal["openai_compatible", "modelscope", "comfyui", "nunchux"] = "openai_compatible"
     model_version: str = Field(default="", max_length=80)
     deployment_type: Literal["cloud", "local"] = "cloud"
     endpoint: str = Field(min_length=4, max_length=500)
@@ -554,7 +554,7 @@ class ModelRegisterRequest(StrictModel):
     @model_validator(mode="after")
     def validate_adapter(self):
         if self.adapter_type == "openai_compatible" and self.model_type != "text":
-            raise ValueError("通用 OpenAI 兼容适配器只支持文本模型；魔塔 AIGC 请使用 modelscope 适配器")
+            raise ValueError("通用 OpenAI 兼容适配器只支持文本模型；图像与视频请使用对应适配器")
         if self.adapter_type == "comfyui" and self.model_type == "text":
             raise ValueError("ComfyUI 适配器只支持图像和视频模型")
         if self.workflow_json is not None:
@@ -569,8 +569,17 @@ class ModelRegisterRequest(StrictModel):
                 raise ValueError("魔塔视频模型必须显式登记 text_to_video 或 image_to_video")
             if self.model_type != "video" and self.generation_mode is not None:
                 raise ValueError("generation_mode 只适用于魔塔视频模型")
+        elif self.adapter_type == "nunchux":
+            if self.model_type == "text":
+                raise ValueError("Nunchux 适配器只支持图像和视频模型")
+            if not self.credential_env:
+                raise ValueError("Nunchux 适配器必须登记读取 API Key 的环境变量名")
+            if self.model_type == "video" and self.generation_mode is None:
+                raise ValueError("Nunchux 视频模型必须显式登记 text_to_video 或 image_to_video")
+            if self.model_type != "video" and self.generation_mode is not None:
+                raise ValueError("generation_mode 只适用于 Nunchux 视频模型")
         elif self.generation_mode is not None:
-            raise ValueError("generation_mode 只适用于魔塔视频模型")
+            raise ValueError("generation_mode 只适用于魔塔或 Nunchux 视频模型")
         return self
 
 
