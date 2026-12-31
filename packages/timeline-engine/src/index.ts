@@ -73,3 +73,14 @@ export function clipBounds<T extends EditableClip>(clip: T, siblings: T[], durat
     .reduce((earliest, item) => Math.min(earliest, item.start_time), Math.max(duration, clip.end_time));
   return { earliestStart: previousEnd, latestEnd: nextStart };
 }
+
+/** Available range between the preceding and following clips in an ordered single track. */
+export function clipSlotBounds<T extends EditableClip>(clips: T[], clipId: string, duration: number): ClipBounds {
+  const ordered = [...clips].sort((left, right) => left.start_time - right.start_time || left.id.localeCompare(right.id));
+  const index = ordered.findIndex((clip) => clip.id === clipId);
+  if (index < 0) return { earliestStart: 0, latestEnd: duration };
+  return {
+    earliestStart: ordered[index - 1]?.end_time ?? 0,
+    latestEnd: ordered[index + 1]?.start_time ?? duration,
+  };
+}

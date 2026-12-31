@@ -185,4 +185,41 @@ mod tests {
         .expect("render options");
         assert_eq!(render.output_name.as_deref(), Some("mv.mp4"));
     }
+
+    #[test]
+    fn timeline_subtitles_come_from_lyrics_and_render_only_the_subtitle_track() {
+        let analysis = serde_json::json!({
+            "lyrics": [
+                {"text": "second line", "start_time": 12.0, "end_time": 15.0},
+                {"text": "first line", "start_time": 1.0, "end_time": 4.0},
+                {"text": "  ", "start_time": 5.0, "end_time": 6.0},
+                {"text": "beyond song", "start_time": 40.0, "end_time": 45.0}
+            ]
+        });
+        let clips = workflow::lyric_subtitle_clips(Some(&analysis), 30.0, "subtitle-track");
+        assert_eq!(clips.len(), 2);
+        assert_eq!(clips[0]["text"], "first line");
+        assert_eq!(clips[1]["text"], "second line");
+        assert_eq!(clips[0]["track_id"], "subtitle-track");
+
+        let mut edited_clip = clips[0].clone();
+        edited_clip["text"] = serde_json::json!("edited lyric");
+        edited_clip["start_time"] = serde_json::json!(1.25);
+        let timeline = serde_json::json!({
+            "tracks": [
+                {"track_type": "video", "clips": [{"text": "visual label", "start_time": 0.0, "end_time": 30.0}]},
+                {"track_type": "subtitle", "muted": false, "clips": [edited_clip, clips[1].clone()]}
+            ]
+        });
+        let payload = workflow::render_subtitle_payload(&timeline);
+        assert_eq!(payload.len(), 2);
+        assert_eq!(payload[0]["text"], "edited lyric");
+        assert_eq!(payload[0]["start"], 1.25);
+        assert!(payload.iter().all(|item| item["text"] != "visual label"));
+
+        let muted = serde_json::json!({
+            "tracks": [{"track_type": "subtitle", "muted": true, "clips": clips}]
+        });
+        assert!(workflow::render_subtitle_payload(&muted).is_empty());
+    }
 }

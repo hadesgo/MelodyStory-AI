@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { clipBounds, moveClip, snapTime, splitClipAt, trimClipEnd, trimClipStart } from "@melodystory/timeline-engine";
+import { clipBounds, clipSlotBounds, moveClip, snapTime, splitClipAt, trimClipEnd, trimClipStart } from "@melodystory/timeline-engine";
 
 const clip = { id: "clip-1", start_time: 12, end_time: 18, locked: false };
 
@@ -55,5 +55,15 @@ describe("timeline editing", () => {
     const next = { id: "c", start_time: 20, end_time: 24 };
     expect(clipBounds(selected, [previous, selected, next], 30)).toEqual({ earliestStart: 10, latestEnd: 20 });
     expect(moveClip(selected, 50, 30)).toMatchObject({ start_time: 24, end_time: 30 });
+  });
+
+  it("finds the editable slot between neighbouring subtitle clips", () => {
+    const first = { id: "subtitle-a", start_time: 1, end_time: 5 };
+    const selected = { id: "subtitle-b", start_time: 6, end_time: 10 };
+    const last = { id: "subtitle-c", start_time: 12, end_time: 15 };
+    const clips = [last, selected, first];
+    expect(clipSlotBounds(clips, selected.id, 30)).toEqual({ earliestStart: 5, latestEnd: 12 });
+    expect(clipSlotBounds(clips, first.id, 30)).toEqual({ earliestStart: 0, latestEnd: 6 });
+    expect(clipSlotBounds(clips, "missing", 30)).toEqual({ earliestStart: 0, latestEnd: 30 });
   });
 });

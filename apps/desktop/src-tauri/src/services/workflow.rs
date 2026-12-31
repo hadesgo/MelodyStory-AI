@@ -1418,6 +1418,85 @@ fn persist_timeline_children(
     Ok(())
 }
 
+pub(crate) fn lyric_subtitle_clips(
+    analysis: Option<&Value>,
+    duration: f64,
+    track_id: &str,
+) -> Vec<Value> {
+    let mut clips: Vec<Value> = analysis
+        .and_then(|value| value["lyrics"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|line| {
+            let text = line["text"].as_str()?.trim();
+            let raw_start = line["start_time"].as_f64()?;
+            let raw_end = line["end_time"].as_f64()?;
+            if text.is_empty() || !raw_start.is_finite() || !raw_end.is_finite() {
+                return None;
+            }
+            let start = raw_start.clamp(0.0, duration);
+            let end = raw_end.clamp(0.0, duration);
+            if end <= start + 0.001 {
+                return None;
+            }
+            Some(json!({
+                "id": Uuid::new_v4().to_string(),
+                "track_id": track_id,
+                "kind": "subtitle",
+                "text": text,
+                "start_time": start,
+                "end_time": end,
+                "locked": false
+            }))
+        })
+        .collect();
+    clips.sort_by(|left, right| {
+        left["start_time"]
+            .as_f64()
+            .partial_cmp(&right["start_time"].as_f64())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    clips
+}
+
+pub(crate) fn render_subtitle_payload(timeline: &Value) -> Vec<Value> {
+    let Some(track) = timeline["tracks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|track| value_string(track, "track_type") == "subtitle")
+    else {
+        return Vec::new();
+    };
+    if track["muted"].as_bool().unwrap_or(false) {
+        return Vec::new();
+    }
+    let mut subtitles: Vec<Value> = track["clips"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|clip| {
+            if clip.get("enabled").and_then(Value::as_bool) == Some(false) {
+                return None;
+            }
+            let text = clip["text"].as_str()?.trim();
+            let start = clip["start_time"].as_f64()?;
+            let end = clip["end_time"].as_f64()?;
+            if text.is_empty() || !start.is_finite() || !end.is_finite() || end <= start {
+                return None;
+            }
+            Some(json!({"start": start, "end": end, "text": text}))
+        })
+        .collect();
+    subtitles.sort_by(|left, right| {
+        left["start"]
+            .as_f64()
+            .partial_cmp(&right["start"].as_f64())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    subtitles
+}
+
 pub fn build_timeline(state: &AppState, project_id: &str) -> CoreResult<Value> {
     let connection = project_connection(state, project_id)?;
     let settings = read_project(&connection, project_id)?.settings;
@@ -1452,7 +1531,6 @@ pub fn build_timeline(state: &AppState, project_id: &str) -> CoreResult<Value> {
     let subtitle_track_id = Uuid::new_v4().to_string();
     let audio_track_id = Uuid::new_v4().to_string();
     let mut video_clips = Vec::new();
-    let mut subtitle_clips = Vec::new();
     for shot in &shots {
         let shot_id = value_string(shot, "id");
         let start = shot["start_time"].as_f64().unwrap_or(0.0);
@@ -1468,10 +1546,10 @@ pub fn build_timeline(state: &AppState, project_id: &str) -> CoreResult<Value> {
         };
         let text: String = value_string(shot, "action").chars().take(28).collect();
         video_clips.push(json!({"id":Uuid::new_v4().to_string(),"track_id":video_track_id,"asset_id":asset_id,"shot_id":shot_id,"kind":kind,"relative_path":relative,"start_time":start,"end_time":end,"source_start":0.0,"source_end":end-start,"text":text,"effects":{},"transition":{"type":"soft_cut","duration":0.2},"locked":false}));
-        subtitle_clips.push(json!({"id":Uuid::new_v4().to_string(),"track_id":subtitle_track_id,"shot_id":shot_id,"kind":"subtitle","text":text,"start_time":start,"end_time":end,"locked":false}));
     }
     drop(statement);
-    let timeline = json!({"id":timeline_id,"project_id":project_id,"version":version,"name":"音乐驱动自动剪辑","duration":duration,"fps":settings["fps"].as_f64().unwrap_or(24.0),"width":settings["width"].as_u64().unwrap_or(1920),"height":settings["height"].as_u64().unwrap_or(1080),"status":"draft","tracks":[{"id":video_track_id,"name":"画面 V1","track_type":"video","muted":false,"locked":false,"clips":video_clips},{"id":subtitle_track_id,"name":"字幕 S1","track_type":"subtitle","muted":false,"locked":false,"clips":subtitle_clips},{"id":audio_track_id,"name":"原曲 A1","track_type":"audio","muted":false,"locked":false,"clips":[{"id":Uuid::new_v4().to_string(),"track_id":audio_track_id,"kind":"audio","relative_path":audio,"start_time":0.0,"end_time":duration,"source_start":0.0,"source_end":duration,"locked":true}]}]});
+    let subtitle_clips = lyric_subtitle_clips(analysis.as_ref(), duration, &subtitle_track_id);
+    let timeline = json!({"id":timeline_id,"project_id":project_id,"version":version,"name":"音乐驱动自动剪辑","duration":duration,"fps":settings["fps"].as_f64().unwrap_or(24.0),"width":settings["width"].as_u64().unwrap_or(1920),"height":settings["height"].as_u64().unwrap_or(1080),"status":"draft","tracks":[{"id":video_track_id,"name":"画面 V1","track_type":"video","muted":false,"locked":false,"clips":video_clips},{"id":subtitle_track_id,"name":"歌词字幕 S1","track_type":"subtitle","muted":false,"locked":false,"clips":subtitle_clips},{"id":audio_track_id,"name":"原曲 A1","track_type":"audio","muted":false,"locked":false,"clips":[{"id":Uuid::new_v4().to_string(),"track_id":audio_track_id,"kind":"audio","relative_path":audio,"start_time":0.0,"end_time":duration,"source_start":0.0,"source_end":duration,"locked":true}]}]});
     connection.execute("INSERT INTO timelines(id,project_id,version,name,duration,fps,width,height,timeline_json,status,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'draft',?10,?10)", params![timeline_id,project_id,version,value_string(&timeline,"name"),duration,timeline["fps"].as_f64().unwrap_or(24.0),timeline["width"].as_i64().unwrap_or(1920),timeline["height"].as_i64().unwrap_or(1080),timeline.to_string(),utc_now()])?;
     let mut connection = connection;
     persist_timeline_children(&mut connection, &timeline_id, &timeline)?;
@@ -1601,7 +1679,8 @@ pub fn create_export(
         .fps
         .unwrap_or(project.settings["fps"].as_u64().unwrap_or(24) as u32);
     let output_name = options.output_name.unwrap_or_else(|| "mv-1080p.mp4".into());
-    let body = json!({"project_id":project_id,"project_dir":root.to_string_lossy(),"audio_path":audio_path,"clips":clips,"width":width,"height":height,"fps":fps,"output_name":output_name});
+    let subtitles = render_subtitle_payload(&timeline);
+    let body = json!({"project_id":project_id,"project_dir":root.to_string_lossy(),"audio_path":audio_path,"clips":clips,"subtitles":subtitles,"width":width,"height":height,"fps":fps,"output_name":output_name});
     let local_id = insert_local_task(
         &connection,
         project_id,

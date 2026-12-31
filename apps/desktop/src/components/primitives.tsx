@@ -86,9 +86,12 @@ export function EmptyState({ icon, title, description, action }: { icon: ReactNo
 }
 
 export function formatTime(seconds: number | null | undefined, precise = false) {
-  if (seconds == null || Number.isNaN(seconds)) return "--:--";
-  const minutes = Math.floor(seconds / 60); const rest = Math.floor(seconds % 60);
-  return precise ? `${String(minutes).padStart(2, "0")}:${String(rest).padStart(2, "0")}.${String(Math.floor((seconds % 1) * 10))}` : `${String(minutes).padStart(2, "0")}:${String(rest).padStart(2, "0")}`;
+  if (seconds == null || !Number.isFinite(seconds)) return "--:--";
+  const totalTenths = Math.max(0, Math.round(seconds * 10));
+  const minutes = Math.floor(totalTenths / 600);
+  const rest = Math.floor((totalTenths % 600) / 10);
+  const base = `${String(minutes).padStart(2, "0")}:${String(rest).padStart(2, "0")}`;
+  return precise ? `${base}.${totalTenths % 10}` : base;
 }
 
 export function formatDate(value: string) {

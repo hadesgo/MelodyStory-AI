@@ -320,11 +320,18 @@ class RenderClip(StrictModel):
     source_end: float | None = Field(default=None, gt=0)
 
 
+class RenderSubtitle(StrictModel):
+    start: float = Field(ge=0)
+    end: float = Field(gt=0)
+    text: str = Field(min_length=1, max_length=2000)
+
+
 class RenderRequest(StrictModel):
     project_id: str
     project_dir: str
     audio_path: str
     clips: list[RenderClip]
+    subtitles: list[RenderSubtitle] = Field(default_factory=list)
     width: int = Field(default=1280, ge=320, le=3840)
     height: int = Field(default=720, ge=180, le=2160)
     fps: int = Field(default=24, ge=12, le=60)

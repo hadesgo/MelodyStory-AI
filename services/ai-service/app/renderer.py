@@ -66,7 +66,16 @@ async def render_movie(request: RenderRequest, ffmpeg: str, progress) -> dict:
         cursor = clip.end
     total = cursor
     srt_path = renders / f"{output.stem}.srt"
-    subtitle_entries = [(clip.start, clip.end, clip.text.strip()) for clip in clips if clip.text.strip()]
+    subtitle_entries: list[tuple[float, float, str]] = []
+    for subtitle in sorted(request.subtitles, key=lambda item: (item.start, item.end)):
+        text = subtitle.text.strip()
+        if not text:
+            continue
+        if subtitle.end <= subtitle.start:
+            raise ServiceError("INVALID_REQUEST", "字幕结束时间必须晚于开始时间", 422)
+        if subtitle.end > total + 0.05:
+            raise ServiceError("INVALID_REQUEST", f"字幕时间 {subtitle.end:.3f}s 超出成片时长 {total:.3f}s", 422)
+        subtitle_entries.append((subtitle.start, subtitle.end, text))
     srt_content = "\n\n".join(f"{index}\n{_format_srt_time(start)} --> {_format_srt_time(end)}\n{text}" for index, (start, end, text) in enumerate(subtitle_entries, 1))
     srt_path.write_text(srt_content or "", "utf-8")
     command = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1", "-nostats"]
