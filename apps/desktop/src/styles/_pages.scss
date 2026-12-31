@@ -356,6 +356,16 @@
 .shot-card { min-width: 0; padding: 0; overflow: hidden; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); text-align: left; transition: 170ms ease; }
 .shot-card:hover { transform: translateY(-2px); border-color: var(--line-strong); box-shadow: 0 9px 24px rgba(0,0,0,.16); }
 .shot-card.selected { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft), 0 10px 25px rgba(0,0,0,.2); }
+.shot-card[draggable="true"] { cursor: grab; }
+.shot-card.is-dragging { opacity: .42; transform: scale(.98); }
+.shot-card.is-drop-target { border-color: var(--teal); box-shadow: 0 0 0 2px var(--teal-soft); }
+.shot-card.is-drop-target .shot-hover { opacity: 1; }
+.shot-arrange-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.shot-arrange-grid button { display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-height: 29px; padding: 5px 7px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface-2); color: var(--text-soft); font-size: 8px; }
+.shot-arrange-grid button:hover:not(:disabled) { border-color: var(--accent-line); color: var(--accent); background: var(--accent-soft); }
+.shot-arrange-grid button.danger:hover:not(:disabled) { border-color: rgba(224,101,77,.35); color: var(--coral); background: var(--coral-soft); }
+.shot-arrange-grid button:disabled { opacity: .4; cursor: not-allowed; }
+.shot-arrange-section > p { margin-top: 8px; color: var(--muted); font-size: 7.5px; line-height: 1.5; }
 .shot-visual { position: relative; aspect-ratio: 16/9.2; overflow: hidden; }
 .shot-visual::after { content: ""; position: absolute; inset: 0; background: linear-gradient(to top, rgba(3,8,12,.66), transparent 42%); pointer-events: none; }
 .shot-topline { position: absolute; z-index: 2; top: 8px; left: 8px; right: 8px; display: flex; justify-content: space-between; align-items: center; }

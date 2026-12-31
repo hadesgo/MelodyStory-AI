@@ -46,6 +46,9 @@ pub fn run() {
             commands::storyboard_generate,
             commands::storyboard_approve,
             commands::shot_update,
+            commands::shot_reorder,
+            commands::shot_duplicate,
+            commands::shot_delete,
             commands::shot_image_generate,
             commands::shot_video_generate,
             commands::timeline_auto_build,
@@ -673,6 +676,97 @@ mod tests {
         let current_timeline = workflow::get_timeline(&state, &project.id).expect("timeline");
         assert_eq!(current_timeline["name"], "旧时间轴");
         assert_eq!(current_timeline["tracks"][0]["clips"][0]["id"], "clip-old");
+    }
+
+    #[test]
+    fn storyboard_workspace_reorders_duplicates_and_deletes_without_breaking_coverage() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let state = test_state(directory.path());
+        let project = services::create_project(
+            &state,
+            ProjectCreateInput {
+                name: "分镜工作台".into(),
+                description: None,
+                project_path: None,
+                settings: ProjectSettings::default(),
+            },
+        )
+        .expect("create project");
+        let stamp = "2026-12-31T00:00:00.000Z";
+        let connection = services::project_connection(&state, &project.id).expect("connection");
+        connection.execute("INSERT INTO storyboards(id,project_id,version,title,status,settings_json,storyboard_json,is_locked,created_at,updated_at) VALUES('board-edit',?1,1,'可编辑分镜','draft','{}','{}',0,?2,?2)", rusqlite::params![project.id, stamp]).expect("insert storyboard");
+        for (index, id, start, end, locked) in [
+            (0, "shot-a", 0.0, 2.0, 0),
+            (1, "shot-b", 2.0, 4.0, 0),
+            (2, "shot-c", 4.0, 6.0, 0),
+            (3, "shot-d", 6.0, 8.0, 1),
+        ] {
+            let code = format!("S{:03}", index + 1);
+            let shot = serde_json::json!({
+                "id": id, "storyboard_id": "board-edit", "shot_code": code, "title": format!("镜头{index}"), "description": "", "story_event_id": "",
+                "start_time": start, "end_time": end, "shot_type": "narrative", "shot_size": "wide", "camera_angle": "eye_level", "camera_motion": "locked",
+                "action": "动作", "emotion": "平静", "visual_description": "", "image_prompt": "", "video_prompt": "", "generation_strategy": "image_to_video",
+                "characters": ["character-1"], "locations": ["location-1"], "continuity_constraints": [], "order_index": index, "status": if locked == 1 { "approved" } else { "draft" }, "is_locked": locked == 1
+            });
+            connection.execute("INSERT INTO shots(id,storyboard_id,shot_code,title,description,start_time,end_time,shot_type,shot_size,camera_angle,camera_motion,action_json,emotion_json,visual_prompt,video_prompt,generation_strategy,order_index,status,is_locked,shot_json) VALUES(?1,'board-edit',?2,?3,'',?4,?5,'narrative','wide','eye_level','locked','{}','{}','','','image_to_video',?6,?7,?8,?9)", rusqlite::params![id, code, format!("镜头{index}"), start, end, index, if locked == 1 { "approved" } else { "draft" }, locked, shot.to_string()]).expect("insert shot");
+        }
+        drop(connection);
+
+        let reordered = workflow::reorder_shot(&state, &project.id, "shot-a", 2).expect("reorder");
+        let shots = reordered.as_array().expect("shots");
+        assert_eq!(shots[0]["id"], "shot-b");
+        assert_eq!(shots[2]["id"], "shot-a");
+        assert_eq!(shots[2]["start_time"], 4.0);
+        assert_eq!(shots[2]["end_time"], 6.0);
+        assert_eq!(shots[2]["shot_code"], "S003");
+        assert!(matches!(
+            workflow::reorder_shot(&state, &project.id, "shot-d", 1),
+            Err(crate::error::CoreError::Locked)
+        ));
+
+        let duplicated =
+            workflow::duplicate_shot(&state, &project.id, "shot-a").expect("duplicate");
+        let shots = duplicated.as_array().expect("shots after duplicate");
+        assert_eq!(shots.len(), 5);
+        let original = shots
+            .iter()
+            .find(|shot| shot["id"] == "shot-a")
+            .expect("original");
+        let copy = shots
+            .iter()
+            .find(|shot| shot["shot_code"] == "S003-C1")
+            .expect("copy");
+        assert_eq!(original["start_time"], 4.0);
+        assert_eq!(original["end_time"], 5.0);
+        assert_eq!(copy["start_time"], 5.0);
+        assert_eq!(copy["end_time"], 6.0);
+        assert_eq!(copy["is_locked"], false);
+        assert!(matches!(
+            workflow::duplicate_shot(&state, &project.id, "shot-d"),
+            Err(crate::error::CoreError::Locked)
+        ));
+
+        let copy_id = copy["id"].as_str().expect("copy id");
+        let deleted = workflow::delete_shot(&state, &project.id, copy_id).expect("delete copy");
+        let remaining = deleted.as_array().expect("remaining");
+        assert_eq!(remaining.len(), 4);
+        assert!(remaining.iter().all(|shot| shot["id"] != copy_id));
+        for pair in remaining.windows(2) {
+            assert!(
+                (pair[0]["end_time"].as_f64().unwrap() - pair[1]["start_time"].as_f64().unwrap())
+                    .abs()
+                    < 0.0001
+            );
+        }
+        assert_eq!(remaining.first().unwrap()["start_time"], 0.0);
+        assert_eq!(remaining.last().unwrap()["end_time"], 8.0);
+        assert!(matches!(
+            workflow::delete_shot(&state, &project.id, "shot-d"),
+            Err(crate::error::CoreError::Locked)
+        ));
+        let versions =
+            workflow::list_versions(&state, &project.id, Some("shot")).expect("shot history");
+        assert!(versions.as_array().expect("versions").len() >= 5);
     }
 
     #[test]

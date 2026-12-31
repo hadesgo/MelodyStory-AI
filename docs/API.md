@@ -201,6 +201,9 @@ interface ProjectSettings {
 | storyboard_update | 修改分镜 |
 | shot_get | 获取镜头 |
 | shot_update | 修改镜头 |
+| shot_reorder | 重排镜头并把内容移动到目标时间槽 |
+| shot_duplicate | 复制镜头并拆分原镜头时长 |
+| shot_delete | 删除未锁定镜头并扩展相邻镜头保持覆盖 |
 | asset_list | 获取资产 |
 | asset_get | 获取资产详情 |
 

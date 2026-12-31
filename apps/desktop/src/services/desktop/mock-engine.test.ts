@@ -99,4 +99,22 @@ describe("browser dependency impact preview", () => {
     const history = await mockInvoke<unknown>("version_list", { project_id: "project-echo-station", entity_type: "story" });
     expect(projectVersionSchema.array().parse(history.data).some((version) => version.change_summary === "恢复历史版本前自动保存当前故事")).toBe(true);
   });
+
+  it("reorders, duplicates and deletes shots while preserving continuous coverage", async () => {
+    const reordered = await mockInvoke<ProjectDetail["shots"]>("shot_reorder", { project_id: "project-echo-station", shot_id: "shot-001", target_index: 1 });
+    const shots = reordered.data!;
+    expect(shots[0]?.id).toBe("shot-002");
+    expect(shots[1]?.id).toBe("shot-001");
+    expect(shots[1]).toMatchObject({ shot_code: "S002", order_index: 1 });
+    const duplicated = await mockInvoke<ProjectDetail["shots"]>("shot_duplicate", { project_id: "project-echo-station", shot_id: "shot-001" });
+    const copy = duplicated.data!.find((shot) => shot.shot_code === "S002-C1");
+    expect(copy).toMatchObject({ is_locked: false, status: "draft" });
+    expect(duplicated.data).toHaveLength(19);
+    const deleted = await mockInvoke<ProjectDetail["shots"]>("shot_delete", { project_id: "project-echo-station", shot_id: copy!.id });
+    expect(deleted.data).toHaveLength(18);
+    for (let index = 1; index < deleted.data!.length; index += 1) expect(deleted.data![index]!.start_time).toBeCloseTo(deleted.data![index - 1]!.end_time, 3);
+    const locked = await mockInvoke<unknown>("shot_duplicate", { project_id: "project-echo-station", shot_id: "shot-011" });
+    expect(locked.success).toBe(false);
+    expect(locked.error?.code).toBe("TASK_CONFLICT");
+  });
 });

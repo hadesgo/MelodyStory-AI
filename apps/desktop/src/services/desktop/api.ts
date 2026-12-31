@@ -5,6 +5,7 @@ import {
   projectDetailSchema,
   projectSchema,
   referenceAssetImportSchema,
+  shotSchema,
   taskSchema,
   taskLogSchema,
   timelineSchema,
@@ -36,6 +37,7 @@ const projectListSchema = z.array(projectSchema);
 const taskListSchema = z.array(taskSchema);
 const taskLogListSchema = z.array(taskLogSchema);
 const versionListSchema = z.array(projectVersionSchema);
+const shotListSchema = z.array(shotSchema);
 const assetListSchema = z.array(assetSchema);
 
 export interface ProjectCreateInput {
@@ -78,6 +80,9 @@ export const api = {
   },
   shots: {
     async update(projectId: string, shotId: string, patch: Partial<Pick<Shot, "title" | "description" | "action" | "emotion" | "image_prompt" | "video_prompt" | "start_time" | "end_time" | "is_locked">>, summary?: string): Promise<Shot> { return desktopInvoke("shot_update", { project_id: projectId, shot_id: shotId, patch, summary: summary ?? null }); },
+    async reorder(projectId: string, shotId: string, targetIndex: number): Promise<Shot[]> { return shotListSchema.parse(await desktopInvoke("shot_reorder", { project_id: projectId, shot_id: shotId, target_index: targetIndex })); },
+    async duplicate(projectId: string, shotId: string): Promise<Shot[]> { return shotListSchema.parse(await desktopInvoke("shot_duplicate", { project_id: projectId, shot_id: shotId })); },
+    async remove(projectId: string, shotId: string): Promise<Shot[]> { return shotListSchema.parse(await desktopInvoke("shot_delete", { project_id: projectId, shot_id: shotId })); },
     async generateImage(projectId: string, shotId: string, options: { prompt?: string; width?: number; height?: number; seed?: number } = {}) { return desktopInvoke<{ task_id: string; status: string }>("shot_image_generate", { project_id: projectId, shot_id: shotId, prompt: options.prompt ?? null, width: options.width ?? null, height: options.height ?? null, seed: options.seed ?? null }); },
     async generateVideo(projectId: string, shotId: string, prompt?: string) { return desktopInvoke<{ task_id: string; status: string }>("shot_video_generate", { project_id: projectId, shot_id: shotId, prompt: prompt ?? null }); },
   },

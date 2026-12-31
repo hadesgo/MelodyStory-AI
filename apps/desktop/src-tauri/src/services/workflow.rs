@@ -1996,6 +1996,278 @@ pub fn update_shot(
     Ok(shot)
 }
 
+fn board_shots(connection: &Connection, storyboard_id: &str) -> CoreResult<Vec<Value>> {
+    let mut statement = connection.prepare(
+        "SELECT shot_json FROM shots WHERE storyboard_id=?1 ORDER BY order_index,shot_code",
+    )?;
+    let rows: Vec<Value> = statement
+        .query_map(params![storyboard_id], |row| row.get::<_, String>(0))?
+        .filter_map(Result::ok)
+        .filter_map(|raw| serde_json::from_str(&raw).ok())
+        .collect();
+    Ok(rows)
+}
+
+fn shot_history_version(
+    connection: &Connection,
+    project_id: &str,
+    shot_id: &str,
+) -> CoreResult<i64> {
+    Ok(connection.query_row(
+        "SELECT COALESCE(MAX(version),0)+1 FROM project_versions WHERE project_id=?1 AND entity_type='shot' AND entity_id=?2",
+        params![project_id, shot_id],
+        |row| row.get(0),
+    )?)
+}
+
+fn save_shot_history(
+    connection: &Connection,
+    project_id: &str,
+    shot: &Value,
+    summary: &str,
+) -> CoreResult<()> {
+    let shot_id = value_string(shot, "id");
+    let version = shot_history_version(connection, project_id, &shot_id)?;
+    record_version(
+        connection, project_id, "shot", &shot_id, version, shot, summary,
+    )
+}
+
+fn update_shot_row(connection: &Connection, shot: &Value) -> CoreResult<()> {
+    let locked = shot["is_locked"].as_bool().unwrap_or(false);
+    connection.execute(
+        "UPDATE shots SET shot_code=?2,title=?3,description=?4,start_time=?5,end_time=?6,shot_type=?7,shot_size=?8,camera_angle=?9,camera_motion=?10,action_json=?11,emotion_json=?12,visual_prompt=?13,video_prompt=?14,generation_strategy=?15,order_index=?16,status=?17,is_locked=?18,shot_json=?19 WHERE id=?1",
+        params![value_string(shot, "id"), value_string(shot, "shot_code"), value_string(shot, "title"), value_string(shot, "description"), shot["start_time"].as_f64().unwrap_or(0.0), shot["end_time"].as_f64().unwrap_or(0.0), value_string(shot, "shot_type"), value_string(shot, "shot_size"), value_string(shot, "camera_angle"), value_string(shot, "camera_motion"), json!(value_string(shot, "action")).to_string(), json!(value_string(shot, "emotion")).to_string(), value_string(shot, "image_prompt"), value_string(shot, "video_prompt"), value_string(shot, "generation_strategy"), shot["order_index"].as_i64().unwrap_or(0), value_string(shot, "status"), locked as i64, shot.to_string()],
+    )?;
+    Ok(())
+}
+
+fn insert_shot_row(connection: &Connection, storyboard_id: &str, shot: &Value) -> CoreResult<()> {
+    connection.execute("INSERT INTO shots(id,storyboard_id,shot_code,title,description,start_time,end_time,shot_type,shot_size,camera_angle,camera_motion,action_json,emotion_json,visual_prompt,video_prompt,generation_strategy,order_index,status,is_locked,shot_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)", params![value_string(shot,"id"),storyboard_id,value_string(shot,"shot_code"),value_string(shot,"title"),value_string(shot,"description"),shot["start_time"].as_f64().unwrap_or(0.0),shot["end_time"].as_f64().unwrap_or(0.0),value_string(shot,"shot_type"),value_string(shot,"shot_size"),value_string(shot,"camera_angle"),value_string(shot,"camera_motion"),json!(value_string(shot,"action")).to_string(),json!(value_string(shot,"emotion")).to_string(),value_string(shot,"image_prompt"),value_string(shot,"video_prompt"),value_string(shot,"generation_strategy"),shot["order_index"].as_i64().unwrap_or(0),value_string(shot,"status"),shot["is_locked"].as_bool().unwrap_or(false) as i64,shot.to_string()])?;
+    for character in shot["characters"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        connection.execute(
+            "INSERT OR IGNORE INTO shot_characters(shot_id,character_id) VALUES(?1,?2)",
+            params![value_string(shot, "id"), character],
+        )?;
+    }
+    for location in shot["locations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        connection.execute(
+            "INSERT OR IGNORE INTO shot_locations(shot_id,location_id) VALUES(?1,?2)",
+            params![value_string(shot, "id"), location],
+        )?;
+    }
+    Ok(())
+}
+
+fn mark_timeline_stale(connection: &Connection, project_id: &str) {
+    let _ = connection.execute(
+        "UPDATE timelines SET status='draft' WHERE project_id=?1 AND id=(SELECT id FROM timelines WHERE project_id=?1 ORDER BY version DESC LIMIT 1)",
+        params![project_id],
+    );
+}
+
+pub fn reorder_shot(
+    state: &AppState,
+    project_id: &str,
+    shot_id: &str,
+    target_index: usize,
+) -> CoreResult<Value> {
+    let mut connection = project_connection(state, project_id)?;
+    let storyboard_id: String = connection
+        .query_row(
+            "SELECT storyboard_id FROM shots WHERE id=?1",
+            params![shot_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or(CoreError::NotFound)?;
+    let mut shots = board_shots(&connection, &storyboard_id)?;
+    let old_index = shots
+        .iter()
+        .position(|shot| value_string(shot, "id") == shot_id)
+        .ok_or(CoreError::NotFound)?;
+    let target_index = target_index.min(shots.len().saturating_sub(1));
+    if old_index == target_index {
+        return Ok(Value::Array(shots));
+    }
+    let (from, to) = if old_index < target_index {
+        (old_index, target_index)
+    } else {
+        (target_index, old_index)
+    };
+    if shots[from..=to]
+        .iter()
+        .any(|shot| shot["is_locked"].as_bool().unwrap_or(false))
+    {
+        return Err(CoreError::Locked);
+    }
+    let slots: Vec<(f64, f64)> = shots[from..=to]
+        .iter()
+        .map(|shot| {
+            (
+                shot["start_time"].as_f64().unwrap_or(0.0),
+                shot["end_time"].as_f64().unwrap_or(0.0),
+            )
+        })
+        .collect();
+    let tx = connection.transaction()?;
+    for shot in &shots[from..=to] {
+        save_shot_history(&tx, project_id, shot, "重排分镜前保存镜头")?;
+    }
+    let moved = shots.remove(old_index);
+    shots.insert(target_index, moved);
+    for (offset, (start, end)) in slots.into_iter().enumerate() {
+        let index = from + offset;
+        shots[index]["start_time"] = json!(start);
+        shots[index]["end_time"] = json!(end);
+        shots[index]["shot_code"] = json!(format!("S{:03}", index + 1));
+        shots[index]["order_index"] = json!(index);
+        shots[index]["status"] = json!("edited");
+        shots[index]["is_locked"] = json!(false);
+        update_shot_row(&tx, &shots[index])?;
+    }
+    tx.execute(
+        "UPDATE projects SET updated_at=?2 WHERE id=?1",
+        params![project_id, utc_now()],
+    )?;
+    tx.commit()?;
+    mark_timeline_stale(&connection, project_id);
+    Ok(Value::Array(shots))
+}
+
+pub fn duplicate_shot(state: &AppState, project_id: &str, shot_id: &str) -> CoreResult<Value> {
+    let mut connection = project_connection(state, project_id)?;
+    let storyboard_id: String = connection
+        .query_row(
+            "SELECT storyboard_id FROM shots WHERE id=?1",
+            params![shot_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or(CoreError::NotFound)?;
+    let shots = board_shots(&connection, &storyboard_id)?;
+    let index = shots
+        .iter()
+        .position(|shot| value_string(shot, "id") == shot_id)
+        .ok_or(CoreError::NotFound)?;
+    let original = shots[index].clone();
+    if original["is_locked"].as_bool().unwrap_or(false) {
+        return Err(CoreError::Locked);
+    }
+    let start = original["start_time"].as_f64().unwrap_or(0.0);
+    let end = original["end_time"].as_f64().unwrap_or(0.0);
+    if end - start < 0.5 {
+        return Err(CoreError::Invalid(
+            "镜头时长不足 0.5 秒，无法复制并拆分时间".into(),
+        ));
+    }
+    let midpoint = ((start + end) / 2.0 * 1000.0).round() / 1000.0;
+    let base_code = value_string(&original, "shot_code");
+    let mut copy_number = 1;
+    let copy_code = loop {
+        let candidate = format!("{base_code}-C{copy_number}");
+        if shots
+            .iter()
+            .all(|shot| value_string(shot, "shot_code") != candidate)
+        {
+            break candidate;
+        }
+        copy_number += 1;
+    };
+    let tx = connection.transaction()?;
+    save_shot_history(&tx, project_id, &original, "复制镜头前保存原镜头")?;
+    let mut shortened = original.clone();
+    shortened["end_time"] = json!(midpoint);
+    shortened["status"] = json!("edited");
+    update_shot_row(&tx, &shortened)?;
+    let mut copy = original;
+    copy["id"] = json!(Uuid::new_v4().to_string());
+    copy["shot_code"] = json!(copy_code);
+    copy["title"] = json!(format!("{} · 副本", value_string(&copy, "title")));
+    copy["start_time"] = json!(midpoint);
+    copy["end_time"] = json!(end);
+    copy["status"] = json!("draft");
+    copy["is_locked"] = json!(false);
+    insert_shot_row(&tx, &storyboard_id, &copy)?;
+    record_version(
+        &tx,
+        project_id,
+        "shot",
+        &value_string(&copy, "id"),
+        1,
+        &copy,
+        "复制镜头",
+    )?;
+    tx.execute(
+        "UPDATE projects SET updated_at=?2 WHERE id=?1",
+        params![project_id, utc_now()],
+    )?;
+    tx.commit()?;
+    mark_timeline_stale(&connection, project_id);
+    Ok(Value::Array(board_shots(&connection, &storyboard_id)?))
+}
+
+pub fn delete_shot(state: &AppState, project_id: &str, shot_id: &str) -> CoreResult<Value> {
+    let mut connection = project_connection(state, project_id)?;
+    let storyboard_id: String = connection
+        .query_row(
+            "SELECT storyboard_id FROM shots WHERE id=?1",
+            params![shot_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or(CoreError::NotFound)?;
+    let shots = board_shots(&connection, &storyboard_id)?;
+    let index = shots
+        .iter()
+        .position(|shot| value_string(shot, "id") == shot_id)
+        .ok_or(CoreError::NotFound)?;
+    if shots[index]["is_locked"].as_bool().unwrap_or(false) {
+        return Err(CoreError::Locked);
+    }
+    if shots.len() <= 1 {
+        return Err(CoreError::Invalid("至少需要保留一个镜头".into()));
+    }
+    let deleted = shots[index].clone();
+    let neighbor_index = if index > 0 && !shots[index - 1]["is_locked"].as_bool().unwrap_or(false) {
+        Some(index - 1)
+    } else if index + 1 < shots.len() && !shots[index + 1]["is_locked"].as_bool().unwrap_or(false) {
+        Some(index + 1)
+    } else {
+        None
+    };
+    let neighbor_index = neighbor_index.ok_or(CoreError::Locked)?;
+    let tx = connection.transaction()?;
+    save_shot_history(&tx, project_id, &deleted, "删除镜头前保存快照")?;
+    let mut neighbor = shots[neighbor_index].clone();
+    save_shot_history(&tx, project_id, &neighbor, "扩展相邻镜头前保存快照")?;
+    if neighbor_index < index {
+        neighbor["end_time"] = deleted["end_time"].clone();
+    } else {
+        neighbor["start_time"] = deleted["start_time"].clone();
+    }
+    neighbor["status"] = json!("edited");
+    update_shot_row(&tx, &neighbor)?;
+    tx.execute("DELETE FROM shots WHERE id=?1", params![shot_id])?;
+    tx.execute(
+        "UPDATE projects SET updated_at=?2 WHERE id=?1",
+        params![project_id, utc_now()],
+    )?;
+    tx.commit()?;
+    mark_timeline_stale(&connection, project_id);
+    Ok(Value::Array(board_shots(&connection, &storyboard_id)?))
+}
+
 pub fn approve_storyboard(
     state: &AppState,
     project_id: &str,

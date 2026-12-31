@@ -302,6 +302,39 @@ pub fn shot_update(
 }
 
 #[tauri::command(rename_all = "snake_case")]
+pub fn shot_reorder(
+    state: State<'_, AppState>,
+    project_id: String,
+    shot_id: String,
+    target_index: usize,
+) -> ApiResponse<Value> {
+    envelope(workflow::reorder_shot(
+        &state,
+        &project_id,
+        &shot_id,
+        target_index,
+    ))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn shot_duplicate(
+    state: State<'_, AppState>,
+    project_id: String,
+    shot_id: String,
+) -> ApiResponse<Value> {
+    envelope(workflow::duplicate_shot(&state, &project_id, &shot_id))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn shot_delete(
+    state: State<'_, AppState>,
+    project_id: String,
+    shot_id: String,
+) -> ApiResponse<Value> {
+    envelope(workflow::delete_shot(&state, &project_id, &shot_id))
+}
+
+#[tauri::command(rename_all = "snake_case")]
 pub fn shot_image_generate(
     state: State<'_, AppState>,
     project_id: String,
