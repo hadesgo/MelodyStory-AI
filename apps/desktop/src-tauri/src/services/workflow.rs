@@ -421,7 +421,16 @@ struct NewTask<'a> {
 fn task_provenance(task_type: &str, parameters: &Value) -> (String, String, String) {
     let (provider, model_id, model_version) = match task_type {
         "music_analysis" => ("MelodyStory", "melodystory-signal-v1", "1.0.0"),
-        "story_generation" => ("MelodyStory", "local-story-rules-v1", "1.0.0"),
+        "story_generation" | "story_rewrite" => {
+            if let Some(model_id) = parameters["model_id"]
+                .as_str()
+                .filter(|value| !value.is_empty())
+            {
+                ("Registered text model", model_id, "registered")
+            } else {
+                ("MelodyStory", "local-story-rules-v1", "1.0.0")
+            }
+        }
         "visual_bible_generation" => ("MelodyStory", "local-visual-rules-v1", "1.0.0"),
         "storyboard_generation" => ("MelodyStory", "local-storyboard-rules-v1", "1.0.0"),
         "final_render" => ("MelodyStory", "ffmpeg", "system"),
@@ -714,6 +723,7 @@ fn endpoint_for_task(
     let endpoint = match task_type {
         "music_analysis" => format!("/projects/{project_id}/music/analyze"),
         "story_generation" => format!("/projects/{project_id}/stories/generate"),
+        "story_rewrite" => format!("/projects/{project_id}/stories/rewrite"),
         "visual_bible_generation" => format!("/projects/{project_id}/visual-bibles/generate"),
         "storyboard_generation" => format!("/projects/{project_id}/storyboards/generate"),
         "image_generation" => format!("/shots/{}/images/generate", shot_id.unwrap_or_default()),
@@ -809,6 +819,10 @@ pub(crate) fn apply_task_result(
             apply_story(&tx, project_id, result, &now)?;
             json!([])
         }
+        "story_rewrite" => {
+            apply_story_rewrite(&tx, project_id, result, &now)?;
+            json!([])
+        }
         "visual_bible_generation" => {
             apply_visual_bible(&tx, project_id, result, &now)?;
             json!([])
@@ -858,6 +872,7 @@ pub(crate) fn apply_task_result(
                 match task_type {
                     "music_analysis" => "music",
                     "story_generation" => "story",
+                    "story_rewrite" => "story",
                     "visual_bible_generation" => "visual",
                     "storyboard_generation" => "storyboard",
                     _ => "creation",
@@ -1383,6 +1398,56 @@ fn apply_story(
     Ok(())
 }
 
+fn apply_story_rewrite(
+    connection: &Connection,
+    project_id: &str,
+    result: &Value,
+    now: &str,
+) -> CoreResult<()> {
+    let story_id = value_string(result, "id");
+    if story_id.is_empty() {
+        return Err(CoreError::Invalid("局部重写结果缺少故事 ID".into()));
+    }
+    let (version, raw, locked): (i64, String, bool) = connection
+        .query_row(
+            "SELECT version,story_json,is_locked FROM stories WHERE id=?1 AND project_id=?2",
+            params![story_id, project_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?
+        .ok_or(CoreError::NotFound)?;
+    if locked {
+        return Err(CoreError::TaskConflict("locked".into()));
+    }
+    let previous: Value = serde_json::from_str(&raw)?;
+    let mut story = result.clone();
+    story["version"] = json!(version + 1);
+    story["status"] = json!("draft");
+    story["is_locked"] = json!(false);
+    validate_story_content(connection, project_id, &story)?;
+    connection.execute(
+        "UPDATE stories SET version=?2,title=?3,synopsis=?4,theme=?5,story_json=?6,status='draft',is_locked=0,updated_at=?7 WHERE id=?1",
+        params![
+            story_id,
+            version + 1,
+            value_string(&story, "title"),
+            value_string(&story, "synopsis"),
+            value_string(&story, "theme"),
+            story.to_string(),
+            now
+        ],
+    )?;
+    sync_story_content(connection, project_id, &story_id, &story)?;
+    let summary = story["generation_meta"]["section"]
+        .as_str()
+        .map(|section| format!("局部重写故事：{section}"))
+        .unwrap_or_else(|| "局部重写故事".into());
+    record_version(
+        connection, project_id, "story", &story_id, version, &previous, &summary,
+    )?;
+    Ok(())
+}
+
 pub(crate) fn apply_visual_bible(
     connection: &Connection,
     project_id: &str,
@@ -1611,7 +1676,7 @@ pub fn start_story(state: &AppState, project_id: &str, request: StoryRequest) ->
         ),
         None => ("flexible".into(), json!("auto"), false),
     };
-    let body = json!({"analysis_id":analysis["id"],"narrative_mode":request.narrative_mode.unwrap_or_else(||"imagery_expansion".into()),"story_style":request.story_style.unwrap_or_else(||"cinematic".into()),"story_options":{"ending_type":ending_type,"character_count":character_count,"allow_dialogue":allow_dialogue},"candidate_count":candidate_count});
+    let body = json!({"analysis_id":analysis["id"],"analysis":analysis,"narrative_mode":request.narrative_mode.unwrap_or_else(||"imagery_expansion".into()),"story_style":request.story_style.unwrap_or_else(||"cinematic".into()),"story_options":{"ending_type":ending_type,"character_count":character_count,"allow_dialogue":allow_dialogue},"candidate_count":candidate_count,"model_id":request.model_id.filter(|value| !value.trim().is_empty())});
     let local_id = insert_local_task(
         &connection,
         project_id,
@@ -1634,6 +1699,86 @@ pub fn start_story(state: &AppState, project_id: &str, request: StoryRequest) ->
         body,
         None,
         "生成故事提案".into(),
+    );
+    Ok(json!({"task_id":local_id,"status":"queued"}))
+}
+
+pub fn start_story_rewrite(
+    state: &AppState,
+    project_id: &str,
+    story_id: &str,
+    section: &str,
+    instruction: &str,
+    model_id: Option<String>,
+) -> CoreResult<Value> {
+    if !matches!(
+        section,
+        "title"
+            | "theme"
+            | "logline"
+            | "synopsis"
+            | "characters"
+            | "events"
+            | "conflicts"
+            | "turning_points"
+            | "climax"
+            | "ending"
+            | "music_mapping"
+    ) {
+        return Err(CoreError::Invalid("不支持重写该故事部分".into()));
+    }
+    let connection = project_connection(state, project_id)?;
+    let (raw, locked): (String, bool) = connection
+        .query_row(
+            "SELECT story_json,is_locked FROM stories WHERE id=?1 AND project_id=?2",
+            params![story_id, project_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .ok_or(CoreError::NotFound)?;
+    if locked {
+        return Err(CoreError::TaskConflict("故事已锁定，请先解锁".into()));
+    }
+    let story: Value = serde_json::from_str(&raw)?;
+    let analysis = latest_json(
+        &connection,
+        "SELECT analysis_json FROM audio_analyses WHERE project_id=?1 ORDER BY created_at DESC LIMIT 1",
+        project_id,
+    )?;
+    let model_id = model_id.filter(|value| !value.trim().is_empty());
+    let body = json!({
+        "story": story,
+        "analysis": analysis,
+        "section": section,
+        "instruction": instruction.trim(),
+        "model_id": model_id
+    });
+    let prompt = format!("局部重写故事：{section}");
+    let local_id = insert_local_task(
+        &connection,
+        project_id,
+        &NewTask {
+            task_type: "story_rewrite",
+            shot_id: None,
+            prompt: &prompt,
+            parameters: &body,
+            parent: None,
+            retry_count: 0,
+            input_assets: json!([
+                {"id": story_id, "role": "story"},
+                {"id": analysis["id"], "role": "analysis"}
+            ]),
+        },
+    )?;
+    spawn_remote(
+        state.clone(),
+        project_id.into(),
+        local_id.clone(),
+        "story_rewrite".into(),
+        format!("/projects/{project_id}/stories/rewrite"),
+        body,
+        None,
+        "局部重写故事".into(),
     );
     Ok(json!({"task_id":local_id,"status":"queued"}))
 }

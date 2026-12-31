@@ -46,6 +46,7 @@ pub fn run() {
             commands::reference_asset_import,
             commands::analysis_start,
             commands::story_generate,
+            commands::story_rewrite,
             commands::story_update,
             commands::story_approve,
             commands::visual_generate,
@@ -1372,6 +1373,89 @@ mod tests {
             .expect("corrupt registry");
         let error = services::list_projects(&state).expect_err("corrupt registry is visible");
         assert!(matches!(error, crate::error::CoreError::Storage(_)));
+    }
+
+    #[test]
+    fn targeted_story_rewrite_applies_as_a_new_version_and_preserves_history() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let state = test_state(directory.path());
+        let project = services::create_project(
+            &state,
+            ProjectCreateInput {
+                name: "局部重写".into(),
+                description: None,
+                project_path: None,
+                settings: ProjectSettings::default(),
+            },
+        )
+        .expect("create project");
+        let root = services::project_path(&state, &project.id).expect("root");
+        let character = serde_json::json!({"id":"character-r","name":"林夏","role":"主角","description":"","appearance":["黑发"],"personality":["克制"],"costume":["风衣"],"arc":"原来的弧线"});
+        let event = serde_json::json!({"id":"event-r","title":"原事件","description":"原描述","event_type":"verse","start_time":0.0,"end_time":5.0,"order_index":0,"music_section_id":"section-r","emotion":"内省"});
+        let story = serde_json::json!({
+            "id":"story-r","analysis_id":"analysis-r","version":1,"title":"原标题","theme":"原主题","logline":"原一句话","synopsis":"原梗概",
+            "narrative_mode":"imagery_expansion","narrative_style":"cinematic","characters":[character],"events":[event],
+            "conflicts":["原冲突"],"turning_points":["原转折"],"climax":{"title":"原高潮"},"ending":{"title":"原结局"},
+            "music_mapping":[{"section_id":"section-r","story_event_id":"event-r","intensity":0.6,"visual_idea":"原映射"}],
+            "generation_meta":{"engine":"local-procedural-v1"},"status":"draft","is_locked":false
+        });
+        let connection = services::project_connection(&state, &project.id).expect("connection");
+        connection
+            .execute("INSERT INTO stories(id,project_id,version,title,synopsis,theme,narrative_mode,story_json,status,is_locked,created_at,updated_at) VALUES('story-r',?1,1,'原标题','原梗概','原主题','imagery_expansion',?2,'draft',0,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')", rusqlite::params![project.id, story.to_string()])
+            .expect("insert story");
+        connection
+            .execute("INSERT INTO generation_tasks(id,project_id,task_type,status,prompt,created_at) VALUES('rewrite-task',?1,'story_rewrite','running','局部重写','2026-01-01T00:00:00Z')", rusqlite::params![project.id])
+            .expect("insert task");
+        drop(connection);
+        let mut rewritten = story.clone();
+        rewritten["title"] = serde_json::json!("模型重写标题");
+        rewritten["generation_meta"] = serde_json::json!({"engine":"registered-text","model_id":"text-model","section":"title"});
+        workflow::apply_task_result(
+            &project.id,
+            "rewrite-task",
+            &root,
+            "story_rewrite",
+            &rewritten,
+            None,
+        )
+        .expect("apply rewrite");
+        let connection = services::project_connection(&state, &project.id).expect("reconnect");
+        let (version, title, status, locked, raw): (i64, String, String, bool, String) = connection
+            .query_row(
+                "SELECT version,title,status,is_locked,story_json FROM stories WHERE id='story-r'",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .expect("rewritten story");
+        assert_eq!(version, 2);
+        assert_eq!(title, "模型重写标题");
+        assert_eq!(status, "draft");
+        assert!(!locked);
+        let current: serde_json::Value = serde_json::from_str(&raw).expect("story json");
+        assert_eq!(current["generation_meta"]["section"], "title");
+        assert_eq!(current["events"][0]["id"], "event-r");
+        let (snapshot, summary): (String, String) = connection
+            .query_row("SELECT snapshot_json,change_summary FROM project_versions WHERE entity_type='story' AND entity_id='story-r' ORDER BY created_at DESC LIMIT 1", [], |row| Ok((row.get(0)?,row.get(1)?)))
+            .expect("previous snapshot");
+        let previous: serde_json::Value = serde_json::from_str(&snapshot).expect("snapshot json");
+        assert_eq!(previous["title"], "原标题");
+        assert_eq!(summary, "局部重写故事：title");
+        let task_status: String = connection
+            .query_row(
+                "SELECT status FROM generation_tasks WHERE id='rewrite-task'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("task status");
+        assert_eq!(task_status, "completed");
     }
 
     #[test]

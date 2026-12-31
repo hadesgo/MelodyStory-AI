@@ -31,6 +31,15 @@ def test_signal_analysis_produces_editable_structured_result(audio_fixture, lrc_
     assert all(0 <= value <= 1 for value in waveform)
     assert max(waveform) == 1
     assert max(waveform) - min(waveform) > 0.2
+    understanding = result.lyric_understanding
+    assert understanding is not None
+    assert understanding.source == "local-lexical-v1"
+    assert "告别" in understanding.core_theme or "记忆" in understanding.core_theme
+    assert understanding.key_imagery and any("雨" in item or "光" in item for item in understanding.key_imagery)
+    assert understanding.main_characters and understanding.relationships and understanding.time_and_space
+    assert understanding.metaphors and understanding.story_conflict and understanding.ending_tendency
+    assert understanding.emotional_shift and understanding.evidence
+    assert 0 < understanding.confidence <= 0.92
 
 
 def test_plain_lyrics_receive_deterministic_timing():

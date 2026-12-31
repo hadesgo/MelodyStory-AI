@@ -205,6 +205,25 @@ pub fn story_generate(
 }
 
 #[tauri::command(rename_all = "snake_case")]
+pub fn story_rewrite(
+    state: State<'_, AppState>,
+    project_id: String,
+    story_id: String,
+    section: String,
+    instruction: Option<String>,
+    model_id: Option<String>,
+) -> ApiResponse<Value> {
+    envelope(workflow::start_story_rewrite(
+        &state,
+        &project_id,
+        &story_id,
+        &section,
+        instruction.as_deref().unwrap_or(""),
+        model_id,
+    ))
+}
+
+#[tauri::command(rename_all = "snake_case")]
 pub fn story_update(
     state: State<'_, AppState>,
     project_id: String,

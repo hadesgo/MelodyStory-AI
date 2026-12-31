@@ -138,7 +138,24 @@ describe("browser dependency impact preview", () => {
     expect(generated.success).toBe(true);
     await new Promise((resolve) => setTimeout(resolve, 800));
     const opened = await mockInvoke<ProjectDetail>("project_open", { project_id: "project-echo-station" });
-    expect(opened.data?.story).toMatchObject({ narrative_mode: "narrative_adaptation", narrative_style: "poetic", ending: { type: "twist" } });
+    expect(opened.data?.story).toMatchObject({ narrative_mode: "narrative_adaptation", narrative_style: "poetic", ending: { type: "twist" }, generation_meta: { engine: "local-procedural-v1", prompt_version: "story-v0.2" } });
+  });
+
+  it("understands lyrics and rewrites one story section while preserving references", async () => {
+    const opened = await mockInvoke<ProjectDetail>("project_open", { project_id: "project-echo-station" });
+    const story = opened.data!.story!;
+    expect(opened.data?.analysis?.lyric_understanding).toMatchObject({ source: "local-lexical-v1", core_theme: expect.stringContaining("告别") });
+    const eventIds = story.events.map((event) => event.id);
+    if (story.is_locked) await mockInvoke("story_update", { project_id: "project-echo-station", story_id: story.id, patch: { is_locked: false }, summary: "局部重写前解锁" });
+    const unsupported = await mockInvoke<unknown>("story_rewrite", { project_id: "project-echo-station", story_id: story.id, section: "synopsis", instruction: "", model_id: "registered-model" });
+    expect(unsupported.success).toBe(false);
+    expect(unsupported.error?.code).toBe("MODEL_UNAVAILABLE");
+    const queued = await mockInvoke<{ task_id: string }>("story_rewrite", { project_id: "project-echo-station", story_id: story.id, section: "title", instruction: "突出雨的意象", model_id: null });
+    expect(queued.success).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    const rewritten = await mockInvoke<ProjectDetail>("project_open", { project_id: "project-echo-station" });
+    expect(rewritten.data?.story).toMatchObject({ id: story.id, title: "雨之后", status: "draft", is_locked: false, generation_meta: { section: "title", engine: "local-procedural-v1" } });
+    expect(rewritten.data?.story?.events.map((event) => event.id)).toEqual(eventIds);
   });
 
   it("calibrates analysis values and rejects invalid musical ranges in browser preview", async () => {

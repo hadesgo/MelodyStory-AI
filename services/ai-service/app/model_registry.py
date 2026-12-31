@@ -306,3 +306,16 @@ class ModelRegistry:
     async def status(self, model_id: str) -> dict[str, Any]:
         model = await self.get_model(model_id)
         return {"model_id": model_id, "status": model["status"], "loaded": model.get("loaded", False)}
+
+    async def complete_text(self, model_id: str, messages: list[dict[str, str]]) -> str:
+        """Invoke an explicitly selected registered text model without fallback."""
+        record = self._records.get(model_id)
+        if record is None or record.model_type != "text":
+            raise ServiceError("MODEL_UNAVAILABLE", "所选文本模型不存在或尚未注册", 404)
+        if not record.enabled:
+            raise ServiceError("MODEL_UNAVAILABLE", "所选文本模型已停用", 409)
+        result = await self._adapter(record).submit({"messages": messages, "temperature": 0.45})
+        text = result.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise ServiceError("MODEL_UNAVAILABLE", "文本模型返回了空内容", 502)
+        return text

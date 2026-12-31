@@ -69,6 +69,22 @@ class EmotionPoint(StrictModel):
     source: str = "signal"
 
 
+class LyricUnderstanding(StrictModel):
+    core_theme: str
+    narrative_perspective: str
+    main_characters: list[str]
+    relationships: list[str]
+    time_and_space: list[str]
+    emotional_shift: str
+    key_imagery: list[str]
+    metaphors: list[str]
+    story_conflict: str
+    ending_tendency: str
+    evidence: list[str] = Field(default_factory=list)
+    confidence: float = Field(ge=0, le=1)
+    source: str = "local-lexical-v1"
+
+
 class MusicAnalysis(StrictModel):
     id: str
     audio_asset_id: str
@@ -80,6 +96,7 @@ class MusicAnalysis(StrictModel):
     sections: list[SongSection]
     lyrics: list[LyricLine]
     emotion_curve: list[EmotionPoint]
+    lyric_understanding: LyricUnderstanding | None = None
     confidence: float = Field(ge=0, le=1)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
@@ -106,6 +123,7 @@ class StoryGenerateRequest(StrictModel):
     story_style: str = "cinematic"
     story_options: StoryOptions = Field(default_factory=StoryOptions)
     candidate_count: int = Field(default=1, ge=1, le=4)
+    model_id: str | None = None
 
     @model_validator(mode="after")
     def needs_analysis(self):
@@ -161,6 +179,7 @@ class Story(StrictModel):
     climax: dict[str, Any]
     ending: dict[str, Any]
     music_mapping: list[MusicMapping]
+    generation_meta: dict[str, Any] = Field(default_factory=dict)
     status: str = "draft"
     is_locked: bool = False
 
@@ -179,6 +198,63 @@ class StoryPatch(StrictModel):
     status: str | None = None
     is_locked: bool | None = None
     change_summary: str = "手动修改"
+
+
+StoryRewriteSection = Literal[
+    "title",
+    "theme",
+    "logline",
+    "synopsis",
+    "characters",
+    "events",
+    "conflicts",
+    "turning_points",
+    "climax",
+    "ending",
+    "music_mapping",
+]
+
+
+class StoryRewriteRequest(StrictModel):
+    story: Story
+    analysis: MusicAnalysis | None = None
+    section: StoryRewriteSection
+    instruction: str = Field(default="", max_length=500)
+    model_id: str | None = None
+
+
+class StoryCharacterPlan(StrictModel):
+    name: str = Field(min_length=1, max_length=40)
+    role: str = Field(min_length=1, max_length=40)
+    description: str = Field(min_length=1, max_length=1000)
+    appearance: list[str] = Field(min_length=1, max_length=8)
+    personality: list[str] = Field(min_length=1, max_length=8)
+    costume: list[str] = Field(min_length=1, max_length=8)
+    arc: str = Field(min_length=1, max_length=500)
+
+
+class StoryEventPlan(StrictModel):
+    title: str = Field(min_length=1, max_length=80)
+    description: str = Field(min_length=1, max_length=1500)
+    emotion: str = Field(min_length=1, max_length=80)
+
+
+class StoryPlan(StrictModel):
+    """Model-facing story shape; IDs and music timing are assigned by the service."""
+
+    title: str = Field(min_length=1, max_length=80)
+    theme: str = Field(min_length=1, max_length=500)
+    logline: str = Field(min_length=1, max_length=500)
+    synopsis: str = Field(min_length=1, max_length=5000)
+    characters: list[StoryCharacterPlan] = Field(min_length=1, max_length=4)
+    events: list[StoryEventPlan] = Field(min_length=1, max_length=24)
+    conflicts: list[str] = Field(min_length=1, max_length=6)
+    turning_points: list[str] = Field(min_length=1, max_length=8)
+    climax_index: int = Field(ge=0)
+    climax_title: str = Field(min_length=1, max_length=120)
+    climax_description: str = Field(min_length=1, max_length=1500)
+    ending_title: str = Field(min_length=1, max_length=120)
+    ending_description: str = Field(min_length=1, max_length=1500)
 
 
 class ArtStyle(StrictModel):

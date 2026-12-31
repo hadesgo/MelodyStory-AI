@@ -73,7 +73,7 @@ export function WorkstationShell() {
             return <NavLink key={item.id} to={`/projects/${projectId}/${item.id}`} className={({ isActive }) => `nav-item ${isActive ? "active" : ""}`} title={sidebarCollapsed ? item.label : undefined}><Icon size={17} strokeWidth={1.7} /><span>{item.label}</span>{complete && <i className="nav-complete" />}</NavLink>;
           })}</div>)}
         </nav>
-        {!sidebarCollapsed && <div className="sidebar-foot"><div className="local-note"><span className="local-icon"><Layers3 size={15} /></span><div><strong>本地工程</strong><span>数据保存在此设备</span></div><i /></div><span className="version">MelodyStory AI · v0.1</span></div>}
+        {!sidebarCollapsed && <div className="sidebar-foot"><div className="local-note"><span className="local-icon"><Layers3 size={15} /></span><div><strong>本地工程</strong><span>数据保存在此设备</span></div><i /></div><span className="version">MelodyStory AI · v0.2</span></div>}
       </aside>
 
       <section className="workspace-center">
@@ -128,7 +128,7 @@ export function WorkstationShell() {
 }
 
 export function taskTypeLabel(type: string) {
-  return ({ music_analysis: "音乐分析", story_generation: "故事提案", visual_bible_generation: "视觉圣经", storyboard_generation: "分镜设计", image_generation: "关键帧生成", video_generation: "视频生成", final_render: "成片渲染" } as Record<string, string>)[type] ?? type;
+  return ({ music_analysis: "音乐分析", story_generation: "故事提案", story_rewrite: "故事局部重写", visual_bible_generation: "视觉圣经", storyboard_generation: "分镜设计", image_generation: "关键帧生成", video_generation: "视频生成", final_render: "成片渲染" } as Record<string, string>)[type] ?? type;
 }
 
 function versionEntityLabel(type: VersionEntityType) {

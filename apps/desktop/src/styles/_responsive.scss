@@ -32,6 +32,7 @@
   .overview-hero { grid-template-columns: 1fr; }
   .overview-hero-art { display: none; }
   .music-detail-grid { grid-template-columns: 1fr; }
+  .semantic-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .story-grid { grid-template-columns: 1fr; }
   .story-side { position: static; }
   .themes-grid, .style-grid { grid-template-columns: repeat(2, 1fr); }
@@ -65,6 +66,8 @@
   .bible-art { display: none; }
   .location-grid { grid-template-columns: 1fr; }
   .story-hero { padding: 22px; }
+  .semantic-grid { grid-template-columns: 1fr; }
+  .semantic-theme, .semantic-conflict { grid-column: auto; }
   .character-grid { grid-template-columns: 1fr; }
   .action-card { grid-template-columns: 1fr; }
   .action-visual { min-height: 150px; }

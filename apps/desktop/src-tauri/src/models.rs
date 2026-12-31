@@ -82,6 +82,7 @@ pub struct StoryRequest {
     pub story_style: Option<String>,
     pub candidate_count: Option<u32>,
     pub story_options: Option<StoryOptionsRequest>,
+    pub model_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

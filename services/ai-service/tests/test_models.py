@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from fastapi.testclient import TestClient
@@ -104,6 +105,113 @@ def test_register_test_load_invoke_and_remove_openai_compatible_model(tmp_path, 
             )
             assert rejected.status_code == 422
             assert rejected.json()["error"]["code"] == "INVALID_REQUEST"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def _story_plan(title: str) -> dict:
+    return {
+        "title": title,
+        "theme": "告别让人物重新理解记忆与当下的关系。",
+        "logline": "林夏在旧站台听见回声，并主动完成迟到多年的告别。",
+        "synopsis": "一场雨把林夏带回旧站台。她循着光与列车的声音，发现真正需要告别的不是某个人，而是自己对过去的误解。",
+        "characters": [{"name": "林夏", "role": "主角", "description": "习惯保存旧物的记录者。", "appearance": ["微卷黑发"], "personality": ["克制"], "costume": ["深蓝风衣"], "arc": "从回避告别到主动解释记忆。"}],
+        "events": [{"title": "雨夜回声", "description": "林夏在站台重新听见告别，并选择把未寄出的信读出来。", "emotion": "克制而明亮"}],
+        "conflicts": ["保存记忆与继续前行之间的拉扯"],
+        "turning_points": ["雨声让她发现告别一直被自己误读"],
+        "climax_index": 0,
+        "climax_title": "把信读给当下",
+        "climax_description": "林夏不再等待过去回应，而是在灯光下说出自己的选择。",
+        "ending_title": "带着回声出发",
+        "ending_description": "她没有抹去遗憾，而是带着新的理解走出站台。",
+    }
+
+
+class StoryModelHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):  # noqa: A002
+        return None
+
+    def _json(self, status: int, payload: dict):
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        payload = json.loads(self.rfile.read(length))
+        prompt = "\n".join(message.get("content", "") for message in payload.get("messages", []))
+        title = "模型局部重写后的标题" if "局部重写" in prompt else "模型创作的雨夜回声"
+        content = json.dumps(_story_plan(title), ensure_ascii=False)
+        self._json(200, {"choices": [{"message": {"content": content}}]})
+
+
+def _wait(client: TestClient, task_id: str) -> dict:
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        task = client.get(f"/api/v1/tasks/{task_id}", headers=HEADERS).json()["data"]
+        if task["status"] in {"completed", "failed", "cancelled"}:
+            return task
+        time.sleep(0.03)
+    raise AssertionError("creative task did not finish")
+
+
+def test_registered_text_model_generates_and_rewrites_only_the_selected_story_section(tmp_path):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), StoryModelHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        app = create_app(Settings("model-session", tmp_path / "state", "ffmpeg", "ffprobe", 1))
+        analysis = {
+            "id": "analysis-model", "audio_asset_id": "audio-model", "duration": 12, "bpm": 120, "confidence": 0.8,
+            "beats": [],
+            "sections": [{"id": "section-1", "section_type": "full", "label": "全曲", "start_time": 0, "end_time": 12, "confidence": 0.8, "order_index": 0, "energy": 0.7}],
+            "lyrics": [{"id": "line-1", "line_index": 0, "text": "雨落在旧站台，光在黎明出现", "start_time": 0, "end_time": 5, "section_id": "section-1", "emotion": "眷恋"}],
+            "emotion_curve": [],
+            "lyric_understanding": {"core_theme": "告别与释怀", "narrative_perspective": "第一人称", "main_characters": ["叙述者"], "relationships": ["叙述者回望过去"], "time_and_space": ["雨夜站台"], "emotional_shift": "忧伤转向释然", "key_imagery": ["雨"], "metaphors": ["雨代表被释放的情绪"], "story_conflict": "保存记忆还是继续前行", "ending_tendency": "带着理解出发", "confidence": 0.8, "source": "local-lexical-v1"},
+            "metadata": {},
+        }
+        with TestClient(app) as client:
+            registered = client.post(
+                "/api/v1/models/register", headers=HEADERS,
+                json={"name": "故事测试模型", "provider": "本地测试", "model_type": "text", "deployment_type": "local", "endpoint": f"http://127.0.0.1:{server.server_port}/v1", "model_name": "test-chat"},
+            ).json()["data"]
+            model_id = registered["id"]
+            started = client.post(
+                "/api/v1/projects/project-model/stories/generate", headers=HEADERS,
+                json={"analysis": analysis, "narrative_mode": "narrative_adaptation", "model_id": model_id},
+            ).json()
+            assert started["success"], started
+            generated_task = _wait(client, started["data"]["task_id"])
+            assert generated_task["status"] == "completed", generated_task
+            story = generated_task["result"]
+            assert story["title"] == "模型创作的雨夜回声"
+            assert story["generation_meta"] == {"engine": "registered-text", "model_id": model_id, "prompt_version": "story-v0.2", "output_contract": "StoryPlan/v1"}
+            assert story["events"][0]["start_time"] == 0 and story["events"][0]["end_time"] == 12
+            assert story["music_mapping"][0]["story_event_id"] == story["events"][0]["id"]
+
+            original_event = story["events"][0]
+            rewrite = client.post(
+                "/api/v1/projects/project-model/stories/rewrite", headers=HEADERS,
+                json={"story": story, "analysis": analysis, "section": "title", "instruction": "更克制", "model_id": model_id},
+            ).json()
+            rewrite_task = _wait(client, rewrite["data"]["task_id"])
+            assert rewrite_task["status"] == "completed", rewrite_task
+            rewritten = rewrite_task["result"]
+            assert rewritten["id"] == story["id"] and rewritten["title"] == "模型局部重写后的标题"
+            assert rewritten["events"] == story["events"] and rewritten["synopsis"] == story["synopsis"]
+            assert rewritten["generation_meta"]["section"] == "title"
+
+            missing = client.post(
+                "/api/v1/projects/project-model/stories/generate", headers=HEADERS,
+                json={"analysis": analysis, "model_id": "missing-model"},
+            ).json()
+            failed = _wait(client, missing["data"]["task_id"])
+            assert failed["status"] == "failed" and failed["error"]["code"] == "MODEL_UNAVAILABLE"
     finally:
         server.shutdown()
         server.server_close()

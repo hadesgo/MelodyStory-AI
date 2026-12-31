@@ -52,12 +52,27 @@ export const beatSchema = z.object({ timestamp: z.number(), beat_index: z.number
 export const sectionSchema = z.object({ id: z.string(), section_type: z.string(), label: z.string().default(""), start_time: z.number(), end_time: z.number(), confidence: z.number(), order_index: z.number(), energy: z.number() });
 export const lyricSchema = z.object({ id: z.string(), line_index: z.number(), text: z.string(), start_time: z.number().nullable().optional(), end_time: z.number().nullable().optional(), section_id: z.string().nullable().optional(), emotion: z.string().default("neutral") });
 export const emotionPointSchema = z.object({ timestamp: z.number(), valence: z.number(), arousal: z.number(), intensity: z.number(), emotion_label: z.string(), source: z.string() });
-export const analysisSchema = z.object({ id: z.string(), audio_asset_id: z.string(), duration: z.number(), bpm: z.number(), key_signature: z.string(), time_signature: z.string(), confidence: z.number(), beats: z.array(beatSchema), sections: z.array(sectionSchema), lyrics: z.array(lyricSchema), emotion_curve: z.array(emotionPointSchema), metadata: z.record(z.string(), z.unknown()).default({}) });
+export const lyricUnderstandingSchema = z.object({
+  core_theme: z.string(),
+  narrative_perspective: z.string(),
+  main_characters: z.array(z.string()),
+  relationships: z.array(z.string()),
+  time_and_space: z.array(z.string()),
+  emotional_shift: z.string(),
+  key_imagery: z.array(z.string()),
+  metaphors: z.array(z.string()),
+  story_conflict: z.string(),
+  ending_tendency: z.string(),
+  evidence: z.array(z.string()).default([]),
+  confidence: z.number(),
+  source: z.string(),
+});
+export const analysisSchema = z.object({ id: z.string(), audio_asset_id: z.string(), duration: z.number(), bpm: z.number(), key_signature: z.string(), time_signature: z.string(), confidence: z.number(), beats: z.array(beatSchema), sections: z.array(sectionSchema), lyrics: z.array(lyricSchema), emotion_curve: z.array(emotionPointSchema), lyric_understanding: lyricUnderstandingSchema.nullable().default(null), metadata: z.record(z.string(), z.unknown()).default({}) });
 
 export const characterSchema = z.object({ id: z.string(), name: z.string(), role: z.string(), description: z.string(), appearance: z.array(z.string()), personality: z.array(z.string()), costume: z.array(z.string()), arc: z.string() });
 export const storyEventSchema = z.object({ id: z.string(), title: z.string(), description: z.string(), event_type: z.string(), start_time: z.number(), end_time: z.number(), order_index: z.number(), music_section_id: z.string().nullable().optional(), emotion: z.string().default("") });
 export const musicMappingSchema = z.object({ section_id: z.string(), story_event_id: z.string(), intensity: z.number(), visual_idea: z.string() });
-export const storySchema = z.object({ id: z.string(), analysis_id: z.string(), version: z.number(), title: z.string(), theme: z.string(), logline: z.string(), synopsis: z.string(), narrative_mode: z.string(), narrative_style: z.string(), characters: z.array(characterSchema), events: z.array(storyEventSchema), conflicts: z.array(z.string()), turning_points: z.array(z.string()), climax: z.record(z.string(), z.unknown()), ending: z.record(z.string(), z.unknown()), music_mapping: z.array(musicMappingSchema), status: z.string(), is_locked: z.boolean() });
+export const storySchema = z.object({ id: z.string(), analysis_id: z.string(), version: z.number(), title: z.string(), theme: z.string(), logline: z.string(), synopsis: z.string(), narrative_mode: z.string(), narrative_style: z.string(), characters: z.array(characterSchema), events: z.array(storyEventSchema), conflicts: z.array(z.string()), turning_points: z.array(z.string()), climax: z.record(z.string(), z.unknown()), ending: z.record(z.string(), z.unknown()), music_mapping: z.array(musicMappingSchema), generation_meta: z.record(z.string(), z.unknown()).default({}), status: z.string(), is_locked: z.boolean() });
 
 export const visualBibleSchema = z.object({ id: z.string(), story_id: z.string(), version: z.number(), art_style: z.object({ primary: z.string(), secondary: z.string(), description: z.string() }), color_palette: z.array(z.object({ hex: z.string(), name: z.string() })), lighting_rules: z.array(z.string()), camera_rules: z.array(z.string()), texture_rules: z.array(z.string()), character_bibles: z.array(z.record(z.string(), z.unknown())), location_bibles: z.array(z.record(z.string(), z.unknown())), prop_bibles: z.array(z.record(z.string(), z.unknown())), global_prompt: z.string(), negative_prompt: z.string().default(""), consistency_level: z.string(), status: z.string(), is_locked: z.boolean() });
 
@@ -120,6 +135,7 @@ export const projectDetailSchema = z.object({ project: projectSchema, analysis: 
 export type Project = z.infer<typeof projectSchema>;
 export type ProjectDetail = z.infer<typeof projectDetailSchema>;
 export type MusicAnalysis = z.infer<typeof analysisSchema>;
+export type LyricUnderstanding = z.infer<typeof lyricUnderstandingSchema>;
 export type Story = z.infer<typeof storySchema>;
 export type VisualBible = z.infer<typeof visualBibleSchema>;
 export type Shot = z.infer<typeof shotSchema>;

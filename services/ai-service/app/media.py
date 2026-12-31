@@ -17,6 +17,7 @@ from .schemas import (
     BeatEvent,
     EmotionPoint,
     LyricLine,
+    LyricUnderstanding,
     MusicAnalysis,
     SongSection,
 )
@@ -317,6 +318,151 @@ def parse_lyrics(text: str | None, duration: float, sections: list[SongSection])
     return result
 
 
+_IMAGERY_LEXICON: list[tuple[str, tuple[str, ...], str]] = [
+    ("雨", ("雨", "rain", "raining"), "情绪的遮掩与释放"),
+    ("光", ("光", "黎明", "晨", "light", "dawn", "shine"), "穿出困境的方向与希望"),
+    ("夜", ("夜", "月光", "星空", "night", "moon", "star"), "独处、回望与未说出口的心事"),
+    ("站台与列车", ("站台", "车站", "列车", "火车", "station", "train"), "相遇、错过与人生阶段的转换"),
+    ("风", ("风", "wind", "breeze"), "无法握住却持续改变方向的力量"),
+    ("海与潮汐", ("海", "潮", "浪", "sea", "ocean", "tide", "wave"), "反复靠近又退去的情绪"),
+    ("花", ("花", "玫瑰", "flower", "rose", "bloom"), "短暂、盛放与记忆的保存"),
+    ("梦", ("梦", "dream", "sleep"), "现实之外仍未完成的心愿"),
+    ("道路", ("路", "远方", "旅途", "road", "way", "journey"), "离开与寻找之间的选择"),
+    ("窗与门", ("窗", "门", "window", "door"), "隔开内外世界、等待被打开的关系"),
+    ("时间与钟表", ("时间", "钟", "秒针", "昨天", "明天", "time", "clock", "yesterday", "tomorrow"), "无法停住却能被重新理解的过程"),
+    ("回忆", ("回忆", "记忆", "曾经", "memory", "remember", "past"), "过去如何参与当下的选择"),
+    ("火", ("火", "燃烧", "fire", "burn", "flame"), "消耗自己也要向前的热望"),
+]
+
+_THEME_LEXICON: list[tuple[str, tuple[str, ...], str]] = [
+    ("告别与释怀", ("再见", "告别", "别回头", "离开", "goodbye", "farewell", "leave"), "承认失去，并带着记忆继续生活"),
+    ("等待与重逢", ("等待", "重逢", "回来", "等你", "wait", "return", "reunion"), "在时间中确认一份关系是否仍然成立"),
+    ("寻找与成长", ("寻找", "奔跑", "远方", "出发", "find", "run", "journey"), "穿过不确定，找到自己的方向"),
+    ("爱与陪伴", ("拥抱", "相爱", "陪伴", "牵手", "love", "together", "embrace"), "在彼此的选择里获得勇气"),
+    ("孤独与自洽", ("孤单", "一个人", "沉默", "alone", "lonely", "silence"), "学会与自己的回声相处"),
+    ("珍惜当下", ("此刻", "现在", "今天", "当下", "now", "today", "present"), "看见正在发生、尚未失去的生活"),
+]
+
+_TIME_LEXICON = ("春", "夏", "秋", "冬", "清晨", "黎明", "黄昏", "夜晚", "昨天", "明天", "去年", "曾经", "spring", "summer", "autumn", "winter", "morning", "dawn", "night", "yesterday", "tomorrow")
+_SPACE_LEXICON = ("城市", "街", "站台", "车站", "房间", "屋顶", "海", "山", "车窗", "路", "city", "street", "station", "room", "roof", "sea", "mountain", "road")
+
+
+def _emotion_band(valence: float, arousal: float) -> str:
+    if valence >= 0.25:
+        return "明亮而高扬" if arousal >= 0.6 else "温暖而安定"
+    if valence <= -0.25:
+        return "激烈而冲突" if arousal >= 0.6 else "忧伤而内省"
+    return "推动感强" if arousal >= 0.6 else "克制而沉静"
+
+
+def understand_lyrics(
+    lyrics: list[LyricLine],
+    sections: list[SongSection],
+    curve: list[EmotionPoint],
+) -> LyricUnderstanding:
+    """Derive an evidence-linked reading from the supplied lyrics.
+
+    This is a local lexical reading, not a claim of a generative-model
+    interpretation. The source is persisted so callers can label it honestly.
+    """
+    text = "\n".join(line.text for line in lyrics)
+    lowered = text.lower()
+
+    def hits(words: tuple[str, ...]) -> int:
+        return sum(lowered.count(word.lower()) for word in words)
+
+    imagery_scored = sorted(
+        ((hits(words), name, gloss) for name, words, gloss in _IMAGERY_LEXICON),
+        reverse=True,
+    )
+    imagery = [(count, name, gloss) for count, name, gloss in imagery_scored if count > 0]
+    # Keep lexicon order as the tie breaker so equally frequent themes choose
+    # the earlier, more specific farewell/interpretation reading.
+    theme_hit, theme_name, theme_statement = max(
+        ((hits(words), name, statement) for name, words, statement in _THEME_LEXICON),
+        key=lambda item: item[0],
+    )
+    if theme_hit == 0:
+        theme_name = "记忆与前行" if hits(("回忆", "memory", "明天", "tomorrow")) else "在变化中辨认自己"
+        theme_statement = "让过去留下的线索，帮助人物做出面向当下的选择"
+
+    first_person = hits(("我", "我的", "我们", "me", "my", "i ", "we "))
+    second_person = hits(("你", "你的", "你们", "you", "your"))
+    third_person = hits(("他", "她", "他们", "he ", "she ", "they "))
+    if first_person >= second_person and first_person >= third_person:
+        perspective = "第一人称：叙述者回望仍与自己有关的经历"
+        characters = ["第一人称叙述者"] + (["被呼唤的‘你’"] if second_person else [])
+    elif second_person >= first_person and second_person >= third_person:
+        perspective = "第二人称：把听众放进被诉说者的位置"
+        characters = ["言说者", "被呼唤的‘你’"]
+    else:
+        perspective = "第三人称：以旁观视角拼接人物行动"
+        characters = ["歌中的行动者"]
+
+    relationships = [
+        "叙述者与‘你’之间存在回望、告别或重新确认的关系"
+        if second_person
+        else "主要关系发生在叙述者与其过去之间，并投射到同行者身上"
+    ]
+    if hits(("拥抱", "牵手", "陪伴", "together", "embrace")):
+        relationships.append("陪伴为人物提供承受真相的空间")
+
+    time_hits = [word for word in _TIME_LEXICON if word.lower() in lowered]
+    space_hits = [word for word in _SPACE_LEXICON if word.lower() in lowered]
+    time_and_space = []
+    if time_hits:
+        time_and_space.append("时间线索：" + "、".join(dict.fromkeys(time_hits[:5])))
+    if space_hits:
+        time_and_space.append("空间线索：" + "、".join(dict.fromkeys(space_hits[:5])))
+    if not time_and_space:
+        time_and_space = ["未出现明确时空，故事可在现实与心理空间之间切换"]
+
+    valence = float(np.mean([point.valence for point in curve])) if curve else float(np.mean([float(line.metadata.get("valence", 0)) for line in lyrics]))
+    arousal = float(np.mean([point.arousal for point in curve])) if curve else 0.45
+    if len(curve) >= 6:
+        third = max(1, len(curve) // 3)
+        opening, ending = curve[:third], curve[-third:]
+        opening_v, opening_a = float(np.mean([p.valence for p in opening])), float(np.mean([p.arousal for p in opening]))
+        ending_v, ending_a = float(np.mean([p.valence for p in ending])), float(np.mean([p.arousal for p in ending]))
+    else:
+        opening_v, ending_v, opening_a, ending_a = valence, valence, arousal, arousal
+    emotional_shift = f"由{_emotion_band(opening_v, opening_a)}转向{_emotion_band(ending_v, ending_a)}"
+    if ending_v >= 0.2:
+        ending_tendency = "倾向带着理解继续出发的温暖或释然结局"
+    elif ending_v <= -0.2:
+        ending_tendency = "倾向保留遗憾的开放式结局，让未完成成为余韵"
+    else:
+        ending_tendency = "倾向留白与顿悟并存的开放式结局"
+
+    metaphor_pool = [f"「{name}」可读作{gloss}" for _, name, gloss in imagery[:4]]
+    if not metaphor_pool:
+        metaphor_pool = ["歌词尚未提供稳定意象，需在故事创作中主动建立可重复的视觉母题"]
+    conflict = f"人物被「{theme_name}」牵动，想保留熟悉的状态，却必须通过一次主动选择完成{theme_statement}。"
+
+    evidence: list[str] = []
+    if imagery:
+        top_word = imagery[0][1].split("与")[0]
+        evidence = [line.text[:64] for line in lyrics if top_word in line.text][:3]
+    if not evidence and lyrics:
+        evidence = [lyrics[0].text[:64], lyrics[-1].text[:64]]
+    coverage = sum(1 for line in lyrics if any(name.split("与")[0] in line.text for _, name, _ in imagery[:3]))
+    confidence = round(min(0.92, 0.32 + min(0.28, len(lyrics) * 0.025) + min(0.2, theme_hit * 0.04) + min(0.12, coverage / max(1, len(lyrics)) * 0.12)), 3)
+    return LyricUnderstanding(
+        core_theme=f"{theme_name}：{theme_statement}。",
+        narrative_perspective=perspective,
+        main_characters=characters,
+        relationships=relationships,
+        time_and_space=time_and_space,
+        emotional_shift=emotional_shift,
+        key_imagery=[f"{name}（{count} 次）" for count, name, _ in imagery[:6]],
+        metaphors=metaphor_pool,
+        story_conflict=conflict,
+        ending_tendency=ending_tendency,
+        evidence=evidence,
+        confidence=confidence,
+    )
+
+
 def emotion_curve(samples: np.ndarray, sample_rate: int, duration: float, lyrics: list[LyricLine], sections: list[SongSection]) -> list[EmotionPoint]:
     frames = min(120, max(12, int(duration / 2)))
     hop = max(1, len(samples) // frames)
@@ -372,10 +518,12 @@ async def analyze_audio(audio_path: str, audio_asset_id: str, lyrics_text: str |
     sections = detect_sections(onset, bpm, duration, sample_rate, 512) if options.detect_structure else [SongSection(id=new_id(), section_type="full", label="全曲", start_time=0, end_time=round(duration, 3), confidence=1, order_index=0, energy=0.5)]
     lyrics = parse_lyrics(lyrics_text, duration, sections) if options.analyze_lyrics else []
     emotion = emotion_curve(samples, sample_rate, duration, lyrics, sections) if options.detect_emotion else []
+    lyric_understanding = understand_lyrics(lyrics, sections, emotion) if lyrics else None
     signal_confidence = min(1.0, len(samples) / (sample_rate * 20)) * 0.82
     return MusicAnalysis(
         id=new_id(), audio_asset_id=audio_asset_id, duration=round(duration, 3), bpm=bpm, time_signature="4/4",
         beats=beats, sections=sections, lyrics=lyrics, emotion_curve=emotion,
+        lyric_understanding=lyric_understanding,
         confidence=round(signal_confidence, 3),
         metadata={"sample_rate": int(audio_stream.get("sample_rate", sample_rate)), "channels": audio_stream.get("channels", 1), "format": info.get("format", {}).get("format_name", path.suffix.lstrip(".")), "codec": audio_stream.get("codec_name", "unknown"), "analyzer": "melodystory-signal-v1", "waveform": waveform_peaks(samples)},
     )

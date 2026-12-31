@@ -17,7 +17,14 @@ from pydantic import ValidationError
 from . import __version__
 from .adapters import LocalProceduralImageAdapter, LocalProceduralVideoAdapter
 from .config import Settings
-from .creative import generate_story, generate_storyboard, generate_visual_bible
+from .creative import (
+    generate_story,
+    generate_story_with_model,
+    generate_storyboard,
+    generate_visual_bible,
+    rewrite_story_locally,
+    rewrite_story_with_model,
+)
 from .errors import ServiceError
 from .media import analyze_audio
 from .model_registry import ModelRegistry
@@ -35,6 +42,7 @@ from .schemas import (
     Story,
     StoryGenerateRequest,
     StoryPatch,
+    StoryRewriteRequest,
     Storyboard,
     StoryboardGenerateRequest,
     VisualBible,
@@ -217,12 +225,38 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if analysis is None:
                 stored = _find_model(stores.analyses, payload.analysis_id or "", "PROJECT_NOT_FOUND", tasks)
                 analysis = stored if isinstance(stored, MusicAnalysis) else MusicAnalysis.model_validate(stored)
-            story = generate_story(analysis, payload)
+            if payload.model_id:
+                await progress(38, "model", "调用已选择的文本模型生成故事")
+                story = await generate_story_with_model(analysis, payload, model_registry, payload.model_id)
+            else:
+                story = generate_story(analysis, payload)
             await progress(85, "validating", "校验故事结构与音乐映射")
             stores.stories[story.id] = story
             return story.model_dump(mode="json")
 
         task = await tasks.submit(project_id, "story_generation", work)
+        return ok({"task_id": task.id, "status": task.status}, request)
+
+    @app.post("/api/v1/projects/{project_id}/stories/rewrite", dependencies=[Depends(authorize)])
+    async def start_story_rewrite(project_id: str, payload: StoryRewriteRequest, request: Request):
+        if payload.story.is_locked:
+            raise ServiceError("TASK_CONFLICT", "故事已锁定；请先由桌面端解锁并创建新版本", 409)
+        tasks = get_tasks(request)
+
+        async def work(progress):
+            await progress(20, "reviewing", "读取当前故事与待重写部分")
+            if payload.analysis is None:
+                raise ServiceError("INVALID_REQUEST", "局部重写需要携带音乐分析上下文", 422)
+            if payload.model_id:
+                await progress(45, "model", "调用已选择的文本模型重写指定部分")
+                story = await rewrite_story_with_model(payload.story, payload, payload.analysis, model_registry, payload.model_id)
+            else:
+                story = rewrite_story_locally(payload.story, payload, payload.analysis)
+            await progress(90, "validating", "校验局部重写未破坏人物与音乐引用")
+            stores.stories[story.id] = story
+            return story.model_dump(mode="json")
+
+        task = await tasks.submit(project_id, "story_rewrite", work)
         return ok({"task_id": task.id, "status": task.status}, request)
 
     @app.get("/api/v1/stories/{story_id}", dependencies=[Depends(authorize)])

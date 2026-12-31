@@ -192,8 +192,11 @@ interface ProjectSettings {
 |---|---|
 | analysis_get | 获取音乐分析 |
 | analysis_update | 更新分析数据 |
+| story_generate | 按音乐分析创建故事生成任务，可显式选择已注册文本模型 |
+| story_rewrite | 只重写故事的一个部分并保存为新草稿版本 |
 | story_get | 获取故事 |
 | story_update | 修改故事 |
+| story_approve | 审核通过并锁定故事 |
 | story_versions | 获取故事版本 |
 | visual_bible_get | 获取视觉规范 |
 | visual_bible_update | 修改视觉规范 |
@@ -350,6 +353,7 @@ interface ProjectSettings {
 - Song Sections
 - Lyrics
 - Emotion Curve
+- Lyric Understanding（主题、视角、人物关系、时空、情绪变化、意象、隐喻、冲突、结局倾向、原文依据、来源与置信度）
 - Analysis Confidence
 
 ### PATCH /music/analysis/{analysis_id}
@@ -374,9 +378,12 @@ interface ProjectSettings {
     "character_count": "auto",
     "allow_dialogue": false
   },
-  "candidate_count": 3
+  "candidate_count": 1,
+  "model_id": null
 }
 ```
+
+`candidate_count` 当前只接受 `1`。`model_id` 为 `null`/省略时明确使用本地可复现规则引擎 `local-procedural-v1`；传入已注册文本模型 ID 时，服务发送压缩后的音乐与歌词理解上下文，并要求模型返回受控 `StoryPlan`。服务负责分配人物、事件 ID 与音乐时间槽。模型缺失、停用、凭证缺失、请求失败、非 JSON 或结构越界会令任务失败，不会回退到本地结果。任务结果中的 `generation_meta` 记录 `engine`、`model_id` 与提示词/输出契约版本。
 
 返回：
 
@@ -399,17 +406,34 @@ interface ProjectSettings {
 
 确认故事版本。
 
-### POST /stories/{story_id}/regenerate
+### POST /projects/{project_id}/stories/rewrite
 
-重新生成指定故事内容。
+只重写当前故事的一个部分，返回 `task_id`；完成后 Rust 把整个新草稿写回同一故事 ID，并先保存旧版本快照。已锁定故事必须先解锁。
 
-支持指定：
+请求：
 
-- 故事梗概。
+```json
+{
+  "story": {"id": "uuid", "version": 2},
+  "analysis": {"id": "uuid"},
+  "section": "synopsis",
+  "instruction": "减少解释，让主角在高潮处主动作出选择",
+  "model_id": null
+}
+```
+
+`story` 与 `analysis` 为完整的受校验模型；`section` 支持：
+
+- 标题、主题、一句话故事、故事梗概。
 - 人物。
+- 叙事事件。
 - 冲突。
 - 转折。
+- 高潮。
 - 结局。
+- 音乐映射。
+
+本地引擎使用确定性变体；注册文本模型仍按 `StoryPlan` 输出，但服务只合并目标字段。人物与事件数量/ID、事件时间槽以及 `music_mapping` 的稳定引用不能被局部重写破坏；不满足约束返回 `INVALID_SCHEMA`。上游错误沿用 `MODEL_UNAVAILABLE`、`MODEL_TIMEOUT` 与 `TASK_CONFLICT`。
 
 ## 5.4 Visual Bible 接口
 

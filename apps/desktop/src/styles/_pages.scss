@@ -132,6 +132,21 @@
 .lyric-list button.active strong { color: var(--text); }
 .lyric-list small { color: var(--faint); font-size: 7.5px; }
 .view-all-lyrics { margin: 6px 0 0 66px; font-size: 9px; }
+.lyric-semantic-panel { margin-top: 15px; padding: 18px 20px; }
+.semantic-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-top: 12px; }
+.semantic-grid article { min-width: 0; padding: 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface-2); }
+.semantic-grid article > span, .semantic-evidence > span { display: block; margin-bottom: 6px; color: var(--accent); font: 650 8px var(--mono); letter-spacing: .08em; }
+.semantic-grid p { color: var(--text-soft); font-size: 10px; line-height: 1.7; }
+.semantic-grid small { display: block; margin-top: 7px; color: var(--muted); font-size: 8.5px; line-height: 1.55; }
+.semantic-grid ul { display: flex; flex-wrap: wrap; gap: 5px; margin: 0; padding: 0; list-style: none; }
+.semantic-grid li { max-width: 100%; padding: 4px 6px; border-radius: 5px; color: var(--text-soft); background: var(--surface); font-size: 8.5px; line-height: 1.45; overflow-wrap: anywhere; }
+.semantic-grid li.semantic-empty { color: var(--faint); }
+.semantic-theme, .semantic-conflict { grid-column: span 2; }
+.semantic-conflict { background: linear-gradient(135deg, var(--accent-soft), var(--surface-2)) !important; }
+.semantic-evidence { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; margin-top: 11px; padding-top: 11px; border-top: 1px solid var(--line); }
+.semantic-evidence > span { margin: 0 4px 0 0; }
+.semantic-evidence q { padding: 4px 7px; border-radius: 5px; background: var(--surface-2); color: var(--muted); font-size: 8.5px; }
+.semantic-evidence small { color: var(--muted); font-size: 8.5px; line-height: 1.6; }
 .section-list { display: grid; gap: 3px; }
 .section-list button { display: grid; grid-template-columns: 3px 1fr 44px 26px; align-items: center; gap: 8px; text-align: left; padding: 7px 5px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--muted); }
 .section-list button:hover, .section-list button.active { background: var(--surface-2); border-color: var(--line); }

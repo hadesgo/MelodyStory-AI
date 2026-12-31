@@ -212,6 +212,8 @@ task_id
 | status | TEXT | 状态 |
 | created_at | TEXT | 创建时间 |
 
+`analysis_json` 包含 `lyric_understanding`（可空）：`core_theme`、`narrative_perspective`、`main_characters`、`relationships`、`time_and_space`、`emotional_shift`、`key_imagery`、`metaphors`、`story_conflict`、`ending_tendency`、`evidence`、`confidence` 与 `source`。旧分析没有该字段时按 `null` 读取，不需要数据库迁移；语义结果随整个分析快照一起保存与恢复，来源不会与模型生成结果混淆。
+
 ## 5.4 song_sections
 
 歌曲结构表。
@@ -289,6 +291,8 @@ task_id
 | status | TEXT | 草稿/审核/已确认 |
 | is_locked | INTEGER | 是否锁定 |
 | created_at | TEXT | 创建时间 |
+
+`story_json.generation_meta` 记录故事实际使用的 `engine`（`local-procedural-v1` 或 `registered-text`）、可选 `model_id`、提示词/输出契约版本；局部重写还记录 `section` 与 `instruction`。该字段只做来源追踪，不参与实体引用。局部重写沿用同一故事 ID，递增 `version`、回到 `draft`，并在 `project_versions` 追加重写前完整快照。
 
 ## 5.9 story_events
 
