@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { analysisSchema, projectVersionSchema, referenceAssetImportSchema, shotSchema, taskLogSchema, versionRestoreResultSchema, type ProjectDetail, type ProjectVersion, type Task } from "@melodystory/shared-types";
+import { analysisSchema, projectVersionSchema, referenceAssetImportSchema, shotSchema, taskLogSchema, timelineSchema, timelineSuggestionResultSchema, versionRestoreResultSchema, type ProjectDetail, type ProjectVersion, type Task, type Timeline } from "@melodystory/shared-types";
 
 import { computeMockImpactReport, mockInvoke } from "./mock-engine";
 
@@ -339,5 +339,33 @@ describe("browser dependency impact preview", () => {
     expect(task.data).toMatchObject({ status: "completed", retry_count: 1, parent_task_id: queued.data?.task_id, prompt: "重试生成的候选" });
     const reopened = await mockInvoke<ProjectDetail>("project_open", { project_id: "project-echo-station" });
     expect(reopened.data!.assets.some((asset) => asset.metadata?.prompt === "重试生成的候选" && asset.metadata?.seed === 88 && asset.is_primary)).toBe(true);
+  });
+
+  it("suggests beat-aware transitions, saves the chosen transition and reports it to the render task", async () => {
+    const built = await mockInvoke<Timeline>("timeline_auto_build", { project_id: "project-echo-station" });
+    expect(built.success).toBe(true);
+    const timeline = timelineSchema.parse(built.data);
+    expect(timeline.tracks.find((track) => track.track_type === "video")?.clips.every((clip) => clip.transition.type === "cut")).toBe(true);
+    const response = await mockInvoke<unknown>("timeline_suggest", { project_id: "project-echo-station" });
+    expect(response.success).toBe(true);
+    const suggestions = timelineSuggestionResultSchema.parse(response.data);
+    expect(suggestions).toMatchObject({ timeline_id: timeline.id, timeline_version: timeline.version, generator: "local-edit-planner-v1", bpm: 92 });
+    const suggested = suggestions.suggestions.find((item) => !item.locked);
+    expect(suggested).toBeDefined();
+    expect(["dissolve", "fade"]).toContain(suggested!.transition.type);
+    expect(suggested!.transition.duration).toBeGreaterThanOrEqual(0.2);
+    const edited = structuredClone(timeline);
+    const clip = edited.tracks.find((track) => track.track_type === "video")!.clips.find((item) => item.id === suggested!.clip_id)!;
+    clip.transition = { ...suggested!.transition };
+    const saved = await mockInvoke<Timeline>("timeline_save", { project_id: "project-echo-station", timeline: edited });
+    expect(saved.success).toBe(true);
+    expect(timelineSchema.parse(saved.data).tracks[0]!.clips.find((item) => item.id === suggested!.clip_id)?.transition).toEqual(suggested!.transition);
+    const reopened = await mockInvoke<ProjectDetail>("project_open", { project_id: "project-echo-station" });
+    expect(reopened.data!.timeline!.tracks[0]!.clips.find((item) => item.id === suggested!.clip_id)?.transition).toEqual(suggested!.transition);
+    const exported = await mockInvoke<{ task_id: string }>("export_create", { project_id: "project-echo-station", options: {} });
+    expect(exported.success).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 1_350));
+    const task = await mockInvoke<Task>("task_get", { project_id: "project-echo-station", task_id: exported.data!.task_id });
+    expect(task.data).toMatchObject({ status: "completed", result: { transition_count: 1 } });
   });
 });

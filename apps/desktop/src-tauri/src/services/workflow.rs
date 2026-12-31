@@ -20,6 +20,8 @@ use crate::{
 
 use super::{list_projects, project_connection, project_path, read_project, AppState};
 
+use super::edit_planner;
+
 fn value_string(value: &Value, key: &str) -> String {
     value
         .get(key)
@@ -4551,7 +4553,7 @@ pub fn build_timeline(state: &AppState, project_id: &str) -> CoreResult<Value> {
         };
         let text: String = value_string(shot, "action").chars().take(28).collect();
         let shot_locked = shot["is_locked"].as_bool().unwrap_or(false);
-        video_clips.push(json!({"id":Uuid::new_v4().to_string(),"track_id":video_track_id,"asset_id":asset_id,"shot_id":shot_id,"kind":kind,"relative_path":relative,"start_time":start,"end_time":end,"source_start":0.0,"source_end":end-start,"text":text,"effects":{},"transition":{"type":"soft_cut","duration":0.2},"locked":shot_locked}));
+        video_clips.push(json!({"id":Uuid::new_v4().to_string(),"track_id":video_track_id,"asset_id":asset_id,"shot_id":shot_id,"kind":kind,"relative_path":relative,"start_time":start,"end_time":end,"source_start":0.0,"source_end":end-start,"text":text,"effects":{},"transition":{"type":"cut","duration":0.0},"locked":shot_locked}));
     }
     drop(statement);
     let subtitle_clips = lyric_subtitle_clips(analysis.as_ref(), duration, &subtitle_track_id);
@@ -4575,6 +4577,36 @@ pub fn get_timeline(state: &AppState, project_id: &str) -> CoreResult<Value> {
         "SELECT timeline_json FROM timelines WHERE project_id=?1 ORDER BY version DESC LIMIT 1",
         project_id,
     )
+}
+
+/// Return transient, deterministic edit advice for the latest timeline. Advice is
+/// intentionally not persisted: it is always evaluated against current locks,
+/// transitions and analysis so a stale suggestion cannot survive a manual edit.
+pub fn get_timeline_suggestions(state: &AppState, project_id: &str) -> CoreResult<Value> {
+    let connection = project_connection(state, project_id)?;
+    let timeline: Value = latest_json(
+        &connection,
+        "SELECT timeline_json FROM timelines WHERE project_id=?1 ORDER BY version DESC LIMIT 1",
+        project_id,
+    )?;
+    let analysis = connection
+        .query_row(
+            "SELECT analysis_json FROM audio_analyses WHERE project_id=?1 ORDER BY created_at DESC LIMIT 1",
+            params![project_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+    let mut locked_shots = HashSet::new();
+    let mut statement = connection.prepare("SELECT id FROM shots WHERE is_locked=1")?;
+    for id in statement.query_map([], |row| row.get::<_, String>(0))? {
+        locked_shots.insert(id?);
+    }
+    Ok(edit_planner::timeline_suggestions(
+        &timeline,
+        analysis.as_ref(),
+        &locked_shots,
+    ))
 }
 
 fn clip_lock_signature(clip: &Value, track_type: &str) -> Value {
@@ -4604,9 +4636,36 @@ fn clip_lock_signature(clip: &Value, track_type: &str) -> Value {
         "end_time": end,
         "source_start": if track_type == "subtitle" { None } else { Some(source_start) },
         "source_end": if track_type == "subtitle" { None } else { Some(source_end) },
+        "transition": normalized_transition(clip),
+        "effects": clip.get("effects").cloned().unwrap_or_else(|| json!({})),
         "locked": clip["locked"].as_bool().unwrap_or(false),
         "enabled": clip.get("enabled").and_then(Value::as_bool).unwrap_or(true)
     })
+}
+
+fn canonical_transition_type(value: &str) -> Option<&'static str> {
+    match value {
+        "cut" | "soft_cut" => Some("cut"),
+        "dissolve" => Some("dissolve"),
+        "fade" => Some("fade"),
+        "wipe_left" => Some("wipe_left"),
+        "slide_left" => Some("slide_left"),
+        _ => None,
+    }
+}
+
+fn normalized_transition(clip: &Value) -> Value {
+    let raw = clip.get("transition").cloned().unwrap_or_else(|| json!({}));
+    let kind = canonical_transition_type(raw["type"].as_str().unwrap_or("cut")).unwrap_or("cut");
+    let duration = if kind == "cut" {
+        0.0
+    } else {
+        raw["duration"]
+            .as_f64()
+            .filter(|value| value.is_finite() && *value >= 0.0)
+            .unwrap_or(0.0)
+    };
+    json!({"type": kind, "duration": duration})
 }
 
 fn track_lock_signature(track: &Value) -> Value {
@@ -4733,6 +4792,55 @@ fn validate_timeline_save(
                 return Err(CoreError::Invalid(format!(
                     "片段 {clip_id} 的类型与轨道不兼容"
                 )));
+            }
+            let raw_transition = clip.get("transition").cloned().unwrap_or_else(|| json!({}));
+            if !raw_transition.is_object() {
+                return Err(CoreError::Invalid(format!("片段 {clip_id} 的转场结构无效")));
+            }
+            let transition_type = raw_transition["type"].as_str().unwrap_or("cut");
+            if canonical_transition_type(transition_type).is_none() {
+                return Err(CoreError::Invalid(format!(
+                    "片段 {clip_id} 使用了不支持的转场类型"
+                )));
+            }
+            let raw_transition_duration = raw_transition["duration"].as_f64().unwrap_or(0.0);
+            if !raw_transition_duration.is_finite()
+                || raw_transition_duration < 0.0
+                || raw_transition_duration > 2.0
+            {
+                return Err(CoreError::Invalid(format!(
+                    "片段 {clip_id} 的转场时长必须在 0 到 2 秒之间"
+                )));
+            }
+            let mut transition = normalized_transition(clip);
+            if track_type != "video" {
+                transition = json!({"type": "cut", "duration": 0.0});
+            }
+            let transition_duration = transition["duration"].as_f64().unwrap_or(0.0);
+            if transition["type"] != "cut" && transition_duration > 0.0 {
+                if transition_duration > end - start + 0.001 {
+                    return Err(CoreError::Invalid(format!(
+                        "片段 {clip_id} 的转场不能长于片段本身"
+                    )));
+                }
+                if start > 0.02 && transition_duration > start + 0.02 {
+                    return Err(CoreError::Invalid(format!(
+                        "片段 {clip_id} 的转场早于时间轴起点"
+                    )));
+                }
+            }
+            clip["transition"] = transition;
+            match clip.get("effects") {
+                Some(Value::Object(_)) | None => {
+                    if clip.get("effects").is_none() {
+                        clip["effects"] = json!({});
+                    }
+                }
+                Some(_) => {
+                    return Err(CoreError::Invalid(format!(
+                        "片段 {clip_id} 的效果参数必须是对象"
+                    )));
+                }
             }
             if track_type != "subtitle" {
                 let source_start = clip["source_start"].as_f64().unwrap_or(0.0);
@@ -4905,6 +5013,61 @@ pub fn save_timeline(state: &AppState, project_id: &str, mut timeline: Value) ->
     Ok(timeline)
 }
 
+/// Convert persisted video clips into the strict render request payload. The
+/// renderer receives scheduled timeline bounds, source windows and the incoming
+/// transition; it derives gaps and the final music-duration tail itself.
+pub(crate) fn render_video_clip_payload(timeline: &Value) -> Vec<Value> {
+    let Some(video_track) = timeline["tracks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|track| {
+            value_string(track, "track_type") == "video"
+                && !track["muted"].as_bool().unwrap_or(false)
+        })
+    else {
+        return Vec::new();
+    };
+    video_track["clips"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|clip| clip.get("enabled").and_then(Value::as_bool) != Some(false))
+        .filter_map(|clip| {
+            let start = clip["start_time"].as_f64()?;
+            let end = clip["end_time"].as_f64()?;
+            if end <= start {
+                return None;
+            }
+            let mut rendered = Map::new();
+            rendered.insert("start".into(), json!(start));
+            rendered.insert("end".into(), json!(end));
+            rendered.insert("text".into(), json!(value_string(clip, "text")));
+            rendered.insert(
+                "source_start".into(),
+                json!(clip["source_start"].as_f64().unwrap_or(0.0)),
+            );
+            if let Some(source_end) = clip["source_end"].as_f64() {
+                rendered.insert("source_end".into(), json!(source_end));
+            }
+            if let Some(shot_id) = clip.get("shot_id").and_then(Value::as_str) {
+                rendered.insert("shot_id".into(), json!(shot_id));
+            }
+            if let Some(relative) = clip.get("relative_path").and_then(Value::as_str) {
+                match value_string(clip, "kind").as_str() {
+                    "video" => rendered.insert("video_path".into(), json!(relative)),
+                    "image" => rendered.insert("image_path".into(), json!(relative)),
+                    _ => None,
+                };
+            }
+            let transition = normalized_transition(clip);
+            rendered.insert("transition_type".into(), transition["type"].clone());
+            rendered.insert("transition_duration".into(), transition["duration"].clone());
+            Some(Value::Object(rendered))
+        })
+        .collect()
+}
+
 pub fn create_export(
     state: &AppState,
     project_id: &str,
@@ -4934,39 +5097,9 @@ pub fn create_export(
                 .map(str::to_string)
         })
         .ok_or_else(|| CoreError::Invalid("音频轨没有素材".into()))?;
-    let video_track = tracks
-        .iter()
-        .find(|track| value_string(track, "track_type") == "video")
-        .ok_or_else(|| CoreError::Invalid("时间轴缺少画面轨".into()))?;
-    let mut clips = Vec::new();
-    for clip in video_track["clips"].as_array().into_iter().flatten() {
-        let start = clip["start_time"].as_f64().unwrap_or(0.0);
-        let end = clip["end_time"].as_f64().unwrap_or(start);
-        if end <= start || clip.get("enabled").and_then(Value::as_bool) == Some(false) {
-            continue;
-        }
-        let mut rendered = Map::new();
-        rendered.insert("start".into(), json!(start));
-        rendered.insert("end".into(), json!(end));
-        rendered.insert("text".into(), json!(value_string(clip, "text")));
-        rendered.insert(
-            "source_start".into(),
-            json!(clip["source_start"].as_f64().unwrap_or(0.0)),
-        );
-        if let Some(source_end) = clip["source_end"].as_f64() {
-            rendered.insert("source_end".into(), json!(source_end));
-        }
-        if let Some(shot_id) = clip.get("shot_id").and_then(Value::as_str) {
-            rendered.insert("shot_id".into(), json!(shot_id));
-        }
-        if let Some(relative) = clip.get("relative_path").and_then(Value::as_str) {
-            if value_string(clip, "kind") == "video" {
-                rendered.insert("video_path".into(), json!(relative));
-            } else if value_string(clip, "kind") == "image" {
-                rendered.insert("image_path".into(), json!(relative));
-            }
-        }
-        clips.push(Value::Object(rendered));
+    let clips = render_video_clip_payload(&timeline);
+    if clips.is_empty() {
+        return Err(CoreError::Invalid("时间轴没有可渲染的画面片段".into()));
     }
     let width = options
         .width
@@ -4979,7 +5112,7 @@ pub fn create_export(
         .unwrap_or(project.settings["fps"].as_u64().unwrap_or(24) as u32);
     let output_name = options.output_name.unwrap_or_else(|| "mv-1080p.mp4".into());
     let subtitles = render_subtitle_payload(&timeline);
-    let body = json!({"project_id":project_id,"project_dir":root.to_string_lossy(),"audio_path":audio_path,"clips":clips,"subtitles":subtitles,"width":width,"height":height,"fps":fps,"output_name":output_name});
+    let body = json!({"project_id":project_id,"project_dir":root.to_string_lossy(),"audio_path":audio_path,"clips":clips,"subtitles":subtitles,"duration":timeline["duration"],"width":width,"height":height,"fps":fps,"output_name":output_name});
     let local_id = insert_local_task(
         &connection,
         project_id,

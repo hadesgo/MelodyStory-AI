@@ -64,6 +64,7 @@ pub fn run() {
             commands::generation_asset_review,
             commands::timeline_auto_build,
             commands::timeline_get,
+            commands::timeline_suggest,
             commands::timeline_save,
             commands::export_create,
             commands::impact_analyze,
@@ -1867,6 +1868,55 @@ mod tests {
             .find(|clip| clip["shot_id"] == "shot-locked")
             .expect("locked clip");
         assert_eq!(locked_clip["locked"], true);
+        let mut invalid_transition = timeline.clone();
+        let free_transition = invalid_transition["tracks"][0]["clips"]
+            .as_array_mut()
+            .expect("clips")
+            .iter_mut()
+            .find(|clip| clip["shot_id"] == "shot-free")
+            .expect("free clip");
+        free_transition["transition"] = serde_json::json!({"type": "explode", "duration": 0.4});
+        let invalid_transition = workflow::save_timeline(&state, &project.id, invalid_transition)
+            .expect_err("unsupported transition");
+        assert!(invalid_transition.to_string().contains("不支持的转场类型"));
+
+        let mut styled = timeline.clone();
+        let free_transition = styled["tracks"][0]["clips"]
+            .as_array_mut()
+            .expect("clips")
+            .iter_mut()
+            .find(|clip| clip["shot_id"] == "shot-free")
+            .expect("free clip");
+        free_transition["transition"] = serde_json::json!({"type": "dissolve", "duration": 0.4});
+        let styled =
+            workflow::save_timeline(&state, &project.id, styled).expect("save valid transition");
+        assert_eq!(
+            styled["tracks"][0]["clips"][0]["transition"]["type"],
+            "dissolve"
+        );
+        assert_eq!(
+            workflow::get_timeline(&state, &project.id).unwrap()["tracks"][0]["clips"][0]
+                ["transition"]["duration"],
+            0.4
+        );
+
+        let render_clips = workflow::render_video_clip_payload(&styled);
+        assert_eq!(render_clips[0]["transition_type"], "dissolve");
+        assert_eq!(render_clips[0]["transition_duration"], 0.4);
+
+        let mut locked_transition = timeline.clone();
+        let clip = locked_transition["tracks"][0]["clips"]
+            .as_array_mut()
+            .expect("clips")
+            .iter_mut()
+            .find(|clip| clip["shot_id"] == "shot-locked")
+            .expect("locked clip");
+        clip["transition"] = serde_json::json!({"type": "dissolve", "duration": 0.4});
+        assert!(matches!(
+            workflow::save_timeline(&state, &project.id, locked_transition),
+            Err(crate::error::CoreError::Locked)
+        ));
+
         let mut tampered = timeline.clone();
         let clip = tampered["tracks"][0]["clips"]
             .as_array_mut()

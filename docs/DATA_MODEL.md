@@ -544,6 +544,8 @@ AI 生成任务表。
 | order_index | INTEGER | 顺序 |
 | is_locked | INTEGER | 是否锁定 |
 
+`timeline_clips.transition_json` 保存入点转场，当前规范形态为 `{"type":"cut|dissolve|fade|wipe_left|slide_left","duration":0..2}`；旧版 `soft_cut` 在保存校验时规范化为 `cut`，非画面轨的转场规范化为硬切。转场与 `effects_json`、`enabled` 一同参与锁定签名，因此不能通过修改锁定片段的效果参数绕过保护。`transition_json` 列在 v1/v2 schema 中已经存在，本次不增加数据库迁移或 `user_version`；时间信息、音频和镜头引用继续遵守既有外键与版本恢复规则。`timeline_suggest` 的建议是瞬时视图，不写入 `timeline_json`、`timeline_clips` 或 `project_versions`。
+
 ## 5.23 reviews
 
 审核记录表。

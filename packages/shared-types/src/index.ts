@@ -119,9 +119,30 @@ export const assetReviewStatusSchema = z.enum(["pending", "approve", "reject"]);
 export const assetSchema = z.object({ id: z.string(), asset_type: z.string(), relative_path: z.string(), mime_type: z.string(), file_size: z.number(), checksum: z.string().optional(), width: z.number().nullable().optional(), height: z.number().nullable().optional(), duration: z.number().nullable().optional(), metadata: z.record(z.string(), z.unknown()).optional(), created_at: z.string().optional(), review_status: assetReviewStatusSchema.optional(), review_comment: z.string().optional(), is_primary: z.boolean().optional() }).passthrough();
 export const referenceAssetImportSchema = assetSchema.extend({ visual_bible_version: z.number().int().positive() });
 
-export const timelineClipSchema = z.object({ id: z.string(), track_id: z.string(), asset_id: z.string().nullable().optional(), shot_id: z.string().nullable().optional(), kind: z.string().optional(), relative_path: z.string().nullable().optional(), text: z.string().default(""), start_time: z.number(), end_time: z.number(), source_start: z.number().nonnegative().optional(), source_end: z.number().nonnegative().optional(), locked: z.boolean().default(false) }).passthrough();
+export const clipTransitionTypeSchema = z.enum(["cut", "soft_cut", "dissolve", "fade", "wipe_left", "slide_left"]);
+export const clipTransitionSchema = z.object({ type: clipTransitionTypeSchema.default("cut"), duration: z.number().min(0).max(2).default(0) }).passthrough();
+export const timelineClipSchema = z.object({ id: z.string(), track_id: z.string(), asset_id: z.string().nullable().optional(), shot_id: z.string().nullable().optional(), kind: z.string().optional(), relative_path: z.string().nullable().optional(), text: z.string().default(""), start_time: z.number(), end_time: z.number(), source_start: z.number().nonnegative().optional(), source_end: z.number().nonnegative().optional(), transition: clipTransitionSchema.default({ type: "cut", duration: 0 }), effects: z.record(z.string(), z.unknown()).default({}), enabled: z.boolean().default(true), locked: z.boolean().default(false) }).passthrough();
 export const timelineTrackSchema = z.object({ id: z.string(), name: z.string(), track_type: z.string(), muted: z.boolean().default(false), locked: z.boolean().default(false), clips: z.array(timelineClipSchema) });
 export const timelineSchema = z.object({ id: z.string(), project_id: z.string(), version: z.number(), name: z.string(), duration: z.number(), fps: z.number(), width: z.number(), height: z.number(), status: z.string(), tracks: z.array(timelineTrackSchema) });
+export const timelineSuggestionSchema = z.object({
+  id: z.string(),
+  kind: z.literal("transition"),
+  clip_id: z.string(),
+  track_id: z.string(),
+  title: z.string(),
+  reason: z.string(),
+  beat_time: z.number().nullable(),
+  transition: clipTransitionSchema,
+  locked: z.boolean().default(false),
+});
+export const timelineSuggestionResultSchema = z.object({
+  timeline_id: z.string(),
+  timeline_version: z.number(),
+  generator: z.string(),
+  bpm: z.number().nullable(),
+  summary: z.object({ total: z.number().int().nonnegative(), applicable: z.number().int().nonnegative(), locked: z.number().int().nonnegative() }),
+  suggestions: z.array(timelineSuggestionSchema),
+});
 
 export const impactSourceTypeSchema = z.enum(["analysis", "story", "character", "location", "story_event", "visual_bible", "storyboard", "shot", "timeline"]);
 export const impactNodeTypeSchema = z.enum(["analysis", "story", "character", "character_bible", "location", "location_bible", "story_event", "visual_bible", "storyboard", "shot", "asset", "timeline", "render"]);
@@ -186,6 +207,10 @@ export type ReferenceAssetImport = z.infer<typeof referenceAssetImportSchema>;
 export type Timeline = z.infer<typeof timelineSchema>;
 export type TimelineTrack = z.infer<typeof timelineTrackSchema>;
 export type TimelineClip = z.infer<typeof timelineClipSchema>;
+export type ClipTransition = z.infer<typeof clipTransitionSchema>;
+export type ClipTransitionType = z.infer<typeof clipTransitionTypeSchema>;
+export type TimelineSuggestion = z.infer<typeof timelineSuggestionSchema>;
+export type TimelineSuggestionResult = z.infer<typeof timelineSuggestionResultSchema>;
 export type Task = z.infer<typeof taskSchema>;
 export type TaskLog = z.infer<typeof taskLogSchema>;
 export type ImpactSourceType = z.infer<typeof impactSourceTypeSchema>;

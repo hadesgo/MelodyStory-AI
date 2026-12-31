@@ -175,6 +175,7 @@ Node 26（固定为 26.15.1，见 .nvmrc）/ npm 11；Python 3.13 / uv；Rust st
 - 完整生成结果落库前必须用关系表分配的版本号规范化 `result.version`，同一规范化 JSON 用于实体、历史快照和任务结果；不要让 Python 默认的 `version = 1` 与数据库 v2/v3 不一致。Zod 的歌词 schema 必须保留 `metadata`，否则校准载荷会经 Rust 删除重建歌词时丢失 `source`、`valence` 等逐行信息。
 - 备份只接受 UUID 项目 ID，归档条目必须同时限制数量、单文件与总解压字节数；不能只依赖 `enclosed_name`。音频导入由 Rust 调用受认证的内部 `/media/probe`，在复制前用 FFprobe 取得时长、采样率、声道、容器和编码，再写入资产与 `audio_sources`。
 - 时间轴裁剪与分割必须同步 `source_start` / `source_end`，并由 Rust 导出请求传给 Python；只改 `start_time` / `end_time` 会让左裁或后半段仍从素材 0 秒播放。单画面轨的手动移动与裁剪以相邻片段为硬边界，避免产生渲染器拒绝的重叠。
+- 时间轴转场是画面片段的入点语义：`transition.type` 支持 `cut/dissolve/fade/wipe_left/slide_left`，旧 `soft_cut` 规范化为 `cut`；时长 0–2 秒且不得长于片段或早于时间轴起点。转场与 `effects`、`enabled` 必须进入锁定签名，不能通过改转场绕过锁定。Python 渲染器用 `concat` 与 `xfade` 实际合成，并以 Rust 传入的时间轴总时长补齐空隙和末段；只把 `transition_json` 存库或只让前端显示标签都不算完成。自动建议由 Rust `edit_planner` 按当前快照瞬态计算，不写入时间轴 JSON；应用前界面仍须遵守轨道、片段和镜头锁定。
 - 自动剪辑的歌词字幕来自分析结果中的 `lyrics`；成片软字幕只能读取时间轴的独立 `subtitle` 轨道，不能回退到画面片段的 `text`。字幕轨隐藏状态必须在 Rust 导出载荷中生效，单字幕轨的手动时间编辑不得越过相邻字幕。时间码展示先按显示精度取整，避免 `1.2` 被浮点截断成 `1.1`。
 - 增量影响图由 Rust 从项目数据库中的显式 ID 引用计算，浏览器 mock 只用于同形演示。选择性重生成必须拒绝不属于本次影响范围的镜头、跳过锁定镜头，并保持历史素材不变；视频任务缺少主关键帧时应跳过并说明原因。
 - Python 任务超时必须返回 `TASK_TIMEOUT` 并取消实际工作协程，FFmpeg 等子进程要在取消路径终止；任务日志使用稳定 `id` 由 Rust `INSERT OR IGNORE` 同步，不能在轮询时重复追加。`tasks.json` 新字段必须为旧缓存提供默认值。

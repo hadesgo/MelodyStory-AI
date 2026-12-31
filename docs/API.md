@@ -246,7 +246,9 @@ interface ProjectSettings {
 
 | Command | 功能 |
 |---|---|
+| timeline_auto_build | 按当前分镜、分析、已审核素材生成新版三轨时间轴 |
 | timeline_get | 获取时间轴 |
+| timeline_suggest | 按当前时间轴、BPM、拍点、段落能量与锁定状态返回临时转场建议 |
 | timeline_create | 创建时间轴 |
 | timeline_update | 更新时间轴 |
 | timeline_save | 保存时间轴 |
@@ -256,6 +258,12 @@ interface ProjectSettings {
 | timeline_split_clip | 拆分片段 |
 | timeline_undo | 撤销 |
 | timeline_redo | 重做 |
+
+当前 v0.5 的桌面界面直接编辑 `timeline_save` 接收的完整时间轴文档；片段移动、裁剪、分割、字幕编辑与撤销/重做先在编辑器中保持可撤销状态，再随保存进入版本历史，因此上表中单独的操作型命令仍属于后续命令粒度扩展。画面片段的 `transition` 为 `{ "type", "duration" }`：`type` 取 `cut/soft_cut/dissolve/fade/wipe_left/slide_left`，`soft_cut` 作为旧数据兼容并规范化为 `cut`；非硬切时长限制为 0–2 秒，且不能长于片段或早于时间轴起点。转场、效果和启用状态都进入片段锁定签名，锁定轨道、片段或镜头不允许被普通保存篡改。
+
+`timeline_suggest` 返回 `{ timeline_id, timeline_version, generator: "local-edit-planner-v1", bpm, summary, suggestions[] }`。每条建议包含 `clip_id`、`track_id`、`title`、`reason`、`beat_time`、目标 `transition` 与 `locked`；建议是只读计算结果，不写入 `timeline_json` 或版本表。浏览器 mock 以相同结构返回。
+
+成片渲染仍由 Rust 创建 `final_render` 任务并调用 Python `POST /api/v1/projects/{project_id}/render`。当前请求在视频片段上携带 `transition_type` 与 `transition_duration`，顶层携带 `duration`（时间轴设定的歌曲时长）；渲染器用 `concat` 连接硬切，用 `xfade` 合成淡化、叠化、左擦除或左滑入，并补齐片段之间的空隙和末段到 `duration` 的占位画面。返回结果增加 `transition_count` 供任务与资产元数据追溯。
 
 ## 4.7 导出接口
 

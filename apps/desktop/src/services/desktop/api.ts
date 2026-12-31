@@ -11,6 +11,7 @@ import {
   taskSchema,
   taskLogSchema,
   timelineSchema,
+  timelineSuggestionResultSchema,
   versionRestoreResultSchema,
   projectVersionSchema,
   type MusicAnalysis,
@@ -26,6 +27,7 @@ import {
   type Task,
   type TaskLog,
   type Timeline,
+  type TimelineSuggestionResult,
   type VersionEntityType,
   type VersionRestoreResult,
   type ProjectVersion,
@@ -95,6 +97,7 @@ export const api = {
   timeline: {
     async build(projectId: string): Promise<Timeline> { return timelineSchema.parse(await desktopInvoke("timeline_auto_build", { project_id: projectId })); },
     async get(projectId: string): Promise<Timeline> { return timelineSchema.parse(await desktopInvoke("timeline_get", { project_id: projectId })); },
+    async suggest(projectId: string): Promise<TimelineSuggestionResult> { return timelineSuggestionResultSchema.parse(await desktopInvoke("timeline_suggest", { project_id: projectId })); },
     async save(projectId: string, timeline: Timeline): Promise<Timeline> { return timelineSchema.parse(await desktopInvoke("timeline_save", { project_id: projectId, timeline })); },
   },
   impact: {

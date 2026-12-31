@@ -1,6 +1,6 @@
-import type { ApiEnvelope, Asset, ImpactNode, ImpactRegenerateResult, ImpactReport, ImpactSourceType, MusicAnalysis, Project, ProjectDetail, ProjectVersion, Shot, Task, TaskLog, Timeline, TimelineTrack, VersionEntityType } from "@melodystory/shared-types";
+import type { ApiEnvelope, Asset, ImpactNode, ImpactRegenerateResult, ImpactReport, ImpactSourceType, MusicAnalysis, Project, ProjectDetail, ProjectVersion, Shot, Task, TaskLog, Timeline, TimelineSuggestionResult, TimelineTrack, VersionEntityType } from "@melodystory/shared-types";
 
-const STORAGE_KEY = "melodystory.browser-preview.v10";
+const STORAGE_KEY = "melodystory.browser-preview.v11";
 const now = () => new Date().toISOString();
 const clone = <T,>(value: T): T => structuredClone(value);
 const success = <T,>(data: T): ApiEnvelope<T> => ({ success: true, request_id: crypto.randomUUID(), data, error: null });
@@ -430,8 +430,9 @@ export async function mockInvoke<T>(command: string, rawArgs: Record<string, unk
       case "generation_asset_review": { const decision = String(args.decision); if (!["approve", "reject"].includes(decision)) return failure("INVALID_REQUEST", "素材审核结论仅支持 approve 或 reject"); const asset = detail?.assets.find((item) => item.id === args.asset_id && ["image", "video"].includes(item.asset_type)); if (!detail || !asset) return failure("FILE_NOT_FOUND", "生成素材不存在"); const shotId = String(asset.metadata?.shot_id ?? ""); const shot = detail.shots.find((item) => item.id === shotId); if (!shot) return failure("FILE_NOT_FOUND", "素材所属镜头不存在"); if (shot.is_locked) return failure("TASK_CONFLICT", "镜头已锁定，请先解锁"); const role = asset.asset_type === "image" ? "keyframe" : "video"; const peers = detail.assets.filter((item) => item.metadata?.shot_id === shot.id && item.metadata?.role === role); if (decision === "approve") peers.forEach((item) => { item.is_primary = item.id === asset.id; }); else { const wasPrimary = Boolean(asset.is_primary); asset.is_primary = false; if (wasPrimary) { const fallback = peers.filter((item) => item.id !== asset.id && item.review_status !== "reject").sort((left, right) => Number(right.review_status === "approve") - Number(left.review_status === "approve") || String(right.created_at).localeCompare(String(left.created_at)))[0]; peers.forEach((item) => { item.is_primary = item.id === fallback?.id; }); } } asset.review_status = decision as "approve" | "reject"; asset.review_comment = String(args.comment ?? ""); detail.project.updated_at = now(); saveState(state); return ok(clone(asset)); }
       case "timeline_auto_build": { if (!detail?.shots.length) return failure("INVALID_REQUEST", "分镜为空，无法自动剪辑"); const timeline = buildTimeline(detail); detail.timeline = timeline; detail.project.current_stage = "edit"; saveState(state); return ok(timeline); }
       case "timeline_get": if (!detail?.timeline) return failure("FILE_NOT_FOUND", "尚未生成时间轴"); return ok(detail.timeline);
+      case "timeline_suggest": if (!detail?.timeline) return failure("FILE_NOT_FOUND", "尚未生成时间轴"); return ok(buildTimelineSuggestions(detail));
       case "timeline_save": { if (!detail?.timeline) return failure("FILE_NOT_FOUND", "尚未生成时间轴"); const timeline = args.timeline as Timeline; recordMockVersion(state, projectId, "timeline", detail.timeline.id, detail.timeline.version, detail.timeline, "手动调整时间轴"); timeline.id = detail.timeline.id; timeline.version = detail.timeline.version + 1; timeline.status = "draft"; detail.timeline = clone(timeline); saveState(state); return ok(timeline); }
-      case "export_create": { if (!detail) return failure("PROJECT_NOT_FOUND", "项目不存在"); if (!detail.timeline) detail.timeline = buildTimeline(detail); const options = (args.options ?? {}) as { width?: number; height?: number; fps?: number; outputName?: string }; return ok(enqueue(state, projectId, "final_render", null, (current) => { const renderId = crypto.randomUUID().slice(0, 8); const stem = String(options.outputName || "mv-1080p").replace(/\.mp4$/i, "").replace(/[^A-Za-z0-9._-]/g, "-").replace(/^[._-]+|[._-]+$/g, "") || "render"; const relativePath = `renders/${stem}-${renderId}.mp4`; const asset: Asset = { id: `render-${renderId}`, asset_type: "video", relative_path: relativePath, mime_type: "video/mp4", file_size: 84_122_960, checksum: crypto.randomUUID(), width: Number(options.width ?? current.project.settings.width), height: Number(options.height ?? current.project.settings.height), duration: current.timeline?.duration ?? 218, metadata: { render: true, subtitle_path: relativePath.replace(/\.mp4$/i, ".srt") }, created_at: now() }; current.assets.unshift(asset); if (current.timeline) current.timeline.status = "rendered"; return { result: { ...asset, subtitle_path: asset.metadata?.subtitle_path ?? null, video_codec: "h264", audio_codec: "aac" }, outputs: [{ id: asset.id }] }; }, 1200)); }
+      case "export_create": { if (!detail) return failure("PROJECT_NOT_FOUND", "项目不存在"); if (!detail.timeline) detail.timeline = buildTimeline(detail); const options = (args.options ?? {}) as { width?: number; height?: number; fps?: number; outputName?: string }; return ok(enqueue(state, projectId, "final_render", null, (current) => { const renderId = crypto.randomUUID().slice(0, 8); const stem = String(options.outputName || "mv-1080p").replace(/\.mp4$/i, "").replace(/[^A-Za-z0-9._-]/g, "-").replace(/^[._-]+|[._-]+$/g, "") || "render"; const relativePath = `renders/${stem}-${renderId}.mp4`; const transitionCount = current.timeline?.tracks.filter((track) => track.track_type === "video").flatMap((track) => track.clips).filter((clip) => clip.transition.type !== "cut" && clip.transition.type !== "soft_cut" && clip.transition.duration > 0).length ?? 0; const asset: Asset = { id: `render-${renderId}`, asset_type: "video", relative_path: relativePath, mime_type: "video/mp4", file_size: 84_122_960, checksum: crypto.randomUUID(), width: Number(options.width ?? current.project.settings.width), height: Number(options.height ?? current.project.settings.height), duration: current.timeline?.duration ?? 218, metadata: { render: true, subtitle_path: relativePath.replace(/\.mp4$/i, ".srt"), transition_count: transitionCount }, created_at: now() }; current.assets.unshift(asset); if (current.timeline) current.timeline.status = "rendered"; return { result: { ...asset, subtitle_path: asset.metadata?.subtitle_path ?? null, video_codec: "h264", audio_codec: "aac", transition_count: transitionCount }, outputs: [{ id: asset.id }] }; }, 1200)); }
       case "impact_analyze": {
         if (!detail) return failure("PROJECT_NOT_FOUND", "项目不存在");
         try { return ok(computeMockImpactReport(detail, String(args.source_type) as ImpactSourceType, typeof args.source_id === "string" ? args.source_id : undefined)); }
@@ -523,8 +524,53 @@ export async function mockInvoke<T>(command: string, rawArgs: Record<string, unk
 
 function buildTimeline(detail: ProjectDetail): Timeline {
   const duration = detail.analysis?.duration ?? detail.shots.reduce((max, shot) => Math.max(max, shot.end_time), 0); const videoId = `track-video-${crypto.randomUUID().slice(0, 6)}`; const subtitleId = `track-subtitle-${crypto.randomUUID().slice(0, 6)}`; const audioId = `track-audio-${crypto.randomUUID().slice(0, 6)}`;
-  const video = detail.shots.map((shot) => { const videoAsset = activeAsset(detail, shot.id, "video"); const imageAsset = activeAsset(detail, shot.id, "keyframe"); const selected = videoAsset ?? imageAsset; return { id: `clip-${crypto.randomUUID().slice(0, 8)}`, track_id: videoId, shot_id: shot.id, asset_id: selected?.id ?? null, kind: videoAsset ? "video" : imageAsset ? "image" : "color", relative_path: selected?.relative_path ?? null, text: shot.action.slice(0, 28), start_time: shot.start_time, end_time: shot.end_time, source_start: 0, source_end: shot.end_time - shot.start_time, transition: { type: "soft_cut", duration: 0.2 }, effects: {}, locked: shot.is_locked }; });
-  const subtitles = (detail.analysis?.lyrics ?? []).filter((line) => line.text.trim() && line.start_time != null && line.end_time != null && line.end_time > line.start_time).map((line) => ({ id: `sub-${crypto.randomUUID().slice(0, 8)}`, track_id: subtitleId, kind: "subtitle", text: line.text.trim(), start_time: line.start_time!, end_time: line.end_time!, locked: false }));
-  const tracks: TimelineTrack[] = [{ id: videoId, name: "画面 V1", track_type: "video", muted: false, locked: false, clips: video }, { id: subtitleId, name: "歌词字幕 S1", track_type: "subtitle", muted: false, locked: false, clips: subtitles }, { id: audioId, name: "原曲 A1", track_type: "audio", muted: false, locked: false, clips: [{ id: `audio-${crypto.randomUUID().slice(0, 8)}`, track_id: audioId, kind: "audio", relative_path: detail.assets.find((asset) => asset.asset_type === "audio")?.relative_path ?? null, text: "回声车站 · 原曲", start_time: 0, end_time: duration, locked: true }] }];
+  const video = detail.shots.map((shot) => { const videoAsset = activeAsset(detail, shot.id, "video"); const imageAsset = activeAsset(detail, shot.id, "keyframe"); const selected = videoAsset ?? imageAsset; return { id: `clip-${crypto.randomUUID().slice(0, 8)}`, track_id: videoId, shot_id: shot.id, asset_id: selected?.id ?? null, kind: videoAsset ? "video" : imageAsset ? "image" : "color", relative_path: selected?.relative_path ?? null, text: shot.action.slice(0, 28), start_time: shot.start_time, end_time: shot.end_time, source_start: 0, source_end: shot.end_time - shot.start_time, transition: { type: "cut" as const, duration: 0 }, effects: {}, enabled: true, locked: shot.is_locked }; });
+  const subtitles = (detail.analysis?.lyrics ?? []).filter((line) => line.text.trim() && line.start_time != null && line.end_time != null && line.end_time > line.start_time).map((line) => ({ id: `sub-${crypto.randomUUID().slice(0, 8)}`, track_id: subtitleId, kind: "subtitle", text: line.text.trim(), start_time: line.start_time!, end_time: line.end_time!, transition: { type: "cut" as const, duration: 0 }, effects: {}, enabled: true, locked: false }));
+  const tracks: TimelineTrack[] = [{ id: videoId, name: "画面 V1", track_type: "video", muted: false, locked: false, clips: video }, { id: subtitleId, name: "歌词字幕 S1", track_type: "subtitle", muted: false, locked: false, clips: subtitles }, { id: audioId, name: "原曲 A1", track_type: "audio", muted: false, locked: false, clips: [{ id: `audio-${crypto.randomUUID().slice(0, 8)}`, track_id: audioId, kind: "audio", relative_path: detail.assets.find((asset) => asset.asset_type === "audio")?.relative_path ?? null, text: "回声车站 · 原曲", start_time: 0, end_time: duration, transition: { type: "cut" as const, duration: 0 }, effects: {}, enabled: true, locked: true }] }];
   return { id: `timeline-${crypto.randomUUID().slice(0, 8)}`, project_id: detail.project.id, version: 1, name: "音乐驱动自动剪辑", duration, fps: detail.project.settings.fps, width: detail.project.settings.width, height: detail.project.settings.height, status: "draft", tracks };
+}
+
+function buildTimelineSuggestions(detail: ProjectDetail): TimelineSuggestionResult {
+  const timeline = detail.timeline!;
+  const track = timeline.tracks.find((item) => item.track_type === "video" && !item.muted);
+  if (!track) return { timeline_id: timeline.id, timeline_version: timeline.version, generator: "local-edit-planner-v1", bpm: null, summary: { total: 0, applicable: 0, locked: 0 }, suggestions: [] };
+  const bpm = detail.analysis?.bpm && detail.analysis.bpm >= 20 && detail.analysis.bpm <= 300 ? detail.analysis.bpm : null;
+  const beatLength = bpm ? 60 / bpm : 0.5;
+  const beats = detail.analysis?.beats.map((beat) => beat.timestamp) ?? [];
+  const clips = [...track.clips].filter((clip) => clip.enabled).sort((left, right) => left.start_time - right.start_time);
+  const lockedShots = new Set(detail.shots.filter((shot) => shot.is_locked).map((shot) => shot.id));
+  const suggestions: TimelineSuggestionResult["suggestions"] = [];
+  clips.forEach((clip, index) => {
+    const start = clip.start_time;
+    const length = clip.end_time - start;
+    if (length <= 0) return;
+    const section = detail.analysis?.sections.find((item) => item.start_time <= start + 0.001 && start < item.end_time);
+    let recommendedType: "cut" | "dissolve" | "fade" = "cut";
+    let beatUnits = 0;
+    if (section?.section_type === "intro" || section?.section_type === "outro") { recommendedType = "fade"; beatUnits = 1; }
+    else if (section?.section_type === "bridge") { recommendedType = "dissolve"; beatUnits = 1; }
+    else if (section?.section_type === "pre_chorus") { recommendedType = "dissolve"; beatUnits = 0.5; }
+    else if ((section?.energy ?? 0.5) < 0.34) { recommendedType = "dissolve"; beatUnits = 1; }
+    let duration = 0;
+    if (recommendedType !== "cut") {
+      const limit = Math.min(length * 0.5, 2, index > 0 ? start : Number.POSITIVE_INFINITY);
+      const target = Math.max(0.2, Math.min(2, beatLength * beatUnits));
+      duration = Math.round(Math.round(Math.min(target, limit) * 20) / 20 * 1000) / 1000;
+      if (duration < 0.15) return;
+    }
+    const currentType = clip.transition.type === "soft_cut" ? "cut" : clip.transition.type;
+    const currentDuration = currentType === "cut" ? 0 : clip.transition.duration;
+    if (currentType === recommendedType && Math.abs(currentDuration - duration) <= 0.051) return;
+    const nearestBeat = beats.reduce<number | null>((nearest, beat) => nearest == null || Math.abs(beat - start) < Math.abs(nearest - start) ? beat : nearest, null);
+    const beatTime = nearestBeat != null && Math.abs(nearestBeat - start) <= beatLength * 0.75 ? nearestBeat : null;
+    const label = section?.label.trim() || section?.section_type || "音乐";
+    const energy = section?.energy ?? 0.5;
+    const beatNote = beatTime != null ? `，起点距 ${beatTime.toFixed(2)}s 的拍点 ${Math.abs(beatTime - start).toFixed(2)}s` : "";
+    const name = recommendedType === "fade" ? "淡化叠接" : recommendedType === "dissolve" ? "叠化" : "硬切";
+    const sectionPhrase = label.endsWith("段") ? label : `${label}段`;
+    const reason = recommendedType === "cut" ? `${sectionPhrase}（能量 ${energy.toFixed(2)}）${beatNote}，建议保持硬切，避免慢转场削弱节奏。` : `${sectionPhrase}（能量 ${energy.toFixed(2)}）${beatNote}，建议使用${name} ${duration.toFixed(2)}s 衔接，转场长度按半拍网格计算。`;
+    suggestions.push({ id: `transition:${clip.id}:${recommendedType}:${Math.round(duration * 1000)}`, kind: "transition", clip_id: clip.id, track_id: track.id, title: `片段 ${String(index + 1).padStart(2, "0")} · ${clip.text || "画面"}`, reason, beat_time: beatTime, transition: { type: recommendedType, duration }, locked: track.locked || clip.locked || Boolean(clip.shot_id && lockedShots.has(clip.shot_id)) });
+  });
+  const locked = suggestions.filter((suggestion) => suggestion.locked).length;
+  return { timeline_id: timeline.id, timeline_version: timeline.version, generator: "local-edit-planner-v1", bpm, summary: { total: suggestions.length, applicable: suggestions.length - locked, locked }, suggestions };
 }

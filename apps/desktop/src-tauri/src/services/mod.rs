@@ -1,3 +1,4 @@
+pub mod edit_planner;
 pub mod impact;
 pub mod project;
 pub mod service;

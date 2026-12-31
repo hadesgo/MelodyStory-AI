@@ -140,6 +140,8 @@ Rust 不负责复杂 AI 推理和大规模媒体算法。
 
 媒体处理接口独立设计，避免将 FFmpeg 命令散落在各业务模块。
 
+当前 v0.5 的成片渲染集中在 `services/ai-service/app/renderer.py`：Rust 只提交经过项目路径校验的严格 `RenderRequest`，Python 负责补齐空隙、归一化帧率/画布、拼接硬切、用 `xfade` 合成入点转场、写入软字幕并限制总时长。时间轴建议由 Rust 的 `services/edit_planner.rs` 根据当前数据库快照计算，属于纯业务规则，不依赖前端状态或模型供应商；锁定判断仍在 Rust 完成，FFmpeg 不参与编辑决策。
+
 # 4. 工程目录
 
 ```text

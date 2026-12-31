@@ -465,6 +465,8 @@ class RenderClip(StrictModel):
     end: float = Field(gt=0)
     source_start: float = Field(default=0, ge=0)
     source_end: float | None = Field(default=None, gt=0)
+    transition_type: Literal["cut", "soft_cut", "dissolve", "fade", "wipe_left", "slide_left"] = "cut"
+    transition_duration: float = Field(default=0, ge=0, le=2)
 
 
 class RenderSubtitle(StrictModel):
@@ -479,6 +481,7 @@ class RenderRequest(StrictModel):
     audio_path: str
     clips: list[RenderClip]
     subtitles: list[RenderSubtitle] = Field(default_factory=list)
+    duration: float | None = Field(default=None, gt=0, le=86400)
     width: int = Field(default=1280, ge=320, le=3840)
     height: int = Field(default=720, ge=180, le=2160)
     fps: int = Field(default=24, ge=12, le=60)
