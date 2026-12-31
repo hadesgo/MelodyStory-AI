@@ -2638,6 +2638,25 @@ mod tests {
             .expect_err("live backup must be rejected");
         assert!(matches!(backup, crate::error::CoreError::TaskConflict(_)));
 
+        let unconfirmed = tauri::async_runtime::block_on(workflow::cancel_task(
+            &state,
+            &project.id,
+            "pending-task",
+        ))
+        .expect_err("cancel without a remote id must remain unconfirmed");
+        assert!(matches!(
+            unconfirmed,
+            crate::error::CoreError::Remote { ref code, .. } if code == "TASK_CANCEL_FAILED"
+        ));
+        let still_queued: String = connection
+            .query_row(
+                "SELECT status FROM generation_tasks WHERE id='pending-task'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("still queued");
+        assert_eq!(still_queued, "queued");
+
         connection
             .execute(
                 "UPDATE generation_tasks SET status='completed',finished_at='2026-12-31T00:00:01Z' WHERE id='pending-task'",
@@ -2658,5 +2677,95 @@ mod tests {
             )
             .expect("status");
         assert_eq!(status, "completed");
+    }
+
+    #[test]
+    fn completed_render_does_not_mark_a_newer_timeline_version_as_rendered() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let state = test_state(directory.path());
+        let project = services::create_project(
+            &state,
+            ProjectCreateInput {
+                name: "渲染版本归属".into(),
+                description: None,
+                project_path: None,
+                settings: ProjectSettings::default(),
+            },
+        )
+        .expect("create project");
+        let root = services::project_path(&state, &project.id).expect("root");
+        std::fs::write(root.join("renders/mv.mp4"), b"rendered-video-placeholder")
+            .expect("render output");
+        let stamp = "2026-01-01T00:00:00Z";
+        let connection = services::project_connection(&state, &project.id).expect("connection");
+        connection
+            .execute(
+                "INSERT INTO timelines(id,project_id,version,name,duration,fps,width,height,timeline_json,status,created_at,updated_at) VALUES('timeline-render',?1,1,'待渲染',4,24,1920,1080,'{}','draft',?2,?2)",
+                rusqlite::params![project.id, stamp],
+            )
+            .expect("timeline");
+        connection
+            .execute(
+                "INSERT INTO generation_tasks(id,project_id,task_type,provider,model_id,model_version,prompt,parameters_json,input_assets_json,status,created_at) VALUES('task-render',?1,'final_render','MelodyStory','ffmpeg','system','渲染最终 MV','{}','[{\"id\":\"timeline-render\",\"role\":\"timeline\",\"version\":1}]','running',?2)",
+                rusqlite::params![project.id, stamp],
+            )
+            .expect("render task");
+        connection
+            .execute(
+                "UPDATE timelines SET version=2,status='draft' WHERE id='timeline-render'",
+                [],
+            )
+            .expect("simulate edit while rendering");
+        drop(connection);
+
+        let result = serde_json::json!({
+            "id":"rendered-asset",
+            "relative_path":"renders/mv.mp4",
+            "mime_type":"video/mp4",
+            "width":1920,
+            "height":1080,
+            "duration":4.0,
+            "provider":"MelodyStory",
+            "model_id":"ffmpeg",
+            "model_version":"system"
+        });
+        workflow::apply_task_result(
+            &project.id,
+            "task-render",
+            &root,
+            "final_render",
+            &result,
+            None,
+        )
+        .expect("register stale render");
+
+        let connection = services::project_connection(&state, &project.id).expect("reconnect");
+        let (task_status, result_json): (String, String) = connection
+            .query_row(
+                "SELECT status,result_json FROM generation_tasks WHERE id='task-render'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("task result");
+        let normalized: serde_json::Value = serde_json::from_str(&result_json).expect("json");
+        let timeline_status: String = connection
+            .query_row(
+                "SELECT status FROM timelines WHERE id='timeline-render'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("timeline status");
+        let warning_count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM task_logs WHERE task_id='task-render' AND level='warning'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("stale render warning");
+        assert_eq!(task_status, "completed");
+        assert_eq!(normalized["timeline_id"], "timeline-render");
+        assert_eq!(normalized["timeline_version"], 1);
+        assert_eq!(timeline_status, "draft");
+        assert_eq!(warning_count, 1);
     }
 }

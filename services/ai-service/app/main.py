@@ -564,7 +564,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     event = await asyncio.wait_for(queue.get(), timeout=20)
                     await websocket.send_json(event)
                 except asyncio.TimeoutError:
-                    await websocket.send_json({"event_type": "heartbeat", "protocol_version": "v1", "timestamp": utc_now(), "sequence": hub.sequence, "data": {}})
+                    await websocket.send_json({
+                        "event_id": new_id(),
+                        "event_type": "heartbeat",
+                        "protocol_version": "v1",
+                        "project_id": None,
+                        "task_id": None,
+                        "timestamp": utc_now(),
+                        "sequence": hub.sequence,
+                        "data": {},
+                    })
         except (WebSocketDisconnect, RuntimeError):
             pass
         finally:

@@ -283,7 +283,7 @@ class ModelScopeAIGCAdapter(ModelAdapter):
             source = self.record.generation_mode == "image_to_video"
             inputs = ["text", *(["image/png", "image/jpeg", "image/webp"] if source else [])]
             outputs = ["video/mp4", "video/webm"]
-            max_resolution = None
+            max_resolution = "4096x4096"
             max_duration = 10
         else:
             raise ServiceError("MODEL_UNAVAILABLE", "魔塔 AIGC 模型缺少有效的模型类型或视频生成模式", 409)

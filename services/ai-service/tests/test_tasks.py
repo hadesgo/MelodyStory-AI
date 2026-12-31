@@ -98,6 +98,42 @@ def test_legacy_task_cache_without_log_fields_still_loads(tmp_path):
     assert record.timeout_seconds == pytest.approx(1800.0)
 
 
+def test_corrupt_task_cache_recovers_idempotency_from_backup(tmp_path):
+    manager = TaskManager(tmp_path, 1)
+    task = asyncio.run(
+        manager.submit(
+            "project-1",
+            "music_analysis",
+            lambda _progress: {"ok": True},
+            idempotency_key="local-task-recover",
+        )
+    )
+    asyncio.run(wait_terminal(manager, task.id))
+    asyncio.run(manager.shutdown())
+    assert (tmp_path / "tasks.json.bak").is_file()
+
+    (tmp_path / "tasks.json").write_text("{broken", "utf-8")
+    recovered = TaskManager(tmp_path, 1)
+    restored = recovered.get(task.id)
+    assert restored.idempotency_key == "local-task-recover"
+    assert restored.status in {"failed", "completed"}
+    replayed = asyncio.run(
+        recovered.submit(
+            "project-1",
+            "music_analysis",
+            lambda _progress: {"ok": False},
+            idempotency_key="local-task-recover",
+        )
+    )
+    assert replayed.id == task.id
+
+
+def test_unrecoverable_task_cache_fails_closed_instead_of_dropping_idempotency(tmp_path):
+    (tmp_path / "tasks.json").write_text("{broken", "utf-8")
+    with pytest.raises(RuntimeError, match="任务缓存损坏"):
+        TaskManager(tmp_path, 1)
+
+
 def test_timeout_setting_comes_from_environment(monkeypatch):
     monkeypatch.setenv("MELODYSTORY_TASK_TIMEOUT_SECONDS", "18.5")
     assert Settings.from_env().task_timeout_seconds == pytest.approx(18.5)

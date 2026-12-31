@@ -494,6 +494,8 @@ AI 生成任务表。
 
 图像和视频任务在提交时记录请求参数与所选 `model_id`；完成事务会把适配器结果中的实际 `provider`、`model_id`、`model_version` 回写任务投影列，并把同一规范化结果保存到 `result_json`。`negative_prompt` 与 `parameters_json` 保留用户输入，失败或取消不会登记输出资产，也不会修改旧素材。
 
+`final_render` 任务的 `input_assets_json` 保存 `{id, role: "timeline", version}`，成片结果在 `result_json` 中同步记录 `timeline_id` 与 `timeline_version`。完成事务只在数据库中的同一时间轴 ID、版本仍存在时写入 `status='rendered'`；用户在渲染期间保存或重新编排后，旧成片仍作为独立资产登记，但新时间轴保持 `draft` 并追加说明日志，避免把后续版本误标为已渲染。
+
 ## 5.20 timelines
 
 时间轴表。

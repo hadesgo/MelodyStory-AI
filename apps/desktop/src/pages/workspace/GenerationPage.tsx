@@ -42,6 +42,27 @@ function autoQualityTier(value: string): QualityTier | null { return value === "
   return model?.registered ? String(model.id) : String(model?.model_id ?? "local-procedural-v1");
 }
 
+const qualityRank: Record<QualityTier, number> = { draft: 0, standard: 1, cinematic: 2 };
+
+function fitsMinimumTier(model: ModelRecord, tier: QualityTier) {
+  const actual = String(model.quality_tier ?? "standard") as QualityTier;
+  return qualityRank[actual] !== undefined && qualityRank[actual] >= qualityRank[tier];
+}
+
+function uniqueResolutions(models: ModelRecord[]) {
+  const values = new Map<string, [number, number]>();
+  for (const model of models) {
+    for (const [width, height] of supportedResolutions(model)) {
+      values.set(`${width}x${height}`, [width, height]);
+    }
+  }
+  return [...values.values()];
+}
+
+function uniqueFrameRates(models: ModelRecord[]) {
+  return [...new Set(models.flatMap((model) => supportedFrameRates(model)))];
+}
+
 function activeAsset(assets: Asset[]) {
   const candidates = assets.filter((asset) => asset.review_status !== "reject");
   return candidates.find((asset) => asset.is_primary) ?? candidates.find((asset) => asset.review_status === "approve") ?? candidates[0];
@@ -103,28 +124,34 @@ export function GenerationPage() {
   const videoModels = allModels.filter((model) => String(model.model_type) === "video" && model.enabled !== false);
   const imageTier = autoQualityTier(imageModelId); const videoTier = autoQualityTier(videoModelId); const imageModel = imageTier ? undefined : imageModels.find((model) => requestModelId(model) === imageModelId);
   const videoModel = videoTier ? undefined : videoModels.find((model) => requestModelId(model) === videoModelId);
-  const videoModelKey = videoModel?.id ?? "";
-  const imageLoaded = imageTier ? imageModels.some((model) => Boolean(model.loaded)) : Boolean(imageModel?.loaded);
-  const videoLoaded = videoTier ? videoModels.some((model) => Boolean(model.loaded)) : Boolean(videoModel?.loaded); const imageBudget = imageMaxCost.trim() === "" ? undefined : Number(imageMaxCost); const videoBudget = videoMaxCost.trim() === "" ? undefined : Number(videoMaxCost); const imageBudgetValid = imageBudget === undefined || (Number.isFinite(imageBudget) && imageBudget >= 0 && imageBudget <= 1000); const videoBudgetValid = videoBudget === undefined || (Number.isFinite(videoBudget) && videoBudget >= 0 && videoBudget <= 1000);
-  const videoTasks = videoModel ? supportedTasks(videoModel) : videoTier ? [...new Set(videoModels.filter((model) => Boolean(model.loaded)).flatMap((model) => supportedTasks(model)))] : [];
+  const autoImageCandidates = imageTier ? imageModels.filter((model) => Boolean(model.loaded) && fitsMinimumTier(model, imageTier)) : [];
+  const autoVideoCandidates = videoTier ? videoModels.filter((model) => Boolean(model.loaded) && fitsMinimumTier(model, videoTier)) : [];
+  const autoVideoModeCandidates = autoVideoCandidates.filter((model) => supportedTasks(model).includes(generationMode));
+  const videoModelKey = videoModel?.id ?? (videoTier ? autoVideoCandidates.map((model) => String(model.id)).join("|") : "");
+  const imageLoaded = imageTier ? autoImageCandidates.length > 0 : Boolean(imageModel?.loaded);
+  const videoLoaded = videoTier ? autoVideoModeCandidates.length > 0 : Boolean(videoModel?.loaded); const imageBudget = imageMaxCost.trim() === "" ? undefined : Number(imageMaxCost); const videoBudget = videoMaxCost.trim() === "" ? undefined : Number(videoMaxCost); const imageBudgetValid = imageBudget === undefined || (Number.isFinite(imageBudget) && imageBudget >= 0 && imageBudget <= 1000); const videoBudgetValid = videoBudget === undefined || (Number.isFinite(videoBudget) && videoBudget >= 0 && videoBudget <= 1000);
+  const videoTasks = videoModel ? supportedTasks(videoModel) : videoTier ? [...new Set(autoVideoCandidates.flatMap((model) => supportedTasks(model)))] : [];
   const videoTaskKey = videoTasks.join("|");
-  const explicitVideoResolutions = supportedResolutions(videoModel);
+  const autoVideoExactResolutions = videoTier && autoVideoModeCandidates.length > 0 && autoVideoModeCandidates.every((model) => supportedResolutions(model).length > 0) ? uniqueResolutions(autoVideoModeCandidates) : [];
+  const explicitVideoResolutions = videoModel ? supportedResolutions(videoModel) : autoVideoExactResolutions;
   const selectedExplicitResolution = explicitVideoResolutions.find(([candidateWidth, candidateHeight]) => candidateWidth === videoWidth && candidateHeight === videoHeight) ?? explicitVideoResolutions[0];
   const requestedVideoWidth = selectedExplicitResolution?.[0] ?? videoWidth;
   const requestedVideoHeight = selectedExplicitResolution?.[1] ?? videoHeight;
-  const explicitVideoFrameRates = supportedFrameRates(videoModel);
+  const autoVideoFrameRates = videoTier && autoVideoModeCandidates.length > 0 && autoVideoModeCandidates.every((model) => supportedFrameRates(model).length > 0) ? uniqueFrameRates(autoVideoModeCandidates) : [];
+  const explicitVideoFrameRates = videoModel ? supportedFrameRates(videoModel) : autoVideoFrameRates;
   const videoFrameRateOptions = explicitVideoFrameRates.length ? explicitVideoFrameRates : [24, 25, 30];
   const requestedVideoFps = videoFrameRateOptions.includes(fps) ? fps : videoFrameRateOptions[0]!;
-  const configuredVideoMaxDuration = Number(capabilities(videoModel).max_duration);
+  const autoVideoMaxDurations = autoVideoModeCandidates.map((model) => Number(capabilities(model).max_duration)).filter((value) => Number.isFinite(value) && value > 0);
+  const configuredVideoMaxDuration = videoModel ? Number(capabilities(videoModel).max_duration) : Math.max(0, ...autoVideoMaxDurations);
   const videoMaxDuration = Number.isFinite(configuredVideoMaxDuration) && configuredVideoMaxDuration > 0 ? configuredVideoMaxDuration : 30;
   const videoDurationValid = Number.isFinite(duration) && duration >= 1 && duration <= videoMaxDuration;
-  const imageSupportsNegative = Boolean(capabilities(imageModel).supports_negative_prompt);
-  const videoSupportsNegative = Boolean(capabilities(videoModel).supports_negative_prompt);
+  const imageSupportsNegative = imageTier ? autoImageCandidates.some((model) => Boolean(capabilities(model).supports_negative_prompt)) : Boolean(capabilities(imageModel).supports_negative_prompt);
+  const videoSupportsNegative = videoTier ? autoVideoModeCandidates.some((model) => Boolean(capabilities(model).supports_negative_prompt)) : Boolean(capabilities(videoModel).supports_negative_prompt);
   const imageSupportsSeed = imageTier
-    ? imageModels.some((model) => Boolean(model.loaded) && Boolean(capabilities(model).supports_seed))
+    ? autoImageCandidates.some((model) => Boolean(capabilities(model).supports_seed))
     : Boolean(capabilities(imageModel).supports_seed);
   const videoSupportsSeed = videoTier
-    ? videoModels.some((model) => Boolean(model.loaded) && Boolean(capabilities(model).supports_seed))
+    ? autoVideoModeCandidates.some((model) => Boolean(capabilities(model).supports_seed))
     : Boolean(capabilities(videoModel).supports_seed);
   const effectiveImageSeed = imageSupportsSeed ? seed : -1;
   const effectiveVideoSeed = videoSupportsSeed ? videoSeed : -1;

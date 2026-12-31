@@ -230,7 +230,7 @@ Tauri 命令返回统一信封 `{ success, request_id, data, error }`，命令�
 - 剪辑：`timeline_auto_build`、`timeline_get`、`timeline_suggest`、`timeline_save`、`export_create`。
 - 系统：`model_list`、`model_get`、`model_register`、`model_update`、`model_remove`、`model_test`、`model_capabilities`、`model_load`、`model_unload`、`model_status`、`system_resources`、`service_status`。
 
-Python 服务统一前缀 `/api/v1`，提供健康/资源、内部音频探测、音乐分析、故事生成与局部重写、Visual Bible、分镜、单镜头重生成、图片/视频任务、任务查询/取消/重试、模型列表与成片渲染。单镜头重生成携带当前故事、Visual Bible、音乐分析、镜头和可选导演要求，服务只返回同一镜头 ID、原时间槽和新内容，由 Rust 再次校验锁定状态与引用后事务落库。故事生成可携带 `model_id`；模型必须先加载，局部重写携带当前故事、音乐分析、目标部分与可选 `model_id`，返回完整的新草稿供 Rust 事务落库。媒体生成使用同一 `model_id` 约束：注册图像/视频模型必须在 `/models/{id}/load` 成功后才可调用；ComfyUI 适配器按已保存工作流渲染占位符、上传参考图并轮询 ComfyUI 历史，输出写入授权项目目录后由 Rust 重新校验路径、计算 SHA-256 并登记。所有外部模型 HTTP 客户端拒绝重定向，避免凭证被转发到其他来源。WebSocket `/api/v1/events` 推送任务事件和心跳。更完整的协议设计见 [docs/API.md](docs/API.md)。
+Python 服务统一前缀 `/api/v1`，提供健康/资源、内部音频探测、音乐分析、故事生成与局部重写、Visual Bible、分镜、单镜头重生成、图片/视频任务、任务查询/取消/重试、模型列表与成片渲染。单镜头重生成携带当前故事、Visual Bible、音乐分析、镜头和可选导演要求，服务只返回同一镜头 ID、原时间槽和新内容，由 Rust 再次校验锁定状态与引用后事务落库。故事生成可携带 `model_id`；模型必须先加载，局部重写携带当前故事、音乐分析、目标部分与可选 `model_id`，返回完整的新草稿供 Rust 事务落库。媒体生成使用同一 `model_id` 约束：注册图像/视频模型必须在 `/models/{id}/load` 成功后才可调用；ComfyUI 适配器按已保存工作流渲染占位符、上传参考图并轮询 ComfyUI 历史，输出写入授权项目目录后由 Rust 重新校验路径、计算 SHA-256 并登记。所有外部模型 HTTP 客户端拒绝重定向，避免凭证被转发到其他来源。WebSocket `/api/v1/events` 当前只推送 Python 任务生命周期和统一格式心跳；桌面界面使用 TanStack Query 轮询项目与任务状态，不依赖该事件流恢复。更完整的协议设计、已实现事件与保留事件见 [docs/API.md](docs/API.md)。
 
 ## 测试与已验证结果
 
@@ -238,13 +238,14 @@ Python 服务统一前缀 `/api/v1`，提供健康/资源、内部音频探测�
 
 | 检查 | 结果 | 覆盖重点 |
 |---|---|---|
-| `uv run --offline --no-sync pytest` | **50 passed** | 音频/歌词/任务/模型、真实 FFmpeg/FFprobe 回归；覆盖路由预算与档位不降级、魔塔 AIGC/ComfyUI 生命周期，以及新增 Nunchux 的凭证隔离、免费账户连接测试、同步文生图、LTX 文生/图生视频、真实输出校验、损坏文件清理与未确认取消语义。受限环境沿用已锁定 `.venv` 与 `--no-sync`。 |
-| `cargo test --offline` / `cargo clippy -D warnings` | **39 passed / 通过** | 原有持久化、迁移、备份、锁定、版本、影响分析与任务回归；新增故事路由参数持久化，以及仅重试瞬时轮询故障、不放弃远端任务的恢复策略测试。 |
+| `uv run --offline --no-sync --no-cache pytest` | **57 passed** | 音频/歌词/任务/模型、真实 FFmpeg/FFprobe 回归；覆盖路由预算与档位不降级、精确分辨率/帧率、档位接近度排序、魔塔 AIGC/ComfyUI 生命周期、Nunchux 的凭证隔离与输出校验、任务/模型缓存备份恢复和损坏时失败关闭。 |
+| `cargo test --offline` / `cargo clippy -D warnings` | **41 passed / 通过** | 原有持久化、迁移、备份、锁定、版本、影响分析与任务回归；新增渲染版本归属、未确认远端 ID 的取消保护、超时确认标志，以及瞬时轮询恢复测试。 |
 | Vitest | **32 passed** | 原有时间轴、历史、影响分析与 mock 测试；新增 Nunchux Optimized 图像与 LTX 视频注册、能力声明、配置拒绝，以及浏览器预览不得伪装调用外部模型的验证。 |
-| `tsc -b` / Vite build | **通过** | React/TypeScript 严格模式、SCSS 与生产打包；v1.0 路由契约与界面构建通过。 |
-| Vite 浏览器冒烟 | **通过** | 在真实浏览器预览中打开示例工程，确认模型管理页可选择 Nunchux Optimized 预设、凭证字段只显示 `NUNCHUX_API_KEY`，图像/视频模式切换会更新模型 ID 与生成模式；浏览器 mock 注册、连接测试和清理成功，画面生成页选中 LTX 后只展示 24 FPS、1280×720/1920×1080 与最长 15 秒约束。浏览器模式不替代真实桌面或外部模型调用。 |
+| `tsc -b` / `eslint --max-warnings=0` / Vite build | **通过** | React/TypeScript 严格模式、零警告 Lint、SCSS 与 Vite 8.4.6 生产打包；v1.0 路由契约与界面构建通过。 |
 
 Python 测试中有一条来自上游 Starlette TestClient 的 `httpx` 弃用提示，不影响运行结果。测试会真实调用 FFmpeg 生成小尺寸视频和渲染短 MP4；不需要 FFmpeg 以外的模型或 API Key。
+
+此前的浏览器手工冒烟曾验证模型管理页 Nunchux 预设与凭证字段只显示环境变量名、连接测试和清理流程。本次修改了自动选模下的画面前端选项，但未重新打开浏览器页面做视觉冒烟；浏览器模式也不替代真实桌面或外部模型调用。
 
 ## 目录结构
 

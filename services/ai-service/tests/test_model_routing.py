@@ -87,6 +87,138 @@ def test_standard_routing_prefers_local_over_cheaper_cloud_and_enforces_cost_cap
     assert error.value.details == {"required_cost_usd": 0.1, "max_cost_usd": 0.05}
 
 
+def test_routing_prefers_the_closest_tier_before_local_deployment(tmp_path):
+    registry = _registry(tmp_path)
+    local_cinematic = _register_loaded(
+        registry,
+        name="本地电影级",
+        quality_tier="cinematic",
+        estimated_cost_usd=0.8,
+        expected_latency_seconds=1,
+    )
+    cloud_standard = _register_loaded(
+        registry,
+        name="云端标准级",
+        deployment_type="cloud",
+        endpoint="https://models.example.test/v1",
+        quality_tier="standard",
+        estimated_cost_usd=0.1,
+        expected_latency_seconds=4,
+    )
+
+    routed = asyncio.run(
+        registry.route_model("image", "standard", 1.0, {"width": 512, "height": 512})
+    )
+    assert routed["model"]["id"] == cloud_standard["id"]
+    assert routed["routing"]["selected_quality_tier"] == "standard"
+    assert routed["model"]["id"] != local_cinematic["id"]
+
+
+def test_routing_enforces_exact_video_resolution_and_frame_rate_capabilities(tmp_path):
+    registry = _registry(tmp_path)
+    video = _register_loaded(
+        registry,
+        name="Nunchux LTX",
+        provider="Nunchux",
+        model_type="video",
+        adapter_type="nunchux",
+        deployment_type="cloud",
+        endpoint="https://api.nunchux.example/v1",
+        model_name="nunchux-ltx-2.5-video",
+        generation_mode="text_to_video",
+        credential_env="NUNCHUX_API_KEY",
+        estimated_cost_usd=0.5,
+    )
+
+    with pytest.raises(ServiceError) as unsupported_size:
+        asyncio.run(
+            registry.route_model(
+                "video",
+                "standard",
+                1.0,
+                {
+                    "generation_mode": "text_to_video",
+                    "duration": 4,
+                    "width": 960,
+                    "height": 540,
+                    "fps": 24,
+                },
+            )
+        )
+    assert unsupported_size.value.code == "MODEL_UNAVAILABLE"
+
+    routed = asyncio.run(
+        registry.route_model(
+            "video",
+            "standard",
+            1.0,
+            {
+                "generation_mode": "text_to_video",
+                "duration": 4,
+                "width": 1280,
+                "height": 720,
+                "fps": 24,
+            },
+        )
+    )
+    assert routed["model"]["id"] == video["id"]
+
+    with pytest.raises(ServiceError) as unsupported_fps:
+        asyncio.run(
+            registry.route_model(
+                "video",
+                "standard",
+                1.0,
+                {
+                    "generation_mode": "text_to_video",
+                    "duration": 4,
+                    "width": 1280,
+                    "height": 720,
+                    "fps": 30,
+                },
+            )
+        )
+    assert unsupported_fps.value.code == "MODEL_UNAVAILABLE"
+
+
+def test_generate_video_auto_route_rejects_incompatible_nunchux_request_before_dispatch(tmp_path):
+    registry = _registry(tmp_path)
+    _register_loaded(
+        registry,
+        name="Nunchux LTX",
+        provider="Nunchux",
+        model_type="video",
+        adapter_type="nunchux",
+        deployment_type="cloud",
+        endpoint="https://api.nunchux.example/v1",
+        model_name="nunchux-ltx-2.5-video",
+        generation_mode="text_to_video",
+        credential_env="NUNCHUX_API_KEY",
+        estimated_cost_usd=0.5,
+    )
+    request = GenerateVideoRequest(
+        project_id="project-routing",
+        project_dir=str(tmp_path),
+        shot_id="shot-routing",
+        shot_code="S001",
+        prompt="rain on an old station platform",
+        generation_mode="text_to_video",
+        duration=4,
+        fps=24,
+        width=960,
+        height=540,
+        quality_tier="standard",
+        max_cost_usd=1.0,
+    )
+
+    async def progress(_value, _stage, _message):
+        return None
+
+    with pytest.raises(ServiceError) as error:
+        asyncio.run(registry.generate_video(request, progress))
+    assert error.value.code == "MODEL_UNAVAILABLE"
+
+
 def test_routing_does_not_downgrade_tier_or_ignore_vram_and_capabilities(tmp_path):
     registry = _registry(tmp_path, vram=8)
     video = _register_loaded(
@@ -330,3 +462,30 @@ def test_routing_metadata_updates_without_unloading_and_survives_restart(tmp_pat
     assert persisted.expected_latency_seconds == 4.5
     assert persisted.min_vram_gb == 10
     assert persisted.license_name == "Only for audit tests"
+
+
+def test_corrupt_model_registry_recovers_from_previous_complete_snapshot(tmp_path):
+    registry = _registry(tmp_path)
+    model = _register_loaded(registry)
+    asyncio.run(
+        registry.update(
+            str(model["id"]),
+            ModelUpdateRequest(license_name="updated"),
+        )
+    )
+    models_file = tmp_path / "state" / "models.json"
+    backup_file = tmp_path / "state" / "models.json.bak"
+    assert backup_file.is_file()
+    models_file.write_text("{broken", "utf-8")
+
+    recovered = _registry(tmp_path)
+    assert str(model["id"]) in recovered._records
+    assert json.loads(models_file.read_text("utf-8"))
+
+
+def test_unrecoverable_model_registry_fails_closed(tmp_path):
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "models.json").write_text("{broken", "utf-8")
+    with pytest.raises(RuntimeError, match="模型注册表损坏"):
+        _registry(tmp_path)

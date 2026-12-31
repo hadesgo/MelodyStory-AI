@@ -672,6 +672,22 @@ fn should_retry_poll_error(error: &CoreError, deadline: Instant) -> bool {
     matches!(error, CoreError::ServiceUnavailable(_)) && Instant::now() < deadline
 }
 
+fn timeout_failure(timeout_seconds: f64, cancellation_confirmed: bool) -> Value {
+    let message = if cancellation_confirmed {
+        format!("任务执行超过 {timeout_seconds} 秒，远端任务已确认取消")
+    } else {
+        format!("任务执行超过 {timeout_seconds} 秒，远端任务停止未能确认")
+    };
+    json!({
+        "code": "TASK_TIMEOUT",
+        "message": message,
+        "details": {
+            "timeout_seconds": timeout_seconds,
+            "cancellation_confirmed": cancellation_confirmed
+        }
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_remote_with_id(
     state: AppState,
@@ -773,13 +789,16 @@ fn spawn_remote_with_id(
         let deadline = Instant::now() + Duration::from_secs_f64(configured_timeout + 30.0);
         loop {
             if Instant::now() > deadline {
+                let cancellation_confirmed = matches!(
+                    state.service.cancel(&remote_id).await,
+                    Ok(value) if value.get("status").and_then(Value::as_str) == Some("cancelled")
+                );
                 mark_failed_value(
                     &state,
                     &root,
                     &local_id,
-                    &json!({"code":"TASK_TIMEOUT","message":"任务执行超时，已取消远端任务"}),
+                    &timeout_failure(configured_timeout, cancellation_confirmed),
                 );
-                let _ = state.service.cancel(&remote_id).await;
                 return;
             }
             let cancelled = open_project_database(&root.join("database/project.db"))
@@ -1004,14 +1023,14 @@ pub(crate) fn apply_task_result(
     let mut connection = open_project_database(&root.join("database/project.db"))?;
     let now = utc_now();
     let tx = connection.transaction()?;
-    let current_status: Option<String> = tx
+    let task_row: Option<(String, String)> = tx
         .query_row(
-            "SELECT status FROM generation_tasks WHERE id=?1 AND project_id=?2",
+            "SELECT status,input_assets_json FROM generation_tasks WHERE id=?1 AND project_id=?2",
             params![local_id, project_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    let current_status = current_status.ok_or(CoreError::NotFound)?;
+    let (current_status, input_assets_raw) = task_row.ok_or(CoreError::NotFound)?;
     if current_status == "completed" || current_status == "cancelled" {
         return Ok(Value::Null);
     }
@@ -1019,6 +1038,26 @@ pub(crate) fn apply_task_result(
         return Err(CoreError::TaskConflict(current_status));
     }
     let mut normalized_result = result.clone();
+    let render_timeline = if task_type == "final_render" {
+        serde_json::from_str::<Value>(&input_assets_raw)
+            .ok()
+            .and_then(|assets| {
+                assets.as_array().into_iter().flatten().find_map(|asset| {
+                    if value_string(asset, "role") != "timeline" {
+                        return None;
+                    }
+                    let id = value_string(asset, "id");
+                    let version = asset["version"].as_i64();
+                    (!id.is_empty()).then_some((id, version?))
+                })
+            })
+    } else {
+        None
+    };
+    if let Some((timeline_id, timeline_version)) = &render_timeline {
+        normalized_result["timeline_id"] = json!(timeline_id);
+        normalized_result["timeline_version"] = json!(timeline_version);
+    }
     let version_table = match task_type {
         "story_generation" => Some("stories"),
         "visual_bible_generation" => Some("visual_bibles"),
@@ -1096,7 +1135,20 @@ pub(crate) fn apply_task_result(
                 None,
                 &now,
             )?;
-            tx.execute("UPDATE timelines SET status='rendered',updated_at=?2 WHERE id=(SELECT id FROM timelines WHERE project_id=?1 ORDER BY version DESC LIMIT 1)", params![project_id, now])?;
+            let updated_timeline = if let Some((timeline_id, timeline_version)) = &render_timeline {
+                tx.execute(
+                    "UPDATE timelines SET status='rendered',updated_at=?2 WHERE id=?3 AND version=?4 AND project_id=?1",
+                    params![project_id, now, timeline_id, timeline_version],
+                )?
+            } else {
+                0
+            };
+            if updated_timeline == 0 {
+                tx.execute(
+                    "INSERT INTO task_logs(id,task_id,level,message,created_at) VALUES(?1,?2,'warning','成片已登记；对应时间轴版本已被后续编辑替换，当前版本保持草稿',?3)",
+                    params![Uuid::new_v4().to_string(), local_id, now],
+                )?;
+            }
             json!([{ "id": asset["id"] }])
         }
         _ => return Err(CoreError::Invalid(format!("未知任务类型：{task_type}"))),
@@ -3011,11 +3063,17 @@ pub async fn cancel_task(state: &AppState, project_id: &str, task_id: &str) -> C
     if !["created", "queued", "running"].contains(&status.as_str()) {
         return Err(CoreError::TaskConflict(status));
     }
-    if let Some(remote) = task.get("remote_task_id").and_then(Value::as_str) {
-        // A provider cancellation error must be visible to the caller. Marking the
-        // local row cancelled first would falsely report that remote work stopped.
-        state.service.cancel(remote).await?;
-    }
+    let remote = task
+        .get("remote_task_id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| CoreError::Remote {
+            code: "TASK_CANCEL_FAILED".into(),
+            message: "远端任务 ID 尚未确认，当前无法确认取消；请稍后重试".into(),
+        })?;
+    // A provider cancellation error must be visible to the caller. Marking the
+    // local row cancelled first would falsely report that remote work stopped.
+    state.service.cancel(remote).await?;
     if !mark_task_cancelled(&connection, task_id, &utc_now())? {
         let current = value_string(&get_task(state, project_id, task_id)?, "status");
         return Err(CoreError::TaskConflict(current));
@@ -5335,7 +5393,7 @@ pub fn create_export(
             parameters: &body,
             parent: None,
             retry_count: 0,
-            input_assets: json!([{"id": timeline["id"], "role": "timeline"}]),
+            input_assets: json!([{"id": timeline["id"], "role": "timeline", "version": timeline["version"]}]),
         },
     )?;
     spawn_remote(
@@ -5726,5 +5784,25 @@ mod poll_recovery_tests {
             &CoreError::ServiceUnavailable("expired".into()),
             Instant::now() - Duration::from_secs(1)
         ));
+    }
+
+    #[test]
+    fn timeout_errors_distinguish_confirmed_and_unconfirmed_remote_cancellation() {
+        let confirmed = timeout_failure(12.5, true);
+        assert_eq!(confirmed["code"], "TASK_TIMEOUT");
+        assert_eq!(confirmed["details"]["cancellation_confirmed"], true);
+        assert!(confirmed["message"]
+            .as_str()
+            .unwrap()
+            .contains("已确认取消"));
+
+        let unconfirmed = timeout_failure(12.5, false);
+        assert_eq!(unconfirmed["code"], "TASK_TIMEOUT");
+        assert_eq!(unconfirmed["details"]["cancellation_confirmed"], false);
+        assert!(unconfirmed["message"]
+            .as_str()
+            .unwrap()
+            .contains("未能确认"));
+        assert_eq!(unconfirmed["details"]["timeout_seconds"], 12.5);
     }
 }

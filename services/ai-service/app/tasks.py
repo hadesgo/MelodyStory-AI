@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import json
 import math
+import shutil
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -66,25 +67,50 @@ class TaskManager:
         self._load()
 
     def _load(self) -> None:
-        if not self._path.exists():
+        backup = Path(f"{self._path}.bak")
+
+        def read_records(path: Path) -> list[TaskRecord]:
+            raw_records = json.loads(path.read_text("utf-8"))
+            if not isinstance(raw_records, list):
+                raise ValueError("tasks.json must contain a list")
+            records: list[TaskRecord] = []
+            for raw in raw_records:
+                if not isinstance(raw, dict):
+                    raise ValueError("tasks.json contains a non-object record")
+                records.append(TaskRecord(**raw))
+            return records
+
+        if not self._path.exists() and not backup.exists():
             return
         try:
-            records = json.loads(self._path.read_text("utf-8"))
-            for raw in records:
-                record = TaskRecord(**raw)
-                if record.status in {"queued", "running"}:
-                    record.status, record.stage, record.message = "failed", "interrupted", "服务重启，任务等待重试"
-                    record.error = {"code": "TASK_INTERRUPTED", "message": record.message}
-                    record.finished_at = record.finished_at or utc_now()
-                self._tasks[record.id] = record
-                if record.idempotency_key:
-                    self._by_idempotency[record.idempotency_key] = record.id
-        except (OSError, ValueError, TypeError):
-            # A damaged state cache must never prevent the service from starting.
-            self._tasks = {}
-            self._by_idempotency = {}
+            records = read_records(self._path)
+        except (OSError, ValueError, TypeError) as primary_error:
+            if not backup.exists():
+                raise RuntimeError(
+                    "任务缓存损坏且没有可用备份；为避免重复执行外部模型，服务拒绝以空状态启动"
+                ) from primary_error
+            try:
+                records = read_records(backup)
+            except (OSError, ValueError, TypeError) as backup_error:
+                raise RuntimeError("任务缓存及其备份均已损坏；服务拒绝启动") from backup_error
+            recovery = self._path.with_suffix(".recover.tmp")
+            shutil.copy2(backup, recovery)
+            recovery.replace(self._path)
+        for record in records:
+            if record.status in {"queued", "running"}:
+                record.status, record.stage, record.message = "failed", "interrupted", "服务重启，任务等待重试"
+                record.error = {"code": "TASK_INTERRUPTED", "message": record.message}
+                record.finished_at = record.finished_at or utc_now()
+            self._tasks[record.id] = record
+            if record.idempotency_key:
+                self._by_idempotency[record.idempotency_key] = record.id
 
     def _save(self) -> None:
+        backup = Path(f"{self._path}.bak")
+        if self._path.exists():
+            backup_temporary = Path(f"{backup}.tmp")
+            shutil.copy2(self._path, backup_temporary)
+            backup_temporary.replace(backup)
         temporary = self._path.with_suffix(".tmp")
         temporary.write_text(json.dumps([task.as_dict() for task in self._tasks.values()], ensure_ascii=False, indent=2), "utf-8")
         temporary.replace(self._path)

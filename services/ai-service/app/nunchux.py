@@ -359,7 +359,7 @@ class NunchuxOptimizedAdapter(ModelAdapter):
                 "supported_tasks": ["text_to_image"],
                 "supported_inputs": ["text"],
                 "supported_outputs": ["image/png", "image/jpeg", "image/webp"],
-                "max_resolution": model.get("max_resolution"),
+                "max_resolution": model.get("max_resolution") or "4096x4096",
                 "max_duration": None,
                 "supports_reference_images": False,
                 "supports_negative_prompt": bool(model.get("negative")),

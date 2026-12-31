@@ -371,17 +371,45 @@ class ModelRegistry:
         self._load()
 
     def _load(self) -> None:
-        if not self.path.exists():
+        backup = Path(f"{self.path}.bak")
+        if not self.path.exists() and not backup.exists():
             return
+
+        def read_records(path: Path) -> list[RegisteredModel]:
+            raw_records = json.loads(path.read_text("utf-8"))
+            if not isinstance(raw_records, list):
+                raise ValueError("models.json must contain a list")
+            records: list[RegisteredModel] = []
+            for raw in raw_records:
+                if not isinstance(raw, dict):
+                    raise ValueError("models.json contains a non-object record")
+                records.append(RegisteredModel(**raw))
+            return records
+
         try:
-            for raw in json.loads(self.path.read_text("utf-8")):
-                record = RegisteredModel(**raw)
-                self._records[record.id] = record
-        except (OSError, ValueError, TypeError):
-            self._records = {}
+            records = read_records(self.path)
+        except (OSError, ValueError, TypeError) as primary_error:
+            if not backup.exists():
+                raise RuntimeError(
+                    "模型注册表损坏且没有可用备份；为避免静默丢失模型配置，服务拒绝启动"
+                ) from primary_error
+            try:
+                records = read_records(backup)
+            except (OSError, ValueError, TypeError) as backup_error:
+                raise RuntimeError("模型注册表及其备份均已损坏；服务拒绝启动") from backup_error
+            temporary = self.path.with_suffix(".recover.tmp")
+            shutil.copy2(backup, temporary)
+            temporary.replace(self.path)
+        for record in records:
+            self._records[record.id] = record
 
     def _save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        backup = Path(f"{self.path}.bak")
+        if self.path.exists():
+            backup_temporary = Path(f"{backup}.tmp")
+            shutil.copy2(self.path, backup_temporary)
+            backup_temporary.replace(backup)
         temporary = self.path.with_suffix(".tmp")
         temporary.write_text(json.dumps([asdict(item) for item in self._records.values()], ensure_ascii=False, indent=2), "utf-8")
         temporary.replace(self.path)
@@ -612,6 +640,16 @@ class ModelRegistry:
         return (int(match.group(1)), int(match.group(2))) if match else None
 
     @staticmethod
+    def _positive_number(value: Any) -> float | None:
+        if isinstance(value, bool):
+            return None
+        try:
+            converted = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return converted if converted > 0 else None
+
+    @staticmethod
     def _routing_reason(model: dict[str, Any], requested_tier: str, max_cost_usd: float | None) -> str:
         deployment = "本地" if model.get("deployment_type") == "local" else "云端"
         cost = ModelRegistry._estimated_cost(model)
@@ -662,12 +700,47 @@ class ModelRegistry:
             if requirements.get("seed_required") and capabilities.get("supports_seed") is not True:
                 continue
             maximum = self._resolution(capabilities.get("max_resolution"))
-            if maximum and isinstance(needed_width, (int, float)) and isinstance(needed_height, (int, float)):
-                if float(needed_width) > maximum[0] or float(needed_height) > maximum[1]:
+            if task_type in {"image", "video"} and isinstance(needed_width, (int, float)) and isinstance(needed_height, (int, float)):
+                if maximum is None or float(needed_width) > maximum[0] or float(needed_height) > maximum[1]:
                     continue
+            supported_resolutions = capabilities.get("supported_resolutions")
+            if (
+                isinstance(supported_resolutions, list)
+                and supported_resolutions
+                and isinstance(needed_width, (int, float))
+                and isinstance(needed_height, (int, float))
+            ):
+                allowed_resolutions = {
+                    self._resolution(item)
+                    for item in supported_resolutions
+                    if isinstance(item, str)
+                }
+                allowed_resolutions.discard(None)
+                if (float(needed_width), float(needed_height)) not in {
+                    (float(size[0]), float(size[1]))
+                    for size in allowed_resolutions
+                    if size is not None
+                }:
+                    continue
+            if task_type == "video":
+                needed_fps = requirements.get("fps")
+                supported_frame_rates = capabilities.get("supported_frame_rates")
+                if (
+                    isinstance(supported_frame_rates, list)
+                    and supported_frame_rates
+                    and isinstance(needed_fps, (int, float))
+                    and not isinstance(needed_fps, bool)
+                ):
+                    allowed_fps = {
+                        number
+                        for item in supported_frame_rates
+                        if (number := self._positive_number(item)) is not None
+                    }
+                    if float(needed_fps) not in allowed_fps:
+                        continue
             max_duration = capabilities.get("max_duration")
-            if task_type == "video" and isinstance(max_duration, (int, float)) and isinstance(needed_duration, (int, float)):
-                if float(needed_duration) > float(max_duration):
+            if task_type == "video" and isinstance(needed_duration, (int, float)):
+                if not isinstance(max_duration, (int, float)) or float(needed_duration) > float(max_duration):
                     continue
             local_vram_requirement = float(model.get("min_vram_gb") or 0) if model.get("deployment_type") == "local" else 0.0
             if local_vram_requirement > 0 and local_vram_requirement > await self._vram_capacity():
@@ -714,12 +787,11 @@ class ModelRegistry:
                 409,
                 error_details,
             )
-        local = [model for model in affordable if model.get("deployment_type") == "local"]
-        candidates = local or affordable
         selected = min(
-            candidates,
+            affordable,
             key=lambda item: (
                 _QUALITY_RANK[str(item.get("quality_tier") or "standard")] - _QUALITY_RANK[quality_tier],
+                0 if item.get("deployment_type") == "local" else 1,
                 self._estimated_cost(item) if self._estimated_cost(item) is not None else float("inf"),
                 float(item.get("expected_latency_seconds") or 0),
                 str(item.get("id")),
@@ -841,7 +913,11 @@ class ModelRegistry:
                 "seed_required": seed_required,
             }
             if expected_type == "video":
-                requirements.update({"duration": request.duration, "generation_mode": request.generation_mode})
+                requirements.update({
+                    "duration": request.duration,
+                    "generation_mode": request.generation_mode,
+                    "fps": request.fps,
+                })
             routed = await self.route_model(expected_type, request.quality_tier, request.max_cost_usd, requirements)
             record_id = str(routed["model"]["id"])
             return self._generation_adapter(record_id, expected_type), routed["routing"]

@@ -564,7 +564,7 @@ interface ProjectSettings {
 }
 ```
 
-返回任务 ID。`model_id` 指向注册模型时，模型必须已启用并已加载；`model_id` 为空且给出 `quality_tier` 时，服务检查任务类型、`text_to_image`、请求宽高、注册最低显存和费用上限，只选择质量不低于目标档的模型。本地合格模型优先；候选为空时失败，不会把高成本档降为草稿档或静默改用 `local-procedural-v1`。未注册、未加载、停用、凭证缺失、预算超限、服务失败或输出无效都会使任务失败。结果同时写入任务 `result_json` 与资产 `metadata_json`，包含实际 `provider`、`model_id`、`model_version`、尺寸、种子、提示词、参数和 ComfyUI `workflow_sha256`；`result_json.routing` 保存 `policy`、请求档位、选中档位、部署类型、估价、上限和选择理由。
+返回任务 ID。`model_id` 指向注册模型时，模型必须已启用并已加载；`model_id` 为空且给出 `quality_tier` 时，服务检查任务类型、`text_to_image`、请求宽高、模型声明的精确支持规格、最大时长、注册最低显存、提示词/种子控制能力和费用上限，只选择质量不低于目标档的模型。候选先按与目标档的接近度排序；同一档位优先本地，再比较估价与延迟。候选为空时失败，不会把高成本档降为草稿档、把请求交给不能执行该规格的模型或静默改用 `local-procedural-v1`。未注册、未加载、停用、凭证缺失、预算超限、服务失败或输出无效都会使任务失败。结果同时写入任务 `result_json` 与资产 `metadata_json`，包含实际 `provider`、`model_id`、`model_version`、尺寸、种子、提示词、参数和 ComfyUI `workflow_sha256`；`result_json.routing` 保存 `policy`、请求档位、选中档位、部署类型、估价、上限和选择理由。
 
 ## 5.7 视频生成接口
 
@@ -591,7 +591,7 @@ interface ProjectSettings {
 }
 ```
 
-`generation_mode` 为 `image_to_video` 时 `source_image` 必填，Rust 只选择当前主关键帧且跳过已拒绝素材；为 `text_to_video` 时可省略 `source_image`。`local-procedural-v1` 仅支持图生视频并会明确拒绝文生视频。自动路由还会校验视频工作流声明的 `supported_tasks`、最大时长和最大分辨率，因此仅声明图生视频的工作流不会被文生视频任务选中。ComfyUI 视频工作流必须由 `/models/register` 显式注册；包含 `{{source_image}}` 的工作流只能执行图生视频，不包含该占位符的工作流只能执行文生视频，能力查询与提交校验保持一致。结果必须含 MP4/WebM 容器头，并通过 FFprobe 读取实际尺寸、时长、帧率与编码；仅接受可播放编码白名单（MP4：H.264/AV1，WebM：VP8/VP9/AV1），并在 `routing` 中记录自动选模依据。
+`generation_mode` 为 `image_to_video` 时 `source_image` 必填，Rust 只选择当前主关键帧且跳过已拒绝素材；为 `text_to_video` 时可省略 `source_image`。`local-procedural-v1` 仅支持图生视频并会明确拒绝文生视频。自动路由会校验视频工作流声明的 `supported_tasks`、最大时长、最大分辨率，以及声明了列表时的精确 `supported_resolutions` 与 `supported_frame_rates`；不适配请求的模型不会进入候选，也不会先被选中再由适配器报错。ComfyUI 视频工作流必须由 `/models/register` 显式注册；包含 `{{source_image}}` 的工作流只能执行图生视频，不包含该占位符的工作流只能执行文生视频，能力查询与提交校验保持一致。结果必须含 MP4/WebM 容器头，并通过 FFprobe 读取实际尺寸、时长、帧率与编码；仅接受可播放编码白名单（MP4：H.264/AV1，WebM：VP8/VP9/AV1），并在 `routing` 中记录自动选模依据。
 
 ## 5.8 模型管理接口
 
@@ -769,7 +769,8 @@ ComfyUI 示例：
 - project_id
 - task_type
 - status
-- model_id
+
+`model_id` 过滤属于保留能力，当前任务缓存记录尚未投影模型字段，因此请求不会按模型过滤。
 
 ## 5.10 生成素材审核
 
@@ -815,55 +816,48 @@ ComfyUI 示例：
 }
 ```
 
-## 6.3 事件类型
+## 6.3 当前事件类型
 
-| 事件 | 说明 |
+当前服务只推送任务生命周期通知、连接确认和心跳。桌面业务状态由 Rust 项目数据库权威保存；仅 Python 任务缓存内的状态变化会进入事件流。
+
+| 事件 | 当前状态 |
 |---|---|
-| service.ready | 服务启动完成 |
-| service.error | 服务错误 |
-| task.created | 任务创建 |
-| task.queued | 任务进入队列 |
-| task.started | 任务开始 |
-| task.progress | 任务进度 |
-| task.completed | 任务完成 |
-| task.failed | 任务失败 |
-| task.cancelled | 任务取消 |
-| asset.created | 新资产生成 |
-| review.required | 需要用户审核 |
-| model.loaded | 模型加载完成 |
-| model.unloaded | 模型卸载 |
-| system.resource | 系统资源变化 |
+| service.ready | 已实现，连接建立后立即发送 |
+| heartbeat | 已实现，空闲 20 秒后发送，使用统一事件字段 |
+| task.queued | 已实现，任务持久化进入队列时发送 |
+| task.started | 已实现，任务开始执行时发送 |
+| task.progress | 已实现，执行进度或阶段变化时发送 |
+| task.completed / task.failed / task.cancelled | 已实现，任务进入对应终态时发送 |
+| task.created | 保留事件，当前不单独发送；首条可观察通知是 `task.queued` |
+| service.error | 保留事件，当前不发送 |
+| asset.created / review.required | 保留事件，当前由 Rust 项目数据与轮询体现，尚未发布到 WebSocket |
+| model.loaded / model.unloaded / system.resource | 保留事件，当前通过模型查询和资源查询读取，尚未发布到 WebSocket |
 
 ## 6.4 任务进度事件
 
 ```json
 {
+  "event_id": "uuid",
   "event_type": "task.progress",
+  "protocol_version": "v1",
+  "project_id": "uuid",
   "task_id": "uuid",
+  "timestamp": "2026-12-30T06:00:00Z",
+  "sequence": 12,
   "data": {
     "progress": 45,
     "stage": "generating",
     "message": "正在生成画面",
-    "current_step": 45,
-    "total_steps": 100
+    "status": "running"
   }
 }
 ```
 
-## 6.5 断线恢复
+## 6.5 断线与当前恢复方式
 
-WebSocket 断开不能导致任务丢失。
+WebSocket 只做实时通知，不承担恢复或持久化职责。当前服务不保存可重放的事件历史，重新连接只收到新的 `service.ready` 和后续新事件；`sequence` 是服务进程生命周期内递增的诊断序号，服务重启后重新计数，不能作为跨重启游标。
 
-重新连接后：
-
-1. 前端重新订阅当前项目任务。
-2. Rust 查询最新任务状态。
-3. 返回任务当前快照。
-4. 后续接收实时事件。
-
-事件 ID 和 sequence 用于检测重复和遗漏。
-
-任务状态查询结果始终是最终权威数据，事件只负责实时通知。
+桌面端目前通过 TanStack Query 轮询项目详情：存在 `queued/running` 本地任务时每 450 ms 刷新，任务日志在展开时每 700 ms 刷新。断开 WebSocket 不会造成任务丢失；重启后 Rust 从项目数据库恢复待处理任务并查询 Python 任务接口。任务状态查询结果始终是最终权威数据。
 
 # 7. 任务协议
 
