@@ -204,6 +204,7 @@ interface ProjectSettings {
 | storyboard_update | 修改分镜 |
 | shot_get | 获取镜头 |
 | shot_update | 修改镜头 |
+| shot_regenerate | 提交单镜头重生成任务；保持镜头 ID、顺序和时间槽，锁定镜头拒绝 |
 | shot_reorder | 重排镜头并把内容移动到目标时间槽 |
 | shot_duplicate | 复制镜头并拆分原镜头时长 |
 | shot_delete | 删除未锁定镜头并扩展相邻镜头保持覆盖 |
@@ -510,7 +511,20 @@ interface ProjectSettings {
 
 ### POST /shots/{shot_id}/regenerate
 
-重新生成指定镜头描述或分镜内容。
+提交单镜头重生成任务。请求携带当前故事、Visual Bible、音乐分析、镜头快照以及可选的 `instruction`（最多 500 字符）。Python 只重写当前镜头的景别、角度、运镜、动作、构图、情绪、视觉描述、正反向提示词与生成策略；返回结果的 `id`、`storyboard_id`、`shot_code`、`order_index`、`start_time`、`end_time` 必须与原镜头一致。Rust 在事务落库前再次检查镜头锁与角色、场景、故事事件、音乐段落引用，并追加镜头版本快照。
+
+```json
+{
+  "project_id": "uuid",
+  "story": {},
+  "visual_bible": {},
+  "analysis": {},
+  "shot": {},
+  "instruction": "低机位并加强雨水反射的暖光"
+}
+```
+
+返回 `{ "task_id": "uuid", "status": "queued" }`；任务完成后，镜头仍位于原时间槽，状态回到 `draft`，原内容保存在 `project_versions`。
 
 ## 5.6 图片生成接口
 

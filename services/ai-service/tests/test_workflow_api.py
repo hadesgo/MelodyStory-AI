@@ -95,6 +95,9 @@ def test_complete_music_to_render_workflow(tmp_path, audio_fixture, lrc_fixture)
         assert len(bible["character_bibles"]) == len(story["characters"])
         assert [entry["role"] for entry in bible["character_bibles"]] == [character["role"] for character in story["characters"]]
         assert len(bible["color_palette"]) == 4 and len(bible["location_bibles"]) >= 2
+        assert all(entry["age_appearance"] and entry["hairstyle"] and entry["emotional_expression"] and entry["negative_prompt"] for entry in bible["character_bibles"])
+        assert all(entry["negative_prompt"] for entry in bible["location_bibles"])
+        assert all(entry["prompt"] and entry["negative_prompt"] for entry in bible["prop_bibles"])
 
         board_payload = {"story": story, "visual_bible": bible, "analysis": analysis, "target_shot_count": 8, "shot_density": "balanced", "music_driven": True}
         board_task = wait_for_task(client, client.post("/api/v1/projects/project-1/storyboards/generate", headers=HEADERS, json=board_payload).json()["data"]["task_id"])
@@ -105,6 +108,24 @@ def test_complete_music_to_render_workflow(tmp_path, audio_fixture, lrc_fixture)
         assert shots[0]["start_time"] == 0 and shots[-1]["end_time"] == pytest.approx(analysis["duration"], abs=0.02)
         assert all(left["end_time"] <= right["start_time"] + 0.001 for left, right in zip(shots, shots[1:]))
         assert all(shot["image_prompt"] and shot["video_prompt"] and shot["story_event_id"] for shot in shots)
+        assert all(shot["composition"] and shot["locations"] for shot in shots)
+
+        original_shot = shots[0]
+        regeneration_request = {"project_id": "project-1", "story": story, "visual_bible": bible, "analysis": analysis, "shot": original_shot, "instruction": "让雨水反射更多暖光"}
+        regeneration = wait_for_task(client, client.post(f"/api/v1/shots/{original_shot['id']}/regenerate", headers=HEADERS, json=regeneration_request).json()["data"]["task_id"])
+        assert regeneration["status"] == "completed", regeneration.get("error")
+        regenerated_shot = regeneration["result"]
+        assert regenerated_shot["id"] == original_shot["id"]
+        assert regenerated_shot["storyboard_id"] == original_shot["storyboard_id"]
+        assert regenerated_shot["start_time"] == original_shot["start_time"] and regenerated_shot["end_time"] == original_shot["end_time"]
+        assert regenerated_shot["composition"] and "让雨水反射更多暖光" in regenerated_shot["action"]
+        assert regenerated_shot["image_prompt"] != original_shot["image_prompt"]
+        assert regenerated_shot["status"] == "draft" and regenerated_shot["is_locked"] is False
+
+        locked_shot = original_shot | {"is_locked": True}
+        locked_response = client.post(f"/api/v1/shots/{original_shot['id']}/regenerate", headers=HEADERS, json=regeneration_request | {"shot": locked_shot})
+        assert locked_response.status_code == 409
+        assert locked_response.json()["error"]["code"] == "TASK_CONFLICT"
 
         image_results = []
         for shot in shots[:2]:

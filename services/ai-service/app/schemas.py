@@ -267,6 +267,51 @@ class ArtStyle(StrictModel):
     description: str = ""
 
 
+class ColorSwatch(StrictModel):
+    hex: str = Field(pattern=r"^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$")
+    name: str = Field(min_length=1, max_length=40)
+
+
+class CharacterBible(StrictModel):
+    """Structured visual anchors for one story character."""
+
+    id: str = Field(min_length=1)
+    name: str = Field(min_length=1, max_length=80)
+    role: str = ""
+    description: str = ""
+    appearance: list[str] = Field(default_factory=list)
+    personality: list[str] = Field(default_factory=list)
+    costume: list[str] = Field(default_factory=list)
+    age_appearance: str = ""
+    hairstyle: list[str] = Field(default_factory=list)
+    body_features: list[str] = Field(default_factory=list)
+    emotional_expression: str = ""
+    locked_traits: list[str] = Field(default_factory=lambda: ["face", "hairstyle", "costume_color"])
+    prompt: str = ""
+    negative_prompt: str = ""
+    reference_asset_id: str | None = None
+
+
+class LocationBible(StrictModel):
+    id: str = Field(min_length=1)
+    name: str = Field(min_length=1, max_length=80)
+    description: str = ""
+    motifs: list[str] = Field(default_factory=list)
+    lighting: str = ""
+    base_prompt: str = ""
+    negative_prompt: str = ""
+    reference_asset_id: str | None = None
+
+
+class PropBible(StrictModel):
+    id: str = Field(min_length=1)
+    name: str = Field(min_length=1, max_length=80)
+    description: str = ""
+    continuity: list[str] = Field(default_factory=list)
+    prompt: str = ""
+    negative_prompt: str = ""
+
+
 class VisualGenerateRequest(StrictModel):
     story_id: str | None = None
     story: Story | None = None
@@ -285,13 +330,13 @@ class VisualBible(StrictModel):
     story_id: str
     version: int = 1
     art_style: ArtStyle
-    color_palette: list[dict[str, str]]
+    color_palette: list[ColorSwatch]
     lighting_rules: list[str]
     camera_rules: list[str]
     texture_rules: list[str]
-    character_bibles: list[dict[str, Any]]
-    location_bibles: list[dict[str, Any]]
-    prop_bibles: list[dict[str, Any]]
+    character_bibles: list[CharacterBible]
+    location_bibles: list[LocationBible]
+    prop_bibles: list[PropBible]
     global_prompt: str
     negative_prompt: str
     consistency_level: str = "high"
@@ -301,13 +346,13 @@ class VisualBible(StrictModel):
 
 class VisualPatch(StrictModel):
     art_style: ArtStyle | None = None
-    color_palette: list[dict[str, str]] | None = None
+    color_palette: list[ColorSwatch] | None = None
     lighting_rules: list[str] | None = None
     camera_rules: list[str] | None = None
     texture_rules: list[str] | None = None
-    character_bibles: list[dict[str, Any]] | None = None
-    location_bibles: list[dict[str, Any]] | None = None
-    prop_bibles: list[dict[str, Any]] | None = None
+    character_bibles: list[CharacterBible] | None = None
+    location_bibles: list[LocationBible] | None = None
+    prop_bibles: list[PropBible] | None = None
     global_prompt: str | None = None
     status: str | None = None
     is_locked: bool | None = None
@@ -349,6 +394,7 @@ class Shot(StrictModel):
     locations: list[str] = Field(default_factory=list)
     action: str
     emotion: str
+    composition: str = ""
     visual_description: str
     image_prompt: str
     video_prompt: str
@@ -357,6 +403,15 @@ class Shot(StrictModel):
     order_index: int
     status: str = "draft"
     is_locked: bool = False
+
+
+class ShotRegenerateRequest(StrictModel):
+    project_id: str
+    story: Story
+    visual_bible: VisualBible
+    analysis: MusicAnalysis
+    shot: Shot
+    instruction: str = Field(default="", max_length=500)
 
 
 class Storyboard(StrictModel):

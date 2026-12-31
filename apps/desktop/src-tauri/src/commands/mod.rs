@@ -323,6 +323,21 @@ pub fn storyboard_approve(
 }
 
 #[tauri::command(rename_all = "snake_case")]
+pub fn shot_regenerate(
+    state: State<'_, AppState>,
+    project_id: String,
+    shot_id: String,
+    instruction: Option<String>,
+) -> ApiResponse<Value> {
+    envelope(workflow::start_shot_regeneration(
+        &state,
+        &project_id,
+        &shot_id,
+        instruction.as_deref().unwrap_or(""),
+    ))
+}
+
+#[tauri::command(rename_all = "snake_case")]
 pub fn shot_update(
     state: State<'_, AppState>,
     project_id: String,

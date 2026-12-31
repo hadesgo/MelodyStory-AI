@@ -342,13 +342,17 @@
 .locked-traits { display: flex; align-items: center; gap: 4px; margin-top: 9px; padding-top: 8px; border-top: 1px dashed var(--line); }
 .locked-traits small { color: var(--faint); margin-right: 3px; font-size: 7.5px; }
 .locked-traits span { padding: 2px 5px; border: 1px solid var(--line); border-radius: 4px; color: var(--muted); font-size: 7px; }
-.reference-control { display: flex; align-items: center; justify-content: space-between; gap: 7px; margin-top: 9px; padding-top: 8px; border-top: 1px dashed var(--line); }
+.reference-control { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 7px; margin-top: 9px; padding-top: 8px; border-top: 1px dashed var(--line); }
 .reference-control > span { display: inline-flex; align-items: center; gap: 4px; color: var(--faint); font-size: 7.5px; }
 .reference-control > span.ready { color: var(--teal); }
 .reference-control button { display: inline-flex; align-items: center; gap: 4px; padding: 4px 7px; border: 1px solid var(--line-strong); border-radius: 5px; background: var(--surface-2); color: var(--text-soft); font-size: 7.5px; }
 .reference-control button:hover:not(:disabled) { border-color: var(--accent-line); color: var(--accent); background: var(--accent-soft); }
 .reference-control button:disabled { opacity: .45; cursor: not-allowed; }
 .reference-control.compact { justify-content: flex-end; padding-top: 0; border-top: 0; margin-top: 7px; }
+.inspector-hint { margin: 7px 0 0; color: var(--muted); font-size: 8px; line-height: 1.55; }
+.visual-impact-dialog { width: min(720px, calc(100vw - 48px)); max-height: min(760px, calc(100vh - 48px)); overflow: auto; }
+.visual-impact-dialog .impact-summary { grid-template-columns: 1fr; }
+.visual-impact-dialog .impact-summary dl { grid-template-columns: repeat(3, 1fr); }
 .location-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 11px; }
 .location-card { display: grid; grid-template-columns: .82fr 1.18fr; overflow: hidden; min-height: 145px; }
 .location-visual { position: relative; }

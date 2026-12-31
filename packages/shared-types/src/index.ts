@@ -74,9 +74,45 @@ export const storyEventSchema = z.object({ id: z.string(), title: z.string(), de
 export const musicMappingSchema = z.object({ section_id: z.string(), story_event_id: z.string(), intensity: z.number(), visual_idea: z.string() });
 export const storySchema = z.object({ id: z.string(), analysis_id: z.string(), version: z.number(), title: z.string(), theme: z.string(), logline: z.string(), synopsis: z.string(), narrative_mode: z.string(), narrative_style: z.string(), characters: z.array(characterSchema), events: z.array(storyEventSchema), conflicts: z.array(z.string()), turning_points: z.array(z.string()), climax: z.record(z.string(), z.unknown()), ending: z.record(z.string(), z.unknown()), music_mapping: z.array(musicMappingSchema), generation_meta: z.record(z.string(), z.unknown()).default({}), status: z.string(), is_locked: z.boolean() });
 
-export const visualBibleSchema = z.object({ id: z.string(), story_id: z.string(), version: z.number(), art_style: z.object({ primary: z.string(), secondary: z.string(), description: z.string() }), color_palette: z.array(z.object({ hex: z.string(), name: z.string() })), lighting_rules: z.array(z.string()), camera_rules: z.array(z.string()), texture_rules: z.array(z.string()), character_bibles: z.array(z.record(z.string(), z.unknown())), location_bibles: z.array(z.record(z.string(), z.unknown())), prop_bibles: z.array(z.record(z.string(), z.unknown())), global_prompt: z.string(), negative_prompt: z.string().default(""), consistency_level: z.string(), status: z.string(), is_locked: z.boolean() });
+export const colorSwatchSchema = z.object({ hex: z.string(), name: z.string() });
+export const characterBibleSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  role: z.string().default(""),
+  description: z.string().default(""),
+  appearance: z.array(z.string()).default([]),
+  personality: z.array(z.string()).default([]),
+  costume: z.array(z.string()).default([]),
+  age_appearance: z.string().default(""),
+  hairstyle: z.array(z.string()).default([]),
+  body_features: z.array(z.string()).default([]),
+  emotional_expression: z.string().default(""),
+  locked_traits: z.array(z.string()).default([]),
+  prompt: z.string().default(""),
+  negative_prompt: z.string().default(""),
+  reference_asset_id: z.string().nullable().optional(),
+}).passthrough();
+export const locationBibleSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  description: z.string().default(""),
+  motifs: z.array(z.string()).default([]),
+  lighting: z.string().default(""),
+  base_prompt: z.string().default(""),
+  negative_prompt: z.string().default(""),
+  reference_asset_id: z.string().nullable().optional(),
+}).passthrough();
+export const propBibleSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  description: z.string().default(""),
+  continuity: z.array(z.string()).default([]),
+  prompt: z.string().default(""),
+  negative_prompt: z.string().default(""),
+}).passthrough();
+export const visualBibleSchema = z.object({ id: z.string(), story_id: z.string(), version: z.number(), art_style: z.object({ primary: z.string(), secondary: z.string(), description: z.string() }), color_palette: z.array(colorSwatchSchema), lighting_rules: z.array(z.string()), camera_rules: z.array(z.string()), texture_rules: z.array(z.string()), character_bibles: z.array(characterBibleSchema), location_bibles: z.array(locationBibleSchema), prop_bibles: z.array(propBibleSchema), global_prompt: z.string(), negative_prompt: z.string().default(""), consistency_level: z.string(), status: z.string(), is_locked: z.boolean() });
 
-export const shotSchema = z.object({ id: z.string(), storyboard_id: z.string(), shot_code: z.string(), title: z.string(), description: z.string(), story_event_id: z.string(), music_section_id: z.string().nullable().optional(), start_time: z.number(), end_time: z.number(), shot_type: z.string(), shot_size: z.string(), camera_angle: z.string(), camera_motion: z.string(), characters: z.array(z.string()), locations: z.array(z.string()), action: z.string(), emotion: z.string(), visual_description: z.string(), image_prompt: z.string(), video_prompt: z.string(), generation_strategy: z.string(), continuity_constraints: z.array(z.string()).default([]), order_index: z.number(), status: z.string(), is_locked: z.boolean() });
+export const shotSchema = z.object({ id: z.string(), storyboard_id: z.string(), shot_code: z.string(), title: z.string(), description: z.string(), story_event_id: z.string(), music_section_id: z.string().nullable().optional(), start_time: z.number(), end_time: z.number(), shot_type: z.string(), shot_size: z.string(), camera_angle: z.string(), camera_motion: z.string(), characters: z.array(z.string()), locations: z.array(z.string()), action: z.string(), emotion: z.string(), composition: z.string().default(""), visual_description: z.string(), image_prompt: z.string(), video_prompt: z.string(), generation_strategy: z.string(), continuity_constraints: z.array(z.string()).default([]), order_index: z.number(), status: z.string(), is_locked: z.boolean() });
 export const storyboardSchema = z.object({ id: z.string(), story_id: z.string(), visual_bible_id: z.string(), version: z.number(), title: z.string(), shots: z.array(shotSchema), status: z.string(), is_locked: z.boolean(), settings: z.record(z.string(), z.unknown()).default({}) });
 
 export const assetSchema = z.object({ id: z.string(), asset_type: z.string(), relative_path: z.string(), mime_type: z.string(), file_size: z.number(), checksum: z.string().optional(), width: z.number().nullable().optional(), height: z.number().nullable().optional(), duration: z.number().nullable().optional(), metadata: z.record(z.string(), z.unknown()).optional(), created_at: z.string().optional() }).passthrough();
@@ -138,6 +174,9 @@ export type MusicAnalysis = z.infer<typeof analysisSchema>;
 export type LyricUnderstanding = z.infer<typeof lyricUnderstandingSchema>;
 export type Story = z.infer<typeof storySchema>;
 export type VisualBible = z.infer<typeof visualBibleSchema>;
+export type CharacterBible = z.infer<typeof characterBibleSchema>;
+export type LocationBible = z.infer<typeof locationBibleSchema>;
+export type PropBible = z.infer<typeof propBibleSchema>;
 export type Shot = z.infer<typeof shotSchema>;
 export type Storyboard = z.infer<typeof storyboardSchema>;
 export type Asset = z.infer<typeof assetSchema>;

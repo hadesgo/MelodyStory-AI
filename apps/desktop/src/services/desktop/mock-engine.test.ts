@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { analysisSchema, projectVersionSchema, referenceAssetImportSchema, taskLogSchema, versionRestoreResultSchema, type ProjectDetail, type ProjectVersion } from "@melodystory/shared-types";
+import { analysisSchema, projectVersionSchema, referenceAssetImportSchema, shotSchema, taskLogSchema, versionRestoreResultSchema, type ProjectDetail, type ProjectVersion } from "@melodystory/shared-types";
 
 import { computeMockImpactReport, mockInvoke } from "./mock-engine";
 
@@ -125,6 +125,27 @@ describe("browser dependency impact preview", () => {
     const locked = await mockInvoke<unknown>("shot_duplicate", { project_id: "project-echo-station", shot_id: "shot-011" });
     expect(locked.success).toBe(false);
     expect(locked.error?.code).toBe("TASK_CONFLICT");
+  });
+
+  it("regenerates one unlocked shot in place while preserving its slot and history", async () => {
+    const opened = await mockInvoke<ProjectDetail>("project_open", { project_id: "project-echo-station" });
+    const parsedShots = opened.data!.shots.map((shot) => shotSchema.parse(shot));
+    expect(parsedShots.every((shot) => shot.composition.length > 0)).toBe(true);
+    const original = opened.data!.shots.find((shot) => !shot.is_locked && shot.id === "shot-001") ?? opened.data!.shots.find((shot) => !shot.is_locked)!;
+    const queued = await mockInvoke<{ task_id: string }>("shot_regenerate", { project_id: "project-echo-station", shot_id: original.id, instruction: "低机位并加强雨水反射" });
+    expect(queued.success).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    const reopened = await mockInvoke<ProjectDetail>("project_open", { project_id: "project-echo-station" });
+    const regenerated = reopened.data!.shots.find((shot) => shot.id === original.id)!;
+    expect(regenerated).toMatchObject({ id: original.id, storyboard_id: original.storyboard_id, start_time: original.start_time, end_time: original.end_time, status: "draft", is_locked: false });
+    expect(regenerated.composition).not.toBe(original.composition);
+    expect(regenerated.action).toContain("低机位并加强雨水反射");
+    const versions = await mockInvoke<ProjectVersion[]>("version_list", { project_id: "project-echo-station", entity_type: "shot" });
+    expect(versions.data?.some((version) => version.entity_id === original.id && version.change_summary === "单镜头重生成前保存镜头")).toBe(true);
+    const locked = reopened.data!.shots.find((shot) => shot.is_locked)!;
+    const rejected = await mockInvoke<unknown>("shot_regenerate", { project_id: "project-echo-station", shot_id: locked.id });
+    expect(rejected.success).toBe(false);
+    expect(rejected.error?.code).toBe("TASK_CONFLICT");
   });
 
   it("passes story mode, style and ending through and rejects unsupported multi-candidate generation", async () => {

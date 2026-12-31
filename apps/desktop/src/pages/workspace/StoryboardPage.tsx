@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useOutletContext } from "react-router-dom";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { ArrowDownUp, ArrowLeft, ArrowRight, Camera, Check, ChevronLeft, ChevronRight, CircleDot, Clock3, Copy, Eye, Grid3X3, Lightbulb, List, Lock, LockOpen, Move, RefreshCw, Rows3, Scan, SlidersHorizontal, Sparkles, Trash2, WandSparkles, X } from "lucide-react";
+import { ArrowDownUp, ArrowLeft, ArrowRight, Camera, Check, ChevronLeft, ChevronRight, CircleDot, Clock3, Copy, Eye, Grid3X3, Lightbulb, List, Lock, LockOpen, RefreshCw, Rows3, Scan, SlidersHorizontal, Sparkles, Trash2, WandSparkles, X } from "lucide-react";
 
 import { EmptyState, formatTime, LockBadge, StatusPill } from "../../components/primitives";
 import { MediaSurface } from "../../components/media-surface";
@@ -38,18 +38,90 @@ export function StoryboardPage() {
 }
 
 function ShotInspector({ shot, selectedIndex, shots, projectId, events, detail, onSelect, onRefresh, pending, onMove, onDuplicate, onDelete }: { shot: Shot; selectedIndex: number; shots: Shot[]; projectId: string; events: NonNullable<ProjectOutletContext["detail"]["story"]>["events"]; detail: ProjectOutletContext["detail"]; onSelect: (id: string) => void; onRefresh: () => Promise<unknown>; pending: boolean; onMove: (id: string, targetIndex: number) => void; onDuplicate: (id: string) => void; onDelete: (id: string) => void }) {
-  const [title, setTitle] = useState(shot.title); const [action, setAction] = useState(shot.action); const [prompt, setPrompt] = useState(shot.image_prompt); const [saving, setSaving] = useState(false); const [error, setError] = useState<string | null>(null); const dirty = title !== shot.title || action !== shot.action || prompt !== shot.image_prompt;
-  async function save() { setSaving(true); setError(null); try { await api.shots.update(projectId, shot.id, { title, action, image_prompt: prompt }, "在分镜工作台手动修改镜头"); await onRefresh(); } catch (reason) { setError(reason instanceof Error ? reason.message : "保存失败"); } finally { setSaving(false); } }
-  async function toggleLock() { try { await api.shots.update(projectId, shot.id, { is_locked: !shot.is_locked }, shot.is_locked ? "解锁镜头" : "确认并锁定镜头"); await onRefresh(); } catch (reason) { setError(reason instanceof Error ? reason.message : "操作失败"); } }
-  const asset = detail.assets.find((item) => item.metadata?.shot_id === shot.id && item.asset_type === "image"); const event = events.find((item) => item.id === shot.story_event_id);
+  const [title, setTitle] = useState(shot.title);
+  const [action, setAction] = useState(shot.action);
+  const [emotion, setEmotion] = useState(shot.emotion);
+  const [shotSize, setShotSize] = useState(shot.shot_size);
+  const [cameraAngle, setCameraAngle] = useState(shot.camera_angle);
+  const [cameraMotion, setCameraMotion] = useState(shot.camera_motion);
+  const [strategy, setStrategy] = useState(shot.generation_strategy);
+  const [composition, setComposition] = useState(shot.composition);
+  const [visualDescription, setVisualDescription] = useState(shot.visual_description);
+  const [imagePrompt, setImagePrompt] = useState(shot.image_prompt);
+  const [videoPrompt, setVideoPrompt] = useState(shot.video_prompt);
+  const [constraints, setConstraints] = useState(shot.continuity_constraints.join("\n"));
+  const [instruction, setInstruction] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [regenerating, setRegenerating] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setTitle(shot.title); setAction(shot.action); setEmotion(shot.emotion); setShotSize(shot.shot_size); setCameraAngle(shot.camera_angle);
+    setCameraMotion(shot.camera_motion); setStrategy(shot.generation_strategy); setComposition(shot.composition); setVisualDescription(shot.visual_description);
+    setImagePrompt(shot.image_prompt); setVideoPrompt(shot.video_prompt); setConstraints(shot.continuity_constraints.join("\n"));
+  }, [shot.id, shot.title, shot.action, shot.emotion, shot.shot_size, shot.camera_angle, shot.camera_motion, shot.generation_strategy, shot.composition, shot.visual_description, shot.image_prompt, shot.video_prompt, shot.continuity_constraints]);
+
+  const dirty = title !== shot.title || action !== shot.action || emotion !== shot.emotion || shotSize !== shot.shot_size || cameraAngle !== shot.camera_angle || cameraMotion !== shot.camera_motion || strategy !== shot.generation_strategy || composition !== shot.composition || visualDescription !== shot.visual_description || imagePrompt !== shot.image_prompt || videoPrompt !== shot.video_prompt || constraints !== shot.continuity_constraints.join("\n");
+
+  async function save() {
+    setSaving(true); setError(null); setNotice(null);
+    try {
+      await api.shots.update(projectId, shot.id, {
+        title, action, emotion, shot_size: shotSize, camera_angle: cameraAngle, camera_motion: cameraMotion, generation_strategy: strategy,
+        composition, visual_description: visualDescription, image_prompt: imagePrompt, video_prompt: videoPrompt,
+        continuity_constraints: constraints.split("\n").map((item) => item.trim()).filter(Boolean),
+      }, "在分镜工作台手动修改镜头");
+      await onRefresh();
+      setNotice("镜头内容已保存为新版本");
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "保存失败"); } finally { setSaving(false); }
+  }
+
+  async function regenerate() {
+    setRegenerating(true); setError(null); setNotice(null);
+    try {
+      await api.shots.regenerate(projectId, shot.id, instruction);
+      setInstruction("");
+      await onRefresh();
+      setNotice("单镜头重生成已进入队列，完成后会保留原时间槽并追加历史快照");
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "重生成失败"); } finally { setRegenerating(false); }
+  }
+
+  async function toggleLock() {
+    setError(null);
+    try { await api.shots.update(projectId, shot.id, { is_locked: !shot.is_locked }, shot.is_locked ? "解锁镜头" : "确认并锁定镜头"); await onRefresh(); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : "操作失败"); }
+  }
+
+  const asset = detail.assets.find((item) => item.metadata?.shot_id === shot.id && item.asset_type === "image");
+  const event = events.find((item) => item.id === shot.story_event_id);
+  const characterNames = shot.characters.map((id) => String(detail.visual_bible?.character_bibles.find((item) => item.id === id)?.name ?? detail.story?.characters.find((item) => item.id === id)?.name ?? id.slice(0, 8)));
+  const locationNames = shot.locations.map((id) => String(detail.visual_bible?.location_bibles.find((item) => item.id === id)?.name ?? id.slice(0, 8)));
+
   return <Inspector title={`${shot.shot_code} · ${shot.title}`} subtitle={`SHOT INSPECTOR · ${String(selectedIndex + 1).padStart(2, "0")} / ${String(shots.length).padStart(2, "0")}`}>
     <div className="inspector-nav"><button onClick={() => onSelect(shots[Math.max(0, selectedIndex - 1)]!.id)} disabled={selectedIndex === 0}><ChevronLeft size={15} />上一个</button><button onClick={() => onSelect(shots[Math.min(shots.length - 1, selectedIndex + 1)]!.id)} disabled={selectedIndex === shots.length - 1}>下一个<ChevronRight size={15} /></button></div>
     <div className="inspector-shot-preview"><MediaSurface projectId={projectId} asset={asset} index={selectedIndex} shot={shot} compact /><div><LockBadge locked={shot.is_locked} /><span>{formatTime(shot.start_time, true)} — {formatTime(shot.end_time, true)}</span></div></div>
     {error && <div className="form-error">{error}</div>}
-    <div className="inspector-section"><label className="field compact"><span>镜头标题</span><input value={title} onChange={(event) => setTitle(event.target.value)} disabled={shot.is_locked} /></label><label className="field compact"><span>人物动作</span><textarea rows={2} value={action} onChange={(event) => setAction(event.target.value)} disabled={shot.is_locked} /></label><label className="field compact"><span>关键帧提示词</span><textarea rows={4} value={prompt} onChange={(event) => setPrompt(event.target.value)} disabled={shot.is_locked} /></label>{dirty && <button className="btn btn-primary btn-small" onClick={save} disabled={saving || shot.is_locked}>{saving ? "保存中…" : "保存修改"}</button>}</div>
-    <div className="inspector-section"><h3 className="inspector-label">镜头属性</h3><div className="shot-property-grid"><div><Camera size={14} /><span>景别</span><strong>{sizeLabels[shot.shot_size] ?? shot.shot_size}</strong></div><div><Move size={14} /><span>运镜</span><strong>{motionLabels[shot.camera_motion] ?? shot.camera_motion}</strong></div><div><Eye size={14} /><span>角度</span><strong>{shot.camera_angle}</strong></div><div><WandSparkles size={14} /><span>策略</span><strong>{shot.generation_strategy === "image_to_video" ? "图生视频" : shot.generation_strategy === "keyframe_only" ? "仅关键帧" : "静帧运镜"}</strong></div></div></div>
-    <div className="inspector-section"><h3 className="inspector-label">叙事依据</h3><div className="source-card"><span><CircleDot size={13} />{event?.title ?? "故事事件"}</span><p>{event?.description.slice(0, 76)}…</p></div><div className="source-chips"><span><i className="amber" />{event?.emotion}</span><span><i className="teal" />{shot.characters.length} 个角色引用</span><span><i className="blue" />{shot.locations.length} 个场景引用</span></div></div>
-    <div className="inspector-section"><h3 className="inspector-label"><Scan size={14} />连续性约束</h3><ul className="rule-list">{shot.continuity_constraints.map((rule) => <li key={rule}><Check size={12} /><span>{rule}</span></li>)}</ul></div>
+    {notice && <div className="inline-message">{notice}</div>}
+    <div className="inspector-section">
+      <label className="field compact"><span>镜头标题</span><input value={title} onChange={(event) => setTitle(event.target.value)} disabled={shot.is_locked} /></label>
+      <div className="content-edit-grid">
+        <label className="field compact"><span>景别</span><select value={shotSize} onChange={(event) => setShotSize(event.target.value)} disabled={shot.is_locked}>{Object.entries(sizeLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
+        <label className="field compact"><span>摄影角度</span><select value={cameraAngle} onChange={(event) => setCameraAngle(event.target.value)} disabled={shot.is_locked}>{["eye_level", "low_angle", "high_angle", "over_shoulder", "dutch_angle"].map((value) => <option key={value} value={value}>{value}</option>)}</select></label>
+        <label className="field compact"><span>摄影机运动</span><select value={cameraMotion} onChange={(event) => setCameraMotion(event.target.value)} disabled={shot.is_locked}>{Object.entries(motionLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
+        <label className="field compact"><span>生成策略</span><select value={strategy} onChange={(event) => setStrategy(event.target.value)} disabled={shot.is_locked}><option value="image_to_video">图生视频</option><option value="still_with_motion">静帧运镜</option><option value="keyframe_only">仅关键帧</option></select></label>
+      </div>
+      <label className="field compact"><span>人物动作</span><textarea rows={2} value={action} onChange={(event) => setAction(event.target.value)} disabled={shot.is_locked} /></label>
+      <label className="field compact"><span>情绪</span><input value={emotion} onChange={(event) => setEmotion(event.target.value)} disabled={shot.is_locked} /></label>
+      <label className="field compact"><span>构图</span><textarea rows={2} value={composition} onChange={(event) => setComposition(event.target.value)} disabled={shot.is_locked} /></label>
+      <label className="field compact"><span>视觉描述</span><textarea rows={2} value={visualDescription} onChange={(event) => setVisualDescription(event.target.value)} disabled={shot.is_locked} /></label>
+      <label className="field compact"><span>关键帧提示词</span><textarea rows={3} value={imagePrompt} onChange={(event) => setImagePrompt(event.target.value)} disabled={shot.is_locked} /></label>
+      <label className="field compact"><span>视频提示词</span><textarea rows={3} value={videoPrompt} onChange={(event) => setVideoPrompt(event.target.value)} disabled={shot.is_locked} /></label>
+      <label className="field compact"><span>连续性约束（每行一条）</span><textarea rows={3} value={constraints} onChange={(event) => setConstraints(event.target.value)} disabled={shot.is_locked} /></label>
+      {dirty && <button className="btn btn-primary btn-small" onClick={save} disabled={saving || shot.is_locked}>{saving ? "保存中…" : "保存镜头修改"}</button>}
+    </div>
+    <div className="inspector-section"><h3 className="inspector-label">叙事依据</h3><div className="source-card"><span><CircleDot size={13} />{event?.title ?? "故事事件"}</span><p>{event?.description.slice(0, 76)}…</p></div><div className="source-chips"><span><i className="amber" />{event?.emotion}</span><span><i className="teal" />{characterNames.length ? characterNames.join("、") : "无角色"}</span><span><i className="blue" />{locationNames.length ? locationNames.join("、") : "无场景"}</span></div></div>
+    <div className="inspector-section"><h3 className="inspector-label"><Scan size={14} />单镜头重生成</h3><label className="field compact"><span>补充导演要求（可选）</span><textarea rows={2} maxLength={500} value={instruction} onChange={(event) => setInstruction(event.target.value)} disabled={shot.is_locked || regenerating} placeholder="例如：改为低机位，加强雨水反射的暖光" /></label><button className="btn btn-secondary btn-block" onClick={regenerate} disabled={shot.is_locked || regenerating}><WandSparkles size={14} />{regenerating ? "正在提交…" : shot.is_locked ? "解锁后可重生成" : "按当前设定重生成这个镜头"}</button><p className="inspector-hint">只替换当前镜头的动作、构图与提示词；镜头 ID、顺序和时间槽保持不变，旧内容会进入版本历史。</p></div>
     <div className="inspector-section shot-arrange-section"><h3 className="inspector-label">镜头编排</h3><div className="shot-arrange-grid"><button type="button" onClick={() => onMove(shot.id, selectedIndex - 1)} disabled={pending || selectedIndex === 0} title="与上一个镜头的顺序和时间槽交换"><ArrowLeft size={13} />前移</button><button type="button" onClick={() => onMove(shot.id, selectedIndex + 1)} disabled={pending || selectedIndex === shots.length - 1} title="与下一个镜头的顺序和时间槽交换">后移<ArrowRight size={13} /></button><button type="button" onClick={() => onDuplicate(shot.id)} disabled={pending || shot.is_locked} title="复制为新镜头，并把原镜头时长对半拆分"><Copy size={13} />复制镜头</button><button type="button" className="danger" onClick={() => onDelete(shot.id)} disabled={pending || shot.is_locked} title="删除后由相邻未锁定镜头保持时间连续"><Trash2 size={13} />删除镜头</button></div>{shot.is_locked && <p>锁定镜头需先解锁才能移动、复制或删除。</p>}</div>
     <div className="inspector-actions"><button className={shot.is_locked ? "btn btn-secondary" : "btn btn-primary"} onClick={toggleLock}>{shot.is_locked ? <><LockOpen size={14} />解锁镜头</> : <><Lock size={14} />确认并锁定</>}</button></div>
     <div className="inspector-tip"><Lightbulb size={15} /><p>修改已锁定镜头前需要先解锁。下游关键帧和视频不会被自动替换，只会在重新生成时更新。</p></div>

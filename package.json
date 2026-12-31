@@ -1,6 +1,6 @@
 {
   "name": "melodystory-ai",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "AI-driven music story and MV creation workstation",
   "packageManager": "npm@11.21.3",

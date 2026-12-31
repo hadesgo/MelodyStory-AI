@@ -22,6 +22,7 @@ from .creative import (
     generate_story_with_model,
     generate_storyboard,
     generate_visual_bible,
+    regenerate_shot,
     rewrite_story_locally,
     rewrite_story_with_model,
 )
@@ -40,6 +41,7 @@ from .schemas import (
     ModelUpdateRequest,
     ProbeAudioRequest,
     RenderRequest,
+    ShotRegenerateRequest,
     Story,
     StoryGenerateRequest,
     StoryPatch,
@@ -348,6 +350,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return board.model_dump(mode="json")
 
         task = await tasks.submit(project_id, "storyboard_generation", work)
+        return ok({"task_id": task.id, "status": task.status}, request)
+
+    @app.post("/api/v1/shots/{shot_id}/regenerate", dependencies=[Depends(authorize)])
+    async def start_shot_regeneration(shot_id: str, payload: ShotRegenerateRequest, request: Request):
+        if payload.shot.id != shot_id or not payload.project_id.strip():
+            raise ServiceError("INVALID_REQUEST", "镜头请求 ID 不一致", 400)
+        if payload.shot.is_locked:
+            raise ServiceError("TASK_CONFLICT", "镜头已锁定；请先由桌面端解锁", 409)
+        tasks = get_tasks(request)
+
+        async def work(progress):
+            await progress(18, "reviewing", "读取当前镜头、故事事件与视觉规范")
+            shot = regenerate_shot(payload)
+            await progress(84, "prompting", "重写构图、动作与连续性提示词")
+            stored = stores.storyboards.get(payload.shot.storyboard_id)
+            if isinstance(stored, Storyboard):
+                updated_shots = [shot if item.id == shot.id else item for item in stored.shots]
+                stores.storyboards[stored.id] = stored.model_copy(update={"shots": updated_shots})
+            return shot.model_dump(mode="json")
+
+        task = await tasks.submit(payload.project_id, "shot_regeneration", work)
         return ok({"task_id": task.id, "status": task.status}, request)
 
     @app.get("/api/v1/storyboards/{storyboard_id}", dependencies=[Depends(authorize)])

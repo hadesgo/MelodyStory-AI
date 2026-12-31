@@ -402,6 +402,8 @@ task_id
 | status | TEXT | 状态 |
 | is_locked | INTEGER | 是否锁定 |
 
+`shot_json` 是镜头完整结构的权威快照，除上表投影列外还包含 `composition`、`characters`、`locations`、`story_event_id`、`music_section_id`、`visual_description` 与 `continuity_constraints`。旧预览数据缺少 `composition` 时，Rust 读取详情会补出与景别/机位一致的默认构图；新生成和新编辑要求显式构图不能为空。本版只增加 JSON 字段与校验，不改变 SQLite 版本，当前仍为 `PRAGMA user_version = 2`。
+
 ## 5.15 shot_characters
 
 镜头与角色关联表。
@@ -636,9 +638,31 @@ AI 生成任务表。
   "lighting_rules": [],
   "camera_rules": [],
   "texture_rules": [],
-  "character_bibles": [],
-  "location_bibles": [],
-  "prop_bibles": [],
+  "character_bibles": [
+    {
+      "id": "character-uuid",
+      "name": "角色名",
+      "role": "主角",
+      "description": "角色视觉描述",
+      "appearance": ["外貌锚点"],
+      "personality": ["性格特征"],
+      "costume": ["服装锚点"],
+      "age_appearance": "年龄表现",
+      "hairstyle": ["发型锚点"],
+      "body_features": ["身体特征"],
+      "emotional_expression": "情绪表达",
+      "locked_traits": ["face", "hairstyle", "costume_color"],
+      "prompt": "角色提示词",
+      "negative_prompt": "角色反向约束",
+      "reference_asset_id": null
+    }
+  ],
+  "location_bibles": [
+    {"id": "location-uuid", "name": "场景名", "motifs": [], "lighting": "", "base_prompt": "", "negative_prompt": "", "reference_asset_id": null}
+  ],
+  "prop_bibles": [
+    {"id": "prop-uuid", "name": "道具名", "description": "", "continuity": [], "prompt": "", "negative_prompt": ""}
+  ],
   "global_prompt": ""
 }
 ```
@@ -660,6 +684,7 @@ AI 生成任务表。
   "locations": [],
   "action": "",
   "emotion": "",
+  "composition": "三分法构图，主体位于画面左侧三分之一，保留视线空间",
   "visual_description": "",
   "image_prompt": "",
   "video_prompt": "",

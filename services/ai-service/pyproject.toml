@@ -1,6 +1,6 @@
 [project]
 name = "melodystory-ai-service"
-version = "0.2.0"
+version = "0.3.0"
 description = "Local AI orchestration and media engine for MelodyStory AI"
 requires-python = ">=3.13,<3.14"
 dependencies = [

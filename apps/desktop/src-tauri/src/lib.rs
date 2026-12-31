@@ -54,6 +54,7 @@ pub fn run() {
             commands::visual_bible_approve,
             commands::storyboard_generate,
             commands::storyboard_approve,
+            commands::shot_regenerate,
             commands::shot_update,
             commands::shot_reorder,
             commands::shot_duplicate,
@@ -662,17 +663,17 @@ mod tests {
         let updated_bible = workflow::update_visual(&state, &project.id, "bible-edit", serde_json::json!({
             "art_style":{"primary":"cinematic_realism","secondary":"noir","description":"新风格"},"color_palette":[{"hex":"#112233","name":"新蓝"},{"hex":"#E7A544","name":"琥珀"}],
             "lighting_rules":["暖主光","冷轮廓光"],"camera_rules":["缓慢推近"],"texture_rules":["细颗粒"],
-            "character_bibles":[{"id":"character-1","name":"林夏·视觉","role":"主角","description":"视觉角色描述","appearance":["银发"],"costume":["白色外套"],"prompt":"新角色提示词","reference_asset_id":"reference-character"}],
+            "character_bibles":[{"id":"character-1","name":"林夏·视觉","role":"主角","description":"视觉角色描述","appearance":["银发"],"personality":["沉静","敏锐"],"costume":["白色外套"],"age_appearance":"二十多岁","hairstyle":["银发齐肩"],"body_features":["清瘦身形"],"emotional_expression":"克制的凝视","locked_traits":["face","hairstyle","costume_color"],"prompt":"新角色提示词","negative_prompt":"不要改变脸型","reference_asset_id":"reference-character"}],
             "location_bibles":[{"id":"location-1","name":"新站台","description":"新场景描述","motifs":["霓虹","雨水"],"lighting":"蓝色侧光","base_prompt":"新场景提示词","reference_asset_id":"reference-location"}],
             "prop_bibles":[{"id":"prop-1","name":"停摆怀表","description":"新道具描述","continuity":["停在11:47","由主角保管"]}],"global_prompt":"新全局提示词","negative_prompt":"低清晰度","consistency_level":"medium"
         }), "完整视觉编辑").expect("update visual content");
         assert_eq!(updated_bible["color_palette"].as_array().unwrap().len(), 2);
         let connection = services::project_connection(&state, &project.id).expect("connection");
-        let (character_name, character_reference): (String, Option<String>) = connection
+        let (character_name, character_reference, character_json, personality): (String, Option<String>, String, String) = connection
             .query_row(
-                "SELECT name,reference_asset_id FROM characters WHERE id='character-1'",
+                "SELECT name,reference_asset_id,character_json,personality_json FROM characters WHERE id='character-1'",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .expect("synced character");
         let (location_name, location_reference): (String, Option<String>) = connection
@@ -691,6 +692,19 @@ mod tests {
             .expect("projected visual columns");
         assert_eq!(character_name, "林夏·视觉");
         assert_eq!(character_reference.as_deref(), Some("reference-character"));
+        let character_payload: serde_json::Value =
+            serde_json::from_str(&character_json).expect("character json");
+        assert_eq!(character_payload["age_appearance"], "二十多岁");
+        assert_eq!(
+            character_payload["hairstyle"],
+            serde_json::json!(["银发齐肩"])
+        );
+        assert_eq!(
+            character_payload["body_features"],
+            serde_json::json!(["清瘦身形"])
+        );
+        assert_eq!(character_payload["negative_prompt"], "不要改变脸型");
+        assert!(personality.contains("敏锐"));
         assert_eq!(location_name, "新站台");
         assert_eq!(location_reference.as_deref(), Some("reference-location"));
         assert_eq!(art_style, "cinematic_realism");
@@ -1843,5 +1857,186 @@ mod tests {
             .as_array()
             .and_then(|shots| shots.iter().find(|shot| shot["id"] == "shot-1"));
         assert!(first.is_some());
+    }
+
+    #[test]
+    fn project_detail_only_returns_the_current_storyboard_and_defaults_legacy_composition() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let state = test_state(directory.path());
+        let project = services::create_project(
+            &state,
+            ProjectCreateInput {
+                name: "当前分镜".into(),
+                description: None,
+                project_path: None,
+                settings: ProjectSettings::default(),
+            },
+        )
+        .expect("create project");
+        let connection = services::project_connection(&state, &project.id).expect("connection");
+        let stamp = "2026-01-01T00:00:00Z";
+        for (id, version) in [("board-old", 1), ("board-new", 2)] {
+            connection
+                .execute(
+                    "INSERT INTO storyboards(id,project_id,version,title,status,settings_json,storyboard_json,is_locked,created_at,updated_at) VALUES(?1,?2,?3,'分镜','draft','{}','{}',0,?4,?4)",
+                    rusqlite::params![id, project.id, version, stamp],
+                )
+                .expect("insert board");
+            let shot = serde_json::json!({
+                "id": format!("{id}-shot"), "storyboard_id": id, "shot_code": "S001", "title": id,
+                "start_time": 0.0, "end_time": 4.0, "shot_type": "narrative", "shot_size": "wide",
+                "camera_angle": "eye_level", "camera_motion": "locked", "characters": [], "locations": [],
+                "order_index": 0, "status": "draft", "is_locked": false
+            });
+            connection
+                .execute(
+                    "INSERT INTO shots(id,storyboard_id,shot_code,title,start_time,end_time,order_index,status,is_locked,shot_json) VALUES(?1,?2,'S001',?3,0,4,0,'draft',0,?4)",
+                    rusqlite::params![format!("{id}-shot"), id, id, shot.to_string()],
+                )
+                .expect("insert shot");
+        }
+        drop(connection);
+        let detail = workflow::get_project_detail(&state, &project.id).expect("detail");
+        let shots = detail["shots"].as_array().expect("shots");
+        assert_eq!(shots.len(), 1);
+        assert_eq!(shots[0]["storyboard_id"], "board-new");
+        assert!(shots[0]["composition"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty()));
+    }
+
+    #[test]
+    fn single_shot_regeneration_preserves_slot_history_and_rejects_locked_overwrite() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let state = test_state(directory.path());
+        let project = services::create_project(
+            &state,
+            ProjectCreateInput {
+                name: "单镜头重生成".into(),
+                description: None,
+                project_path: None,
+                settings: ProjectSettings::default(),
+            },
+        )
+        .expect("create project");
+        let stamp = "2026-01-01T00:00:00Z";
+        let analysis = serde_json::json!({"id":"analysis-1","sections":[{"id":"section-1"}]});
+        let story = serde_json::json!({
+            "id":"story-1","analysis_id":"analysis-1","version":1,"title":"回声",
+            "characters":[{"id":"character-1","name":"林夏"}],
+            "events":[{"id":"event-1","title":"启程","start_time":0.0,"end_time":4.0}],
+            "is_locked":false
+        });
+        let bible = serde_json::json!({
+            "id":"bible-1","story_id":"story-1","version":1,"art_style":{"primary":"cinematic"},
+            "character_bibles":[{"id":"character-1","name":"林夏"}],
+            "location_bibles":[{"id":"location-1","name":"旧站"}],"is_locked":false
+        });
+        let shot = serde_json::json!({
+            "id":"shot-1","storyboard_id":"board-1","shot_code":"S001","title":"旧镜头","description":"旧描述",
+            "story_event_id":"event-1","music_section_id":"section-1","start_time":0.0,"end_time":4.0,
+            "shot_type":"narrative","shot_size":"wide","camera_angle":"eye_level","camera_motion":"locked",
+            "characters":["character-1"],"locations":["location-1"],"action":"旧动作","emotion":"平静",
+            "composition":"旧构图","visual_description":"旧视觉","image_prompt":"旧图片提示词","video_prompt":"旧视频提示词",
+            "generation_strategy":"image_to_video","continuity_constraints":["旧约束"],"order_index":0,"status":"edited","is_locked":false
+        });
+        let connection = services::project_connection(&state, &project.id).expect("connection");
+        connection.execute("INSERT INTO audio_analyses(id,project_id,version,bpm,duration,analysis_json,status,created_at) VALUES('analysis-1',?1,1,92,4,?2,'ready',?3)", rusqlite::params![project.id, analysis.to_string(), stamp]).expect("analysis");
+        connection.execute("INSERT INTO stories(id,project_id,version,title,synopsis,theme,narrative_mode,story_json,status,is_locked,created_at,updated_at) VALUES('story-1',?1,1,'回声','','','imagery_expansion',?2,'draft',0,?3,?3)", rusqlite::params![project.id, story.to_string(), stamp]).expect("story");
+        connection.execute("INSERT INTO visual_bibles(id,project_id,version,art_style,color_palette_json,camera_style_json,lighting_style_json,global_prompt,bible_json,status,is_locked,created_at,updated_at) VALUES('bible-1',?1,1,'cinematic','[]','[]','[]','',?2,'draft',0,?3,?3)", rusqlite::params![project.id, bible.to_string(), stamp]).expect("bible");
+        connection.execute("INSERT INTO storyboards(id,project_id,story_id,visual_bible_id,version,title,status,settings_json,storyboard_json,is_locked,created_at,updated_at) VALUES('board-1',?1,'story-1','bible-1',1,'分镜','draft','{}','{}',0,?2,?2)", rusqlite::params![project.id, stamp]).expect("board");
+        connection.execute("INSERT INTO characters(id,project_id,name,character_json) VALUES('character-1',?1,'林夏','{}')", rusqlite::params![project.id]).expect("character");
+        connection.execute("INSERT INTO locations(id,project_id,name,location_json) VALUES('location-1',?1,'旧站','{}')", rusqlite::params![project.id]).expect("location");
+        connection.execute("INSERT INTO shots(id,storyboard_id,shot_code,title,start_time,end_time,order_index,status,is_locked,shot_json) VALUES('shot-1','board-1','S001','旧镜头',0,4,0,'edited',0,?1)", rusqlite::params![shot.to_string()]).expect("shot");
+        connection
+            .execute(
+                "INSERT INTO shot_characters(shot_id,character_id) VALUES('shot-1','character-1')",
+                [],
+            )
+            .expect("shot character");
+        connection
+            .execute(
+                "INSERT INTO shot_locations(shot_id,location_id) VALUES('shot-1','location-1')",
+                [],
+            )
+            .expect("shot location");
+        connection.execute("INSERT INTO generation_tasks(id,project_id,shot_id,task_type,status,created_at) VALUES('task-regen',?1,'shot-1','shot_regeneration','queued',?2)", rusqlite::params![project.id, stamp]).expect("task");
+        drop(connection);
+        let mut regenerated = shot.clone();
+        regenerated["title"] = serde_json::json!("新镜头");
+        regenerated["action"] = serde_json::json!("新动作");
+        regenerated["composition"] = serde_json::json!("新构图");
+        regenerated["image_prompt"] = serde_json::json!("新图片提示词");
+        regenerated["video_prompt"] = serde_json::json!("新视频提示词");
+        let root = services::project_path(&state, &project.id).expect("root");
+        workflow::apply_task_result(
+            &project.id,
+            "task-regen",
+            &root,
+            "shot_regeneration",
+            &regenerated,
+            Some("shot-1"),
+        )
+        .expect("apply regeneration");
+        let detail = workflow::get_project_detail(&state, &project.id).expect("detail");
+        let applied = &detail["shots"][0];
+        assert_eq!(applied["id"], "shot-1");
+        assert_eq!(applied["start_time"], 0.0);
+        assert_eq!(applied["end_time"], 4.0);
+        assert_eq!(applied["title"], "新镜头");
+        assert_eq!(applied["composition"], "新构图");
+        assert_eq!(detail["project"]["current_stage"], "storyboard");
+        let versions =
+            workflow::list_versions(&state, &project.id, Some("shot")).expect("shot history");
+        assert!(versions
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|entry| entry["change_summary"] == "单镜头重生成前保存镜头"));
+
+        let connection = services::project_connection(&state, &project.id).expect("connection");
+        let regenerated_bible = serde_json::json!({
+            "id":"bible-2","story_id":"story-1","version":1,"art_style":{"primary":"cinematic"},
+            "color_palette":[],"camera_rules":[],"lighting_rules":[],"global_prompt":"新规范",
+            "character_bibles":[{"id":"character-1","name":"林夏"}],
+            "location_bibles":[{"id":"location-1","name":"旧站"}],"prop_bibles":[]
+        });
+        workflow::apply_visual_bible(&connection, &project.id, &regenerated_bible, stamp)
+            .expect("apply visual");
+        let linked_locations: i64 = connection.query_row("SELECT COUNT(*) FROM shot_locations WHERE shot_id='shot-1' AND location_id='location-1'", [], |row| row.get(0)).expect("linked location");
+        assert_eq!(linked_locations, 1);
+        connection
+            .execute("UPDATE shots SET is_locked=1 WHERE id='shot-1'", [])
+            .expect("lock shot");
+        connection.execute("INSERT INTO generation_tasks(id,project_id,shot_id,task_type,status,created_at) VALUES('task-locked',?1,'shot-1','shot_regeneration','queued',?2)", rusqlite::params![project.id, stamp]).expect("locked task");
+        drop(connection);
+        let mut attempted = regenerated.clone();
+        attempted["title"] = serde_json::json!("不应覆盖");
+        let error = workflow::apply_task_result(
+            &project.id,
+            "task-locked",
+            &root,
+            "shot_regeneration",
+            &attempted,
+            Some("shot-1"),
+        )
+        .expect_err("locked overwrite");
+        assert!(matches!(error, crate::error::CoreError::TaskConflict(_)));
+        let detail =
+            workflow::get_project_detail(&state, &project.id).expect("detail after rejection");
+        assert_eq!(detail["shots"][0]["title"], "新镜头");
+        let submit_error = workflow::start_shot_regeneration(&state, &project.id, "shot-1", "")
+            .expect_err("locked shot cannot be queued");
+        assert!(matches!(
+            submit_error,
+            crate::error::CoreError::TaskConflict(_)
+        ));
+        let instruction_error =
+            workflow::start_shot_regeneration(&state, &project.id, "shot-1", &"长".repeat(501))
+                .expect_err("oversized instruction");
+        assert!(matches!(
+            instruction_error,
+            crate::error::CoreError::Invalid(_)
+        ));
     }
 }

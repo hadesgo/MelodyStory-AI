@@ -10,9 +10,14 @@ from .protocol import new_id
 from .schemas import (
     ArtStyle,
     Character,
+    CharacterBible,
+    ColorSwatch,
+    LocationBible,
     MusicAnalysis,
     MusicMapping,
+    PropBible,
     Shot,
+    ShotRegenerateRequest,
     SongSection,
     Story,
     StoryEvent,
@@ -338,12 +343,76 @@ async def rewrite_story_with_model(story: Story, request: StoryRewriteRequest, a
 
 def generate_visual_bible(story: Story, req: VisualGenerateRequest) -> VisualBible:
     style_key = next((key for key in _STYLE_PALETTES if key in req.style.primary.lower()), "cinematic")
-    palette = [{"hex": color, "name": name} for color, name in _STYLE_PALETTES[style_key]]
+    palette = [ColorSwatch(hex=color, name=name) for color, name in _STYLE_PALETTES[style_key]]
     locations_raw = [("旧站大厅", "废弃车站被改造成存放记忆的中转站", ["高窗", "悬挂的旧钟", "湿润地面倒影"]), ("雨夜长街", "霓虹被雨水揉开的城市边缘", ["玻璃橱窗", "远处的有轨电车", "手写路牌"]), ("屋顶花园", "可以看见整座城市呼吸的开阔屋顶", ["玻璃温室", "风中的白布", "落日轮廓"]), ("记忆放映室", "播放未完成记忆的小影院", ["旧式放映机", "浮动尘埃", "红色座椅"])]
     location_count = min(4, max(2, math.ceil(len(story.events) / 2)))
-    locations = [{"id": new_id(), "name": raw[0], "description": raw[1], "motifs": raw[2], "lighting": "主光来自画外窗与实用光源，人物轮廓保持琥珀色边光", "base_prompt": f"{raw[1]}，{raw[2]}，雨夜与暖光并存"} for raw in locations_raw[:location_count]]
-    characters = [{"id": char.id, "name": char.name, "role": char.role, "description": char.description, "appearance": char.appearance, "costume": char.costume, "locked_traits": ["face", "hairstyle", "costume_color"], "prompt": f"{char.name}，{char.description}，{'，'.join(char.appearance)}，{'，'.join(char.costume)}，保持同一张脸和服装材质"} for char in story.characters]
-    props = [{"id": new_id(), "name": "开启的旧怀表", "description": "黄铜外壳带一道细划痕，表盖内侧刻着未完成日期", "continuity": ["始终由主角保管", "表盘停在 11:47"]}, {"id": new_id(), "name": "折射光的玻璃片", "description": "来自旧站窗上的不规则蓝色玻璃", "continuity": ["只折射暖色与青色两束光"]}]
+    locations = [
+        LocationBible(
+            id=new_id(),
+            name=raw[0],
+            description=raw[1],
+            motifs=raw[2],
+            lighting="主光来自画外窗与实用光源，人物轮廓保持琥珀色边光",
+            base_prompt=f"{raw[1]}，{'，'.join(raw[2])}，雨夜与暖光并存",
+            negative_prompt="布局突变, 光源方向反转, 塑料质感, 随机文字",
+        )
+        for raw in locations_raw[:location_count]
+    ]
+    characters: list[CharacterBible] = []
+    for char in story.characters:
+        age = next((item for item in char.appearance if any(word in item for word in ("岁", "年轻", "年长", "少女", "少年"))), "与故事年龄设定一致")
+        hair = next((item for item in char.appearance if any(word in item for word in ("发", "辫", "刘海", "头"))), f"{char.name}的辨识度发型")
+        features = [item for item in char.appearance if item not in {age, hair}] or list(char.appearance[:2])
+        expression = "，".join(char.personality[:2]) or "克制而清晰"
+        prompt = "，".join(
+            part
+            for part in [
+                char.name,
+                char.description,
+                age,
+                hair,
+                "，".join(features),
+                "，".join(char.personality),
+                "，".join(char.costume),
+            ]
+            if part
+        )
+        characters.append(
+            CharacterBible(
+                id=char.id,
+                name=char.name,
+                role=char.role,
+                description=char.description,
+                appearance=char.appearance,
+                personality=char.personality,
+                costume=char.costume,
+                age_appearance=age,
+                hairstyle=[hair],
+                body_features=features,
+                emotional_expression=expression,
+                locked_traits=["face", "hairstyle", "costume_color"],
+                prompt=f"{prompt}，保持同一张脸、发型和服装材质",
+                negative_prompt=f"改变{char.name}的脸型, 更换发型, 服装颜色漂移, 多余肢体, 塑料皮肤",
+            )
+        )
+    props = [
+        PropBible(
+            id=new_id(),
+            name="开启的旧怀表",
+            description="黄铜外壳带一道细划痕，表盖内侧刻着未完成日期",
+            continuity=["始终由主角保管", "表盘停在 11:47"],
+            prompt="旧黄铜怀表，表盖内侧刻着未完成日期，表盘停在 11:47，细划痕清晰",
+            negative_prompt="全新表壳, 数字时钟, 多余刻字",
+        ),
+        PropBible(
+            id=new_id(),
+            name="折射光的玻璃片",
+            description="来自旧站窗上的不规则蓝色玻璃",
+            continuity=["只折射暖色与青色两束光"],
+            prompt="不规则蓝色旧玻璃片，只折射暖色与青色两束光",
+            negative_prompt="完整玻璃窗, 随机颜色光斑",
+        ),
+    ]
     description = req.style.description or f"以{req.style.primary}为造型主体，结合{req.style.secondary}的镜头语言；现实场景保持触感，记忆场景允许克制的超现实延展。"
     global_prompt = f"{description}。统一角色面部、服装色彩和材质；以深海蓝为阴影基底，琥珀色实用光勾勒人物，雾白留出呼吸，少量朱红只用于关键情绪物件。胶片颗粒细腻，层次清晰，避免随机更换发型与服饰。"
     return VisualBible(
@@ -361,25 +430,47 @@ def _section_at(sections: list[SongSection], timestamp: float) -> SongSection:
     return next((section for section in sections if section.start_time <= timestamp < section.end_time), sections[-1])
 
 
+def _event_at(events: list[StoryEvent], timestamp: float) -> StoryEvent | None:
+    return next((event for event in events if event.start_time <= timestamp < event.end_time), events[-1] if events else None)
+
+
+def _composition(size: str, index: int) -> str:
+    placements = ["主体位于画面左侧三分之一，视线方向保留呼吸空间", "主体居中，利用前中后景建立纵深", "主体位于画面右侧三分之一，以引导线把视线带向转折处"]
+    framing = {
+        "extreme_wide": "天地占比 7:3，人物缩小为环境中的视觉锚点",
+        "wide": "完整交代人物与环境关系，背景保留连续空间线索",
+        "medium": "人物占画面主体，前景元素轻微遮挡形成层次",
+        "medium_close": "视线落在面部与手部动作，背景适度虚化",
+        "close_up": "面部居视觉中心，留出情绪转向的眼神光",
+        "detail": "局部物件占画面中心，以材质与阴影提示叙事",
+    }.get(size, "三分法构图，主体与留白关系清晰")
+    return f"{placements[index % len(placements)]}；{framing}"
+
+
 def generate_storyboard(req: StoryboardGenerateRequest) -> Storyboard:
     story, bible, analysis = req.story, req.visual_bible, req.analysis
     assert story is not None and bible is not None and analysis is not None
     sections = sorted(analysis.sections, key=lambda item: item.start_time)
     events = sorted(story.events, key=lambda item: item.start_time)
+    if not sections:
+        raise ServiceError("INVALID_REQUEST", "音乐分析缺少段落，无法生成分镜", 400)
+    if not events:
+        raise ServiceError("INVALID_REQUEST", "故事缺少叙事事件，无法生成分镜", 400)
     count = req.target_shot_count
-    density_gap = {"slow": 10.0, "balanced": 6.0, "dynamic": 4.0}[req.shot_density]
-    # Honor target count while gently preventing implausibly long shots on short excerpts.
-    if analysis.duration / count > density_gap * 1.8:
-        count = max(4, min(80, round(analysis.duration / density_gap)))
+    if analysis.duration <= 0:
+        raise ServiceError("INVALID_REQUEST", "歌曲时长必须大于 0 才能规划分镜", 400)
+    average = analysis.duration / count
+    min_slot = average * 0.25
     beat_times = [beat.timestamp for beat in analysis.beats]
     bounds = [0.0]
     for index in range(1, count):
         target = analysis.duration * index / count
+        lower = bounds[-1] + min_slot
+        upper = analysis.duration - min_slot * (count - index)
         if req.music_driven and beat_times:
             snapped = min(beat_times, key=lambda beat: abs(beat - target))
-            if abs(snapped - target) <= min(0.6, analysis.duration / count * 0.28):
+            if lower <= snapped <= upper and abs(snapped - target) <= min(0.6, average * 0.28):
                 target = snapped
-        lower, upper = bounds[-1] + 0.45, analysis.duration - 0.45 * (count - index)
         bounds.append(max(lower, min(upper, target)))
     bounds.append(analysis.duration)
     sizes = ["extreme_wide", "wide", "medium", "medium_close", "close_up", "detail"]
@@ -388,23 +479,106 @@ def generate_storyboard(req: StoryboardGenerateRequest) -> Storyboard:
     strategies = ["image_to_video", "image_to_video", "still_with_motion", "keyframe_only"]
     shots: list[Shot] = []
     storyboard_id = new_id()
-    characters = [entry["id"] for entry in bible.character_bibles]
-    locations = [entry for entry in bible.location_bibles]
+    characters = [entry.id for entry in bible.character_bibles]
+    locations = list(bible.location_bibles)
     for index in range(count):
         start, end = bounds[index], bounds[index + 1]
         midpoint = (start + end) / 2
         section = _section_at(sections, midpoint)
-        event = next((item for item in events if item.start_time <= midpoint < item.end_time), events[-1] if events else None)
-        location = locations[index % len(locations)] if locations else {"id": "", "name": "主场景", "base_prompt": "", "lighting": ""}
-        chars = [characters[index % len(characters)]] if characters and index % 5 != 4 else []
-        character_text = "，".join(entry["prompt"] for entry in bible.character_bibles if entry["id"] in chars)
+        event = _event_at(events, midpoint)
+        location = locations[index % len(locations)] if locations else None
+        chars = [characters[index % len(characters)]] if characters else []
+        character_text = "，".join(entry.prompt for entry in bible.character_bibles if entry.id in chars)
         size, angle, motion = sizes[index % len(sizes)], angles[(index * 2) % len(angles)], motions[(index * 3) % len(motions)]
         if section.section_type == "chorus":
             size, motion = ("wide", "crane_up") if index % 3 == 0 else ("medium_close", "slow_push_in")
         action_pool = ["脚步停在一扇反光的玻璃门前", "手指抚过旧物边缘，抬头望向光源", "穿过人群，衣角被风与回声托起", "在空间中央转身，光线随动作改变方向", "拾起一张只写着半句话的纸页", "望向远处，眼底从犹疑变为笃定"]
         action = action_pool[(index + len(section.section_type)) % len(action_pool)]
+        composition = _composition(size, index)
+        emotion = (event.emotion if event and event.emotion.strip() else "") or ("明亮而坚定" if section.section_type in {"chorus", "outro"} else "克制内省")
         description = f"{event.title if event else section.label}：{action}。镜头以{size}景别捕捉{section.label}段落的能量，画面保留前一个镜头的运动方向。"
-        image_prompt = f"{bible.global_prompt}。{character_text}。场景：{location['base_prompt']}，{location.get('lighting', '')}。动作：{action}。构图：{size}，{angle}，电影画幅 16:9，主体清晰，环境叙事细节丰富。"
+        location_text = f"场景：{location.base_prompt}，{location.lighting}。" if location else "场景：沿用相邻镜头的主场景与光线。"
+        image_prompt = f"{bible.global_prompt}。{character_text}。{location_text}动作：{action}。构图：{composition}；{size}景别，{angle}机位，电影画幅 16:9，主体清晰，环境叙事细节丰富。"
         video_prompt = f"{action}，摄影机{motion}，动作速度与 {analysis.bpm:.0f} BPM 的音乐呼吸一致；保持人物面部、服装与场景光线连续，不切镜，不生成文字。"
-        shots.append(Shot(id=new_id(), storyboard_id=storyboard_id, shot_code=f"S{index + 1:03d}", title=f"{section.label} · {action[:10]}", description=description, story_event_id=event.id if event else "", music_section_id=section.id, start_time=round(start, 3), end_time=round(end, 3), shot_size=size, camera_angle=angle, camera_motion=motion, characters=chars, locations=[location["id"]] if location["id"] else [], action=action, emotion="明亮而坚定" if section.section_type in {"chorus", "outro"} else "克制内省", visual_description=description, image_prompt=image_prompt, video_prompt=video_prompt, generation_strategy=strategies[index % len(strategies)], continuity_constraints=["同一角色脸型与服装配色", "主光方向承接上一镜头", "屏幕运动方向匹配音乐重拍"], order_index=index))
+        shots.append(Shot(id=new_id(), storyboard_id=storyboard_id, shot_code=f"S{index + 1:03d}", title=f"{section.label} · {action[:10]}", description=description, story_event_id=event.id if event else "", music_section_id=section.id, start_time=round(start, 3), end_time=round(end, 3), shot_size=size, camera_angle=angle, camera_motion=motion, characters=chars, locations=[location.id] if location else [], action=action, emotion=emotion, composition=composition, visual_description=description, image_prompt=image_prompt, video_prompt=video_prompt, generation_strategy=strategies[index % len(strategies)], continuity_constraints=["同一角色脸型与服装配色", "主光方向承接上一镜头", "屏幕运动方向匹配音乐重拍"], order_index=index))
     return Storyboard(id=storyboard_id, story_id=story.id, visual_bible_id=bible.id, title=f"《{story.title}》视觉分镜", shots=shots, settings={"target_shot_count": count, "shot_density": req.shot_density, "music_driven": req.music_driven, "bpm": analysis.bpm})
+
+
+def _next_choice(options: list[str], current: str, seed: int) -> str:
+    if current in options and len(options) > 1:
+        return options[(options.index(current) + 1) % len(options)]
+    return options[seed % len(options)]
+
+
+def regenerate_shot(req: ShotRegenerateRequest) -> Shot:
+    """Re-plan one unlocked shot inside its fixed time slot and reference context."""
+
+    story, bible, analysis, shot = req.story, req.visual_bible, req.analysis, req.shot
+    instruction = req.instruction.strip()
+    seed = sum(ord(char) for char in f"{shot.id}:{instruction}") + shot.order_index
+    sections = sorted(analysis.sections, key=lambda item: item.start_time)
+    events = sorted(story.events, key=lambda item: item.start_time)
+    if not sections:
+        raise ServiceError("INVALID_REQUEST", "音乐分析缺少段落，无法重生成镜头", 400)
+    midpoint = (shot.start_time + shot.end_time) / 2
+    section = next((item for item in sections if item.id == shot.music_section_id), None) or _section_at(sections, midpoint)
+    event = next((item for item in events if item.id == shot.story_event_id), None) or _event_at(events, midpoint)
+    locations = list(bible.location_bibles)
+    valid_characters = {entry.id for entry in bible.character_bibles}
+    if shot.characters and all(character in valid_characters for character in shot.characters):
+        chars = list(shot.characters)
+    elif bible.character_bibles:
+        chars = [bible.character_bibles[seed % len(bible.character_bibles)].id]
+    else:
+        chars = []
+    valid_locations = {entry.id for entry in locations}
+    if shot.locations and all(location in valid_locations for location in shot.locations):
+        chosen_locations = list(shot.locations)
+    elif locations:
+        chosen_locations = [locations[seed % len(locations)].id]
+    else:
+        chosen_locations = []
+    size = _next_choice(["extreme_wide", "wide", "medium", "medium_close", "close_up", "detail"], shot.shot_size, seed)
+    angle = _next_choice(["eye_level", "low_angle", "high_angle", "over_shoulder", "dutch_angle"], shot.camera_angle, seed)
+    motion = _next_choice(["slow_push_in", "locked", "pan_left", "pan_right", "handheld_follow", "crane_up", "rack_focus"], shot.camera_motion, seed)
+    strategy = _next_choice(["image_to_video", "still_with_motion", "keyframe_only"], shot.generation_strategy, seed)
+    actions = [
+        "脚步停在反光门前，手指在玻璃上留下一道短暂雾气",
+        "人物从阴影里转身，衣角与光线同时改变方向",
+        "俯身拾起遗落的旧物，视线在物件与远处之间移动",
+        "穿过人群后停住，呼吸与背景鼓点逐渐重合",
+        "抬头迎向逆光，眼神从犹疑转为确定",
+        "把一封信缓缓放回原处，随后推开下一扇门",
+    ]
+    action = _next_choice(actions, shot.action, seed)
+    if instruction:
+        action = f"{action}；导演补充：{instruction}"
+    composition = _composition(size, seed)
+    emotion = (event.emotion if event and event.emotion.strip() else "") or ("明亮而坚定" if section.section_type in {"chorus", "outro"} else "克制内省")
+    character_text = "，".join(entry.prompt for entry in bible.character_bibles if entry.id in chars)
+    location = next((entry for entry in locations if entry.id in chosen_locations), None)
+    description = f"{event.title if event else section.label}：{action}。镜头以{size}景别捕捉{section.label}段落的能量，并保持本镜头时间槽不变。"
+    location_text = f"场景：{location.base_prompt}，{location.lighting}。" if location else "场景：沿用相邻镜头的主场景与光线。"
+    image_prompt = f"{bible.global_prompt}。{character_text}。{location_text}动作：{action}。构图：{composition}；{size}景别，{angle}机位，电影画幅 16:9，主体清晰，环境叙事细节丰富。"
+    video_prompt = f"{action}，摄影机{motion}，动作速度与 {analysis.bpm:.0f} BPM 的音乐呼吸一致；保持人物面部、服装与场景光线连续，不切镜，不生成文字。"
+    return shot.model_copy(
+        update={
+            "title": f"{section.label} · {action[:10]}",
+            "description": description,
+            "shot_size": size,
+            "camera_angle": angle,
+            "camera_motion": motion,
+            "characters": chars,
+            "locations": chosen_locations,
+            "action": action,
+            "emotion": emotion,
+            "composition": composition,
+            "visual_description": description,
+            "image_prompt": image_prompt,
+            "video_prompt": video_prompt,
+            "generation_strategy": strategy,
+            "continuity_constraints": ["同一角色脸型、发型与服装配色", "主光方向承接相邻镜头", "屏幕运动方向匹配音乐重拍"],
+            "status": "draft",
+            "is_locked": False,
+        }
+    )

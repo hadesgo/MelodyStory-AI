@@ -33,6 +33,19 @@ fn value_array(value: Option<&Value>) -> Value {
         .filter(Value::is_array)
         .unwrap_or_else(|| json!([]))
 }
+
+fn normalize_shot_payload(mut shot: Value) -> Value {
+    let missing_composition = !shot.get("composition").is_some_and(Value::is_string);
+    if missing_composition {
+        let size = value_string(&shot, "shot_size");
+        let angle = value_string(&shot, "camera_angle");
+        shot["composition"] = json!(format!(
+            "三分法构图，主体与环境关系清晰；按 {size} 景别与 {angle} 机位保留视线空间"
+        ));
+    }
+    shot
+}
+
 fn sha256_file(path: &Path) -> CoreResult<String> {
     let mut file = File::open(path)?;
     let mut buffer = [0_u8; 64 * 1024];
@@ -61,12 +74,14 @@ pub fn get_project_detail(state: &AppState, project_id: &str) -> CoreResult<Valu
         .and_then(|raw| serde_json::from_str(&raw).ok());
     let visual_bible: Option<Value> = connection.query_row("SELECT bible_json FROM visual_bibles WHERE project_id=?1 ORDER BY version DESC LIMIT 1", params![project_id], |row| row.get::<_, String>(0)).optional()?.and_then(|raw| serde_json::from_str(&raw).ok());
     let storyboard: Option<Value> = connection.query_row("SELECT storyboard_json FROM storyboards WHERE project_id=?1 ORDER BY version DESC LIMIT 1", params![project_id], |row| row.get::<_, String>(0)).optional()?.and_then(|raw| serde_json::from_str(&raw).ok());
-    let mut statement =
-        connection.prepare("SELECT shot_json FROM shots ORDER BY order_index, shot_code")?;
+    let mut statement = connection.prepare(
+        "SELECT s.shot_json FROM shots s JOIN storyboards b ON b.id=s.storyboard_id WHERE b.project_id=?1 AND b.id=(SELECT id FROM storyboards WHERE project_id=?1 ORDER BY version DESC LIMIT 1) ORDER BY s.order_index, s.shot_code",
+    )?;
     let shots: Vec<Value> = statement
-        .query_map([], |row| row.get::<_, String>(0))?
+        .query_map(params![project_id], |row| row.get::<_, String>(0))?
         .filter_map(Result::ok)
         .filter_map(|raw| serde_json::from_str(&raw).ok())
+        .map(normalize_shot_payload)
         .collect();
     drop(statement);
     let timeline: Option<Value> = connection
@@ -468,6 +483,7 @@ fn task_provenance(task_type: &str, parameters: &Value) -> (String, String, Stri
         }
         "visual_bible_generation" => ("MelodyStory", "local-visual-rules-v1", "1.0.0"),
         "storyboard_generation" => ("MelodyStory", "local-storyboard-rules-v1", "1.0.0"),
+        "shot_regeneration" => ("MelodyStory", "local-shot-rules-v1", "1.0.0"),
         "final_render" => ("MelodyStory", "ffmpeg", "system"),
         _ => (
             "MelodyStory",
@@ -761,6 +777,7 @@ fn endpoint_for_task(
         "story_rewrite" => format!("/projects/{project_id}/stories/rewrite"),
         "visual_bible_generation" => format!("/projects/{project_id}/visual-bibles/generate"),
         "storyboard_generation" => format!("/projects/{project_id}/storyboards/generate"),
+        "shot_regeneration" => format!("/shots/{}/regenerate", shot_id.unwrap_or_default()),
         "image_generation" => format!("/shots/{}/images/generate", shot_id.unwrap_or_default()),
         "video_generation" => format!("/shots/{}/videos/generate", shot_id.unwrap_or_default()),
         "final_render" => format!("/projects/{project_id}/render"),
@@ -881,6 +898,16 @@ pub(crate) fn apply_task_result(
             apply_storyboard(&tx, project_id, &normalized_result, &now)?;
             json!([])
         }
+        "shot_regeneration" => {
+            apply_shot_regeneration(
+                &tx,
+                project_id,
+                shot_id.ok_or_else(|| CoreError::Invalid("单镜头重生成缺少镜头 ID".into()))?,
+                &normalized_result,
+                &now,
+            )?;
+            json!([])
+        }
         "image_generation" | "video_generation" => {
             let asset = register_generated_asset(
                 &tx,
@@ -932,6 +959,7 @@ pub(crate) fn apply_task_result(
                     "story_rewrite" => "story",
                     "visual_bible_generation" => "visual",
                     "storyboard_generation" => "storyboard",
+                    "shot_regeneration" => "storyboard",
                     _ => "creation",
                 },
                 now
@@ -1548,9 +1576,9 @@ pub(crate) fn apply_visual_bible(
     enriched["version"] = json!(version);
     let tx = connection;
     tx.execute("INSERT INTO visual_bibles(id,project_id,version,art_style,color_palette_json,camera_style_json,lighting_style_json,global_prompt,bible_json,status,is_locked,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'draft',0,?10,?10)", params![id, project_id, version, enriched["art_style"]["primary"].as_str().unwrap_or("cinematic"), enriched["color_palette"].to_string(), value_array(enriched.get("camera_rules")).to_string(), value_array(enriched.get("lighting_rules")).to_string(), value_string(&enriched,"global_prompt"), enriched.to_string(), now])?;
-    for location in enriched["location_bibles"].as_array().into_iter().flatten() {
-        tx.execute("INSERT OR REPLACE INTO locations(id,project_id,name,description,environment_json,lighting_json,location_json,reference_asset_id,is_locked) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,0)", params![value_string(location,"id"), project_id, value_string(location,"name"), value_string(location,"description"), value_array(location.get("motifs")).to_string(), json!({"rule":value_string(location,"lighting")}).to_string(), location.to_string(), location.get("reference_asset_id").and_then(Value::as_str)])?;
-    }
+    // Upsert child rows so regenerating the bible never cascades deletes through
+    // shot_locations. Existing reference assets were already copied into `enriched`.
+    sync_visual_content(tx, project_id, &enriched)?;
     tx.execute("INSERT INTO project_versions(id,project_id,entity_type,entity_id,version,snapshot_json,change_summary,created_at) VALUES(?1,?2,'visual_bible',?3,?4,?5,'AI 生成视觉规范',?6)", params![Uuid::new_v4().to_string(), project_id, id, version, enriched.to_string(), now])?;
     Ok(())
 }
@@ -1599,6 +1627,91 @@ fn apply_storyboard(
         }
     }
     tx.execute("INSERT INTO project_versions(id,project_id,entity_type,entity_id,version,snapshot_json,change_summary,created_at) VALUES(?1,?2,'storyboard',?3,?4,?5,'AI 生成音乐驱动分镜',?6)", params![Uuid::new_v4().to_string(), project_id, id, version, result.to_string(), now])?;
+    Ok(())
+}
+
+fn apply_shot_regeneration(
+    connection: &Connection,
+    project_id: &str,
+    shot_id: &str,
+    result: &Value,
+    now: &str,
+) -> CoreResult<()> {
+    if value_string(result, "id") != shot_id {
+        return Err(CoreError::Invalid("单镜头重生成结果不能更换镜头 ID".into()));
+    }
+    let (raw, locked): (String, bool) = connection
+        .query_row(
+            "SELECT s.shot_json, s.is_locked FROM shots s JOIN storyboards b ON b.id=s.storyboard_id WHERE s.id=?1 AND b.project_id=?2",
+            params![shot_id, project_id],
+            |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0)),
+        )
+        .optional()?
+        .ok_or(CoreError::NotFound)?;
+    let mut current: Value = serde_json::from_str(&raw)?;
+    if locked || current["is_locked"].as_bool().unwrap_or(false) {
+        return Err(CoreError::TaskConflict(
+            "镜头在任务执行期间已锁定，结果不会覆盖已确认内容".into(),
+        ));
+    }
+    let mut shot = result.clone();
+    for key in ["id", "storyboard_id", "shot_code", "order_index"] {
+        if shot.get(key) != current.get(key) {
+            return Err(CoreError::Invalid(format!(
+                "单镜头重生成结果不能修改镜头 {key}"
+            )));
+        }
+    }
+    for key in ["start_time", "end_time"] {
+        let before = current[key].as_f64().unwrap_or(f64::NAN);
+        let after = shot[key].as_f64().unwrap_or(f64::NAN);
+        if !before.is_finite() || !after.is_finite() || (before - after).abs() > 0.001 {
+            return Err(CoreError::Invalid("单镜头重生成必须保持原时间槽".into()));
+        }
+        shot[key] = json!(before);
+    }
+    shot["status"] = json!("draft");
+    shot["is_locked"] = json!(false);
+    validate_shot_content(&shot)?;
+    validate_shot_relations(connection, project_id, &shot)?;
+    current = normalize_shot_payload(std::mem::take(&mut current));
+    save_shot_history(connection, project_id, &current, "单镜头重生成前保存镜头")?;
+    update_shot_row(connection, &shot)?;
+    connection.execute(
+        "DELETE FROM shot_characters WHERE shot_id=?1",
+        params![shot_id],
+    )?;
+    for character in shot["characters"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        connection.execute(
+            "INSERT OR IGNORE INTO shot_characters(shot_id,character_id) VALUES(?1,?2)",
+            params![shot_id, character],
+        )?;
+    }
+    connection.execute(
+        "DELETE FROM shot_locations WHERE shot_id=?1",
+        params![shot_id],
+    )?;
+    for location in shot["locations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        connection.execute(
+            "INSERT OR IGNORE INTO shot_locations(shot_id,location_id) VALUES(?1,?2)",
+            params![shot_id, location],
+        )?;
+    }
+    mark_timeline_stale(connection, project_id)?;
+    connection.execute(
+        "UPDATE projects SET updated_at=?2 WHERE id=?1",
+        params![project_id, now],
+    )?;
     Ok(())
 }
 
@@ -1928,16 +2041,95 @@ pub fn start_storyboard(
     Ok(json!({"task_id":local_id,"status":"queued"}))
 }
 
+pub fn start_shot_regeneration(
+    state: &AppState,
+    project_id: &str,
+    shot_id: &str,
+    instruction: &str,
+) -> CoreResult<Value> {
+    if instruction.trim().chars().count() > 500 {
+        return Err(CoreError::Invalid(
+            "单镜头重生成要求不能超过 500 个字符".into(),
+        ));
+    }
+    let connection = project_connection(state, project_id)?;
+    let shot = get_shot(&connection, shot_id)?;
+    if shot["is_locked"].as_bool().unwrap_or(false) {
+        return Err(CoreError::TaskConflict(
+            "镜头已锁定，请先解锁再重新生成".into(),
+        ));
+    }
+    let story = latest_json(
+        &connection,
+        "SELECT story_json FROM stories WHERE project_id=?1 ORDER BY version DESC LIMIT 1",
+        project_id,
+    )?;
+    let bible = latest_json(
+        &connection,
+        "SELECT bible_json FROM visual_bibles WHERE project_id=?1 ORDER BY version DESC LIMIT 1",
+        project_id,
+    )?;
+    let analysis = latest_json(
+        &connection,
+        "SELECT analysis_json FROM audio_analyses WHERE project_id=?1 ORDER BY created_at DESC LIMIT 1",
+        project_id,
+    )?;
+    let body = json!({
+        "project_id": project_id,
+        "story": story,
+        "visual_bible": bible,
+        "analysis": analysis,
+        "shot": shot,
+        "instruction": instruction.trim()
+    });
+    let prompt = if instruction.trim().is_empty() {
+        "重新规划单个镜头".to_string()
+    } else {
+        format!("重新规划单个镜头：{}", instruction.trim())
+    };
+    let local_id = insert_local_task(
+        &connection,
+        project_id,
+        &NewTask {
+            task_type: "shot_regeneration",
+            shot_id: Some(shot_id),
+            prompt: &prompt,
+            parameters: &body,
+            parent: None,
+            retry_count: 0,
+            input_assets: json!([
+                {"id": shot_id, "role": "shot"},
+                {"id": story["id"], "role": "story"},
+                {"id": bible["id"], "role": "visual_bible"},
+                {"id": analysis["id"], "role": "analysis"}
+            ]),
+        },
+    )?;
+    spawn_remote(
+        state.clone(),
+        project_id.into(),
+        local_id.clone(),
+        "shot_regeneration".into(),
+        format!("/shots/{shot_id}/regenerate"),
+        body,
+        Some(shot_id.into()),
+        prompt,
+    );
+    Ok(json!({"task_id":local_id,"status":"queued"}))
+}
+
 fn get_shot(connection: &Connection, shot_id: &str) -> CoreResult<Value> {
-    let raw: String = connection
+    let (raw, locked): (String, bool) = connection
         .query_row(
-            "SELECT shot_json FROM shots WHERE id=?1",
+            "SELECT shot_json,is_locked FROM shots WHERE id=?1",
             params![shot_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0)),
         )
         .optional()?
         .ok_or(CoreError::NotFound)?;
-    Ok(serde_json::from_str(&raw)?)
+    let mut shot = normalize_shot_payload(serde_json::from_str(&raw)?);
+    shot["is_locked"] = json!(locked);
+    Ok(shot)
 }
 
 fn validate_shot_slot(
@@ -2027,6 +2219,67 @@ fn validate_shot_relations(
             }
         }
     }
+    let story_event_id = value_string(shot, "story_event_id");
+    if !story_event_id.is_empty() {
+        let story = latest_json(
+            connection,
+            "SELECT story_json FROM stories WHERE project_id=?1 ORDER BY version DESC LIMIT 1",
+            project_id,
+        )?;
+        let event_exists = story["events"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|event| value_string(event, "id") == story_event_id);
+        if !event_exists {
+            return Err(CoreError::Invalid(format!(
+                "镜头引用了不存在的故事事件 ID：{story_event_id}"
+            )));
+        }
+    }
+    let music_section_id = value_string(shot, "music_section_id");
+    if !music_section_id.is_empty() {
+        let analysis = latest_json(
+            connection,
+            "SELECT analysis_json FROM audio_analyses WHERE project_id=?1 ORDER BY created_at DESC LIMIT 1",
+            project_id,
+        )?;
+        let section_exists = analysis["sections"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|section| value_string(section, "id") == music_section_id);
+        if !section_exists {
+            return Err(CoreError::Invalid(format!(
+                "镜头引用了不存在的音乐段落 ID：{music_section_id}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_shot_content(shot: &Value) -> CoreResult<()> {
+    for field in [
+        "title",
+        "shot_type",
+        "shot_size",
+        "camera_angle",
+        "camera_motion",
+        "action",
+        "emotion",
+        "composition",
+        "generation_strategy",
+    ] {
+        if value_string(shot, field).trim().is_empty() {
+            return Err(CoreError::Invalid(format!("镜头字段 {field} 不能为空")));
+        }
+    }
+    for field in ["visual_description", "image_prompt", "video_prompt"] {
+        if !shot.get(field).is_some_and(Value::is_string) {
+            return Err(CoreError::Invalid(format!("镜头字段 {field} 必须是文本")));
+        }
+    }
+    string_items(shot.get("continuity_constraints"), "continuity_constraints")?;
     Ok(())
 }
 
@@ -2894,6 +3147,18 @@ fn sync_story_content(
 }
 
 fn validate_visual_content(bible: &Value) -> CoreResult<()> {
+    if !bible["art_style"].is_object()
+        || value_string(&bible["art_style"], "primary")
+            .trim()
+            .is_empty()
+        || value_string(&bible["art_style"], "secondary")
+            .trim()
+            .is_empty()
+    {
+        return Err(CoreError::Invalid(
+            "art_style 必须包含主风格与摄影语言".into(),
+        ));
+    }
     let palette = bible["color_palette"]
         .as_array()
         .ok_or_else(|| CoreError::Invalid("color_palette 必须是数组".into()))?;
@@ -2926,6 +3191,38 @@ fn validate_visual_content(bible: &Value) -> CoreResult<()> {
                     "{field} 的 ID 和名称不能为空或重复"
                 )));
             }
+            for list_field in [
+                "appearance",
+                "personality",
+                "costume",
+                "hairstyle",
+                "body_features",
+                "locked_traits",
+                "motifs",
+                "continuity",
+            ] {
+                if let Some(value) = entry.get(list_field) {
+                    string_items(Some(value), &format!("{field}.{list_field}"))?;
+                }
+            }
+            for string_field in [
+                "role",
+                "description",
+                "age_appearance",
+                "emotional_expression",
+                "prompt",
+                "negative_prompt",
+                "lighting",
+                "base_prompt",
+            ] {
+                if let Some(value) = entry.get(string_field) {
+                    if !value.is_string() {
+                        return Err(CoreError::Invalid(format!(
+                            "{field}.{string_field} 必须是文本"
+                        )));
+                    }
+                }
+            }
         }
     }
     if value_string(bible, "global_prompt").trim().is_empty() {
@@ -2957,6 +3254,27 @@ fn sync_visual_content(connection: &Connection, project_id: &str, bible: &Value)
                 "arc": ""
             })
         });
+        for key in [
+            "appearance",
+            "personality",
+            "costume",
+            "hairstyle",
+            "body_features",
+        ] {
+            if let Some(items) = character.get(key).and_then(Value::as_array) {
+                payload[key] = Value::Array(items.clone());
+            }
+        }
+        for key in [
+            "age_appearance",
+            "emotional_expression",
+            "prompt",
+            "negative_prompt",
+        ] {
+            if let Some(text) = character.get(key).and_then(Value::as_str) {
+                payload[key] = json!(text);
+            }
+        }
         payload["name"] = json!(value_string(character, "name"));
         payload["description"] = json!(value_string(character, "description"));
         payload["appearance"] = value_array(character.get("appearance"));
@@ -2965,13 +3283,14 @@ fn sync_visual_content(connection: &Connection, project_id: &str, bible: &Value)
             payload["role"] = json!(value_string(character, "role"));
         }
         connection.execute(
-            "INSERT INTO characters(id,project_id,name,description,appearance_json,personality_json,costume_json,reference_asset_id,character_json,status,is_locked) VALUES(?1,?2,?3,?4,?5,'[]',?6,?7,?8,'draft',0) ON CONFLICT(id) DO UPDATE SET name=excluded.name,description=excluded.description,appearance_json=excluded.appearance_json,costume_json=excluded.costume_json,reference_asset_id=COALESCE(characters.reference_asset_id,excluded.reference_asset_id),character_json=excluded.character_json WHERE characters.project_id=excluded.project_id",
+            "INSERT INTO characters(id,project_id,name,description,appearance_json,personality_json,costume_json,reference_asset_id,character_json,status,is_locked) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'draft',0) ON CONFLICT(id) DO UPDATE SET name=excluded.name,description=excluded.description,appearance_json=excluded.appearance_json,personality_json=excluded.personality_json,costume_json=excluded.costume_json,reference_asset_id=COALESCE(characters.reference_asset_id,excluded.reference_asset_id),character_json=excluded.character_json WHERE characters.project_id=excluded.project_id",
             params![
                 character_id,
                 project_id,
                 value_string(character, "name"),
                 value_string(character, "description"),
                 value_array(character.get("appearance")).to_string(),
+                value_array(payload.get("personality")).to_string(),
                 value_array(character.get("costume")).to_string(),
                 character.get("reference_asset_id").and_then(Value::as_str),
                 payload.to_string()
@@ -3189,7 +3508,15 @@ pub fn update_shot(
         )
         .optional()?
         .ok_or(CoreError::NotFound)?;
-    let mut shot: Value = serde_json::from_str(&raw)?;
+    let mut shot: Value = normalize_shot_payload(serde_json::from_str(&raw)?);
+    let content_changed = patch
+        .as_object()
+        .map(|object| {
+            object
+                .keys()
+                .any(|key| key != "is_locked" && key != "status")
+        })
+        .unwrap_or(false);
     merge_patch(
         &mut shot,
         &patch,
@@ -3201,6 +3528,7 @@ pub fn update_shot(
             "shot_size",
             "camera_angle",
             "camera_motion",
+            "composition",
             "action",
             "emotion",
             "visual_description",
@@ -3208,6 +3536,9 @@ pub fn update_shot(
             "video_prompt",
             "generation_strategy",
             "continuity_constraints",
+            "shot_type",
+            "story_event_id",
+            "music_section_id",
             "characters",
             "locations",
             "status",
@@ -3224,6 +3555,9 @@ pub fn update_shot(
     let end = shot["end_time"].as_f64().unwrap_or(f64::NAN);
     validate_shot_slot(&connection, shot_id, &storyboard_id, start, end)?;
     validate_shot_relations(&connection, project_id, &shot)?;
+    if content_changed {
+        validate_shot_content(&shot)?;
+    }
     let locked = shot
         .get("is_locked")
         .and_then(Value::as_bool)
@@ -3297,6 +3631,7 @@ fn board_shots(connection: &Connection, storyboard_id: &str) -> CoreResult<Vec<V
         .query_map(params![storyboard_id], |row| row.get::<_, String>(0))?
         .filter_map(Result::ok)
         .filter_map(|raw| serde_json::from_str(&raw).ok())
+        .map(normalize_shot_payload)
         .collect();
     Ok(rows)
 }
