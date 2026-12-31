@@ -20,6 +20,7 @@ from .schemas import GenerateImageRequest, GenerateVideoRequest
 class ModelAdapter(ABC):
     model_id: str
     model_type: str
+    poll_interval_seconds = 0.25
 
     @abstractmethod
     async def get_capabilities(self) -> dict[str, Any]: ...
@@ -252,7 +253,7 @@ async def run_adapter(
             if not isinstance(value, (int, float)):
                 value = 55 if status == "running" else 35
             await progress(max(5.0, min(90.0, float(value))), str(state.get("stage") or status), "模型正在生成" if status == "running" else "等待模型队列")
-            await asyncio.sleep(0.25)
+            await asyncio.sleep(adapter.poll_interval_seconds)
     except asyncio.CancelledError:
         if not provider_terminal:
             await _cancel_provider(adapter, task_id)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import http.client
 import json
 import os
 import re
@@ -17,12 +18,29 @@ from typing import Any, Callable
 from .adapters import ModelAdapter, run_adapter
 from .comfy import ComfyUIAdapter, default_image_workflow, validate_workflow
 from .errors import ServiceError
+from .modelscope_aigc import ModelScopeAIGCAdapter
 from .protocol import new_id, utc_now
 from .schemas import GenerateImageRequest, GenerateVideoRequest, ModelRegisterRequest, ModelUpdateRequest
 
 
 _ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 _QUALITY_RANK = {"draft": 0, "standard": 1, "cinematic": 2}
+_MAX_MODEL_RESPONSE_BYTES = 8_000_000
+
+
+def _content_text(value: Any) -> str:
+    """Return only user-visible answer text from an OpenAI-compatible content field."""
+    if isinstance(value, str):
+        return value
+    if not isinstance(value, list):
+        return ""
+    parts: list[str] = []
+    for part in value:
+        if isinstance(part, str):
+            parts.append(part)
+        elif isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
+            parts.append(part["text"])
+    return "".join(parts)
 
 
 def available_vram_gb() -> float:
@@ -93,10 +111,12 @@ class RegisteredModel:
     expected_latency_seconds: float = 0.0
     min_vram_gb: float = 0.0
     license_name: str = ""
+    generation_mode: str | None = None
 
 
 class OpenAICompatibleTextAdapter(ModelAdapter):
     model_type = "text"
+    request_timeout_seconds = 20.0
 
     def __init__(self, record: RegisteredModel):
         self.record = record
@@ -149,9 +169,9 @@ class OpenAICompatibleTextAdapter(ModelAdapter):
         )
         try:
             opener = urllib.request.build_opener(_RejectRedirects())
-            with opener.open(request, timeout=20) as response:
-                raw = response.read(8_000_001)
-            if len(raw) > 8_000_000:
+            with opener.open(request, timeout=self.request_timeout_seconds) as response:
+                raw = response.read(_MAX_MODEL_RESPONSE_BYTES + 1)
+            if len(raw) > _MAX_MODEL_RESPONSE_BYTES:
                 raise ServiceError("MODEL_UNAVAILABLE", "模型响应超过 8 MB 安全上限", 502)
             return json.loads(raw.decode("utf-8"))
         except urllib.error.HTTPError as exc:
@@ -164,8 +184,116 @@ class OpenAICompatibleTextAdapter(ModelAdapter):
             ) from exc
         except (TimeoutError, socket.timeout) as exc:
             raise ServiceError("MODEL_TIMEOUT", "模型服务请求超时", 504) from exc
-        except (urllib.error.URLError, ValueError) as exc:
+        except (urllib.error.URLError, OSError, ValueError) as exc:
             raise ServiceError("MODEL_UNAVAILABLE", "无法连接或解析模型服务响应", 503) from exc
+
+    def _request_stream_sync(self, payload: dict[str, Any]) -> str:
+        """Consume an OpenAI-compatible SSE response and return final answer text only."""
+        headers = {
+            "Accept": "text/event-stream",
+            "Content-Type": "application/json",
+            **self._authorization(),
+        }
+        request = urllib.request.Request(
+            f"{self.record.endpoint}/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            opener = urllib.request.build_opener(_RejectRedirects())
+            with opener.open(request, timeout=self.request_timeout_seconds) as response:
+                content_type = response.headers.get_content_type()
+                if content_type == "application/json":
+                    raw = response.read(_MAX_MODEL_RESPONSE_BYTES + 1)
+                    if len(raw) > _MAX_MODEL_RESPONSE_BYTES:
+                        raise ServiceError("MODEL_UNAVAILABLE", "模型响应超过 8 MB 安全上限", 502)
+                    return self._completion_text(json.loads(raw.decode("utf-8")))
+
+                parts: list[str] = []
+                data_lines: list[str] = []
+                total_bytes = 0
+                done = False
+
+                def consume_event() -> bool:
+                    nonlocal data_lines, done
+                    if not data_lines:
+                        return False
+                    data = "\n".join(data_lines)
+                    data_lines = []
+                    if data.strip() == "[DONE]":
+                        done = True
+                        return True
+                    try:
+                        event = json.loads(data)
+                    except json.JSONDecodeError as exc:
+                        raise ServiceError("MODEL_UNAVAILABLE", "模型流式响应包含无效 JSON", 502) from exc
+                    if not isinstance(event, dict):
+                        raise ServiceError("MODEL_UNAVAILABLE", "模型流式响应格式无效", 502)
+                    if event.get("error") is not None:
+                        raise ServiceError("MODEL_UNAVAILABLE", "模型服务在流式响应中返回错误", 502)
+                    choices = event.get("choices")
+                    if not isinstance(choices, list):
+                        return False
+                    if not choices:
+                        return False
+                    choice = choices[0]
+                    if not isinstance(choice, dict):
+                        raise ServiceError("MODEL_UNAVAILABLE", "模型流式响应缺少有效 choice", 502)
+                    delta = choice.get("delta")
+                    if not isinstance(delta, dict):
+                        delta = choice.get("message")
+                    if isinstance(delta, dict):
+                        # reasoning_content is intentionally ignored: it is not the final answer
+                        # and must not be persisted as story output or task logs.
+                        text = _content_text(delta.get("content"))
+                        if text:
+                            parts.append(text)
+                    return False
+
+                while not done:
+                    raw_line = response.readline()
+                    if not raw_line:
+                        break
+                    total_bytes += len(raw_line)
+                    if total_bytes > _MAX_MODEL_RESPONSE_BYTES:
+                        raise ServiceError("MODEL_UNAVAILABLE", "模型响应超过 8 MB 安全上限", 502)
+                    line = raw_line.decode("utf-8").rstrip("\r\n")
+                    if not line:
+                        consume_event()
+                    elif line.startswith(":"):
+                        continue
+                    elif line.startswith("data:"):
+                        data_lines.append(line[5:].lstrip())
+                if not done:
+                    consume_event()
+                return "".join(parts)
+        except urllib.error.HTTPError as exc:
+            detail = exc.read(500).decode("utf-8", errors="replace")
+            raise ServiceError(
+                "MODEL_UNAVAILABLE",
+                f"模型服务返回 HTTP {exc.code}",
+                502,
+                {"provider_status": exc.code, "provider_message": detail},
+            ) from exc
+        except (TimeoutError, socket.timeout) as exc:
+            raise ServiceError("MODEL_TIMEOUT", "模型服务请求超时", 504) from exc
+        except (urllib.error.URLError, OSError, http.client.HTTPException, UnicodeDecodeError, ValueError) as exc:
+            raise ServiceError("MODEL_UNAVAILABLE", "无法连接或解析模型服务响应", 503) from exc
+
+    @staticmethod
+    def _completion_text(response: Any) -> str:
+        try:
+            content = response["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise ServiceError("MODEL_UNAVAILABLE", "模型响应缺少 choices[0].message.content", 502) from exc
+        text = _content_text(content)
+        if not text.strip():
+            raise ServiceError("MODEL_UNAVAILABLE", "模型响应没有最终回答内容", 502)
+        return text
+
+    def _chat_completion_sync(self, payload: dict[str, Any]) -> Any:
+        return self._request_sync("POST", "/chat/completions", payload)
 
     async def test_connection(self) -> dict[str, Any]:
         response = await asyncio.to_thread(self._request_sync, "GET", "/models")
@@ -188,11 +316,10 @@ class OpenAICompatibleTextAdapter(ModelAdapter):
         payload: dict[str, Any] = {"model": self.record.model_name, "messages": messages}
         if isinstance(request.get("temperature"), (int, float)):
             payload["temperature"] = request["temperature"]
-        response = await asyncio.to_thread(self._request_sync, "POST", "/chat/completions", payload)
-        try:
-            content = response["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError) as exc:
-            raise ServiceError("MODEL_UNAVAILABLE", "模型响应缺少 choices[0].message.content", 502) from exc
+        response = await asyncio.to_thread(self._chat_completion_sync, payload)
+        content = response if isinstance(response, str) else self._completion_text(response)
+        if not content.strip():
+            raise ServiceError("MODEL_UNAVAILABLE", "模型响应没有最终回答内容", 502)
         task_id = new_id()
         result = {"task_id": task_id, "status": "completed", "text": content, "model_id": self.model_id}
         self._results[task_id] = result
@@ -208,6 +335,26 @@ class OpenAICompatibleTextAdapter(ModelAdapter):
         if not result:
             raise ServiceError("TASK_NOT_FOUND", "模型任务不存在", 404)
         return result
+
+
+class ModelScopeTextAdapter(OpenAICompatibleTextAdapter):
+    """ModelScope API-Inference chat adapter with reasoning-stream aggregation."""
+
+    request_timeout_seconds = 180.0
+
+    async def get_capabilities(self) -> dict[str, Any]:
+        capability = await super().get_capabilities()
+        capability.update(
+            {
+                "description": f"魔塔 API-Inference 文本模型 · {self.record.model_name}",
+                "transport": "openai_compatible_sse",
+                "reasoning_content_handling": "ignored",
+            }
+        )
+        return capability
+
+    def _chat_completion_sync(self, payload: dict[str, Any]) -> str:
+        return self._request_stream_sync({**payload, "stream": True})
 
 
 class ModelRegistry:
@@ -246,6 +393,14 @@ class ModelRegistry:
         return _validated_endpoint(endpoint), credential_env
 
     def _adapter(self, record: RegisteredModel) -> ModelAdapter:
+        if record.adapter_type == "modelscope":
+            if record.model_type == "text":
+                return ModelScopeTextAdapter(record)
+            adapter = self._adapters.get(record.id)
+            if adapter is None:
+                adapter = ModelScopeAIGCAdapter(record, self.ffprobe)
+                self._adapters[record.id] = adapter
+            return adapter
         if record.adapter_type != "comfyui":
             return OpenAICompatibleTextAdapter(record)
         adapter = self._adapters.get(record.id)
@@ -309,8 +464,9 @@ class ModelRegistry:
             workflow = workflow if workflow is not None else default_image_workflow()
             validate_workflow(workflow, payload.model_type)
         stamp = utc_now()
+        id_prefix = {"comfyui": "comfy", "modelscope": "modelscope"}.get(payload.adapter_type, "http-llm")
         record = RegisteredModel(
-            id=f"{'comfy' if payload.adapter_type == 'comfyui' else 'http-llm'}-{new_id()[:8]}", name=payload.name.strip(), provider=payload.provider.strip(),
+            id=f"{id_prefix}-{new_id()[:8]}", name=payload.name.strip(), provider=payload.provider.strip(),
             model_type=payload.model_type, model_version=payload.model_version.strip(), deployment_type=payload.deployment_type,
             endpoint=endpoint, model_name=payload.model_name.strip(), credential_env=credential_env,
             enabled=payload.enabled, created_at=stamp, updated_at=stamp,
@@ -318,6 +474,7 @@ class ModelRegistry:
             quality_tier=payload.quality_tier, estimated_cost_usd=payload.estimated_cost_usd,
             expected_latency_seconds=payload.expected_latency_seconds,
             min_vram_gb=payload.min_vram_gb, license_name=payload.license_name,
+            generation_mode=payload.generation_mode,
         )
         self._records[record.id] = record
         self._save()
@@ -328,6 +485,14 @@ class ModelRegistry:
         if not record:
             raise ServiceError("MODEL_UNAVAILABLE", "只有已注册的外部模型可以修改", 409)
         changes = payload.model_dump(exclude_unset=True)
+        missing = object()
+        generation_mode = changes.pop("generation_mode", missing)
+        next_generation_mode = record.generation_mode if generation_mode is missing else generation_mode
+        if record.adapter_type == "modelscope" and record.model_type == "video":
+            if next_generation_mode not in {"image_to_video", "text_to_video"}:
+                raise ServiceError("INVALID_REQUEST", "魔塔视频模型必须保留 text_to_video 或 image_to_video 模式", 422)
+        elif next_generation_mode is not None:
+            raise ServiceError("INVALID_REQUEST", "generation_mode 只适用于魔塔视频模型", 422)
         endpoint = changes.get("endpoint")
         endpoint = record.endpoint if endpoint is None else endpoint
         credential_env = changes.get("credential_env", record.credential_env) or None
@@ -351,12 +516,14 @@ class ModelRegistry:
             record.deployment_type,
             record.credential_env,
             record.adapter_type,
+            record.generation_mode,
             json.dumps(record.workflow_json, ensure_ascii=False, sort_keys=True) if record.workflow_json is not None else None,
         )
         for key, value in changes.items():
             if key not in {"endpoint", "credential_env"} and value is not None:
                 setattr(record, key, value.strip() if isinstance(value, str) else value)
         record.endpoint, record.credential_env, record.updated_at = endpoint, credential_env, utc_now()
+        record.generation_mode = next_generation_mode
         if next_workflow is not None and record.workflow_json is None:
             record.workflow_json = next_workflow
         if not record.enabled or previous_connection != (
@@ -365,6 +532,7 @@ class ModelRegistry:
             record.deployment_type,
             record.credential_env,
             record.adapter_type,
+            record.generation_mode,
             json.dumps(record.workflow_json, ensure_ascii=False, sort_keys=True) if record.workflow_json is not None else None,
         ):
             self._loaded.discard(model_id)

@@ -267,6 +267,19 @@ describe("browser dependency impact preview", () => {
     expect((await mockInvoke("model_get", { model_id: id })).success).toBe(false);
   });
 
+  it("registers ModelScope text and AIGC models in browser preview", async () => {
+    const registered = await mockInvoke<Record<string, unknown>>("model_register", { input: { name: "魔塔流式推理模型", provider: "ModelScope 魔塔", model_type: "text", adapter_type: "modelscope", deployment_type: "cloud", endpoint: "https://api-inference.modelscope.cn/v1", model_name: "Tencent-Hunyuan/Hy4.1-flash", credential_env: "MODELSCOPE_API_KEY" } });
+    expect(registered.success).toBe(true);
+    expect(registered.data).toMatchObject({ adapter_type: "modelscope", registered: true, credential_env: "MODELSCOPE_API_KEY", capabilities: { transport: "openai_compatible_sse", reasoning_content_handling: "ignored", description: expect.stringContaining("魔塔 API-Inference") } });
+    expect(String(registered.data?.id)).toMatch(/^modelscope-/);
+    const image = await mockInvoke<Record<string, unknown>>("model_register", { input: { name: "魔塔文生图", provider: "ModelScope 魔塔", model_type: "image", adapter_type: "modelscope", deployment_type: "cloud", endpoint: "https://api-inference.modelscope.cn", model_name: "Qwen/Qwen-Image", credential_env: "MODELSCOPE_API_KEY" } });
+    expect(image.data).toMatchObject({ generation_mode: null, capabilities: { supported_tasks: ["text_to_image"], supports_negative_prompt: true, supports_seed: true, async_task_type: "image_generation" } });
+    const video = await mockInvoke<Record<string, unknown>>("model_register", { input: { name: "魔塔图生视频", provider: "ModelScope 魔塔", model_type: "video", adapter_type: "modelscope", generation_mode: "image_to_video", deployment_type: "cloud", endpoint: "https://api-inference.modelscope.cn", model_name: "video-model", credential_env: "MODELSCOPE_API_KEY" } });
+    expect(video.data).toMatchObject({ generation_mode: "image_to_video", capabilities: { supported_tasks: ["image_to_video"], supports_reference_images: true, async_task_type: "video_generation" } });
+    const invalid = await mockInvoke("model_register", { input: { name: "缺少模式", provider: "ModelScope 魔塔", model_type: "video", adapter_type: "modelscope", endpoint: "https://api-inference.modelscope.cn", model_name: "x" } });
+    expect(invalid).toMatchObject({ success: false, error: { code: "INVALID_REQUEST" } });
+  });
+
   it("routes browser preview requests by tier and cost without silently downgrading", async () => {
     const registered = await mockInvoke<Record<string, unknown>>("model_register", { input: { name: "预览标准图像模型", provider: "Preview", model_type: "image", adapter_type: "comfyui", deployment_type: "local", endpoint: "http://127.0.0.1:8188", model_name: "preview.safetensors", quality_tier: "standard", estimated_cost_usd: 0.6, expected_latency_seconds: 5, min_vram_gb: 2, license_name: "Preview License" } });
     expect(registered.data).toMatchObject({ quality_tier: "standard", estimated_cost_usd: 0.6, min_vram_gb: 2, license_name: "Preview License" });

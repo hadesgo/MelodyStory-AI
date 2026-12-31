@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from app.config import Settings
 from app.errors import ServiceError
 from app.main import create_app
-from app.model_registry import OpenAICompatibleTextAdapter, RegisteredModel
+from app.model_registry import ModelScopeTextAdapter, OpenAICompatibleTextAdapter, RegisteredModel
 
 
 HEADERS = {"X-Session-Token": "model-session"}
@@ -51,6 +51,67 @@ class OpenAICompatibleHandler(BaseHTTPRequestHandler):
             self._json(200, {"choices": [{"message": {"content": "校准后的模型响应"}}]})
             return
         self._json(404, {"error": "not found"})
+
+
+class ModelScopeHandler(BaseHTTPRequestHandler):
+    authorization: str | None = None
+    requests: list[dict] = []
+
+    def log_message(self, format, *args):  # noqa: A002
+        return None
+
+    def _json(self, status: int, payload: dict):
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        if self.headers.get("Authorization") != self.authorization:
+            self._json(401, {"error": "unauthorized"})
+            return
+        if self.path == "/v1/models":
+            self._json(200, {"data": [{"id": "Tencent-Hunyuan/Hy4.1-flash"}, {"id": "other-model"}]})
+            return
+        self._json(404, {"error": "not found"})
+
+    def do_POST(self):
+        if self.headers.get("Authorization") != self.authorization:
+            self._json(401, {"error": "unauthorized"})
+            return
+        length = int(self.headers.get("Content-Length", "0"))
+        payload = json.loads(self.rfile.read(length))
+        self.__class__.requests.append(payload)
+        if self.path != "/v1/chat/completions" or payload.get("stream") is not True:
+            self._json(400, {"error": "stream required"})
+            return
+
+        if payload.get("model") == "json-fallback":
+            self._json(200, {"choices": [{"message": {"content": "兼容的非流式回答"}}]})
+            return
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.end_headers()
+
+        def event(delta: dict, finish_reason: str | None = None):
+            chunk = {"choices": [{"delta": delta, "finish_reason": finish_reason}]}
+            self.wfile.write(("data: " + json.dumps(chunk, ensure_ascii=False) + "\r\n\r\n").encode("utf-8"))
+            self.wfile.flush()
+
+        self.wfile.write(b": keep-alive\r\n\r\n")
+        event({"role": "assistant", "reasoning_content": "这段推理不能进入最终故事。", "content": None})
+        if payload.get("model") == "only-reasoning":
+            event({"reasoning_content": "继续推理"})
+            event({}, "stop")
+        else:
+            event({"reasoning_content": None, "content": "{\"answer\":"})
+            event({"content": "\"魔塔最终答案\"}"})
+            event({"content": ""}, "stop")
+        self.wfile.write(b"data: [DONE]\r\n\r\n")
+        self.wfile.flush()
 
 
 def test_register_test_load_invoke_and_remove_openai_compatible_model(tmp_path, monkeypatch):
@@ -120,6 +181,88 @@ def test_register_test_load_invoke_and_remove_openai_compatible_model(tmp_path, 
             )
             assert queried.status_code == 422
             assert queried.json()["error"]["code"] == "INVALID_REQUEST"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_modelscope_adapter_streams_reasoning_and_returns_only_final_answer(tmp_path, monkeypatch):
+    secret = "test-only-modelscope-token"
+    monkeypatch.setenv("MELODYSTORY_TEST_MODELSCOPE_KEY", secret)
+    ModelScopeHandler.authorization = f"Bearer {secret}"
+    ModelScopeHandler.requests = []
+    server = ThreadingHTTPServer(("127.0.0.1", 0), ModelScopeHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        app = create_app(Settings("model-session", tmp_path / "state", "ffmpeg", "ffprobe", 1))
+        with TestClient(app) as client:
+            registered = client.post(
+                "/api/v1/models/register",
+                headers=HEADERS,
+                json={
+                    "name": "魔塔推理模型",
+                    "provider": "ModelScope 魔塔",
+                    "model_type": "text",
+                    "adapter_type": "modelscope",
+                    "deployment_type": "local",
+                    "endpoint": f"http://127.0.0.1:{server.server_port}/v1",
+                    "model_name": "Tencent-Hunyuan/Hy4.1-flash",
+                    "credential_env": "MELODYSTORY_TEST_MODELSCOPE_KEY",
+                },
+            )
+            assert registered.status_code == 200, registered.text
+            model = registered.json()["data"]
+            model_id = model["id"]
+            assert model_id.startswith("modelscope-")
+            assert model["adapter_type"] == "modelscope"
+            assert secret not in registered.text
+            capability = client.get(f"/api/v1/models/{model_id}/capabilities", headers=HEADERS).json()["data"]
+            assert capability["supported_inputs"] == ["text"]
+            assert capability["transport"] == "openai_compatible_sse"
+            assert "魔塔 API-Inference" in capability["description"]
+
+            loaded = client.post(f"/api/v1/models/{model_id}/load", headers=HEADERS)
+            assert loaded.status_code == 200, loaded.text
+            assert loaded.json()["data"]["loaded"] is True
+
+            text = asyncio.run(app.state.model_registry.complete_text(model_id, [{"role": "user", "content": "生成故事"}]))
+            assert text == '{"answer":"魔塔最终答案"}'
+            sent = ModelScopeHandler.requests[-1]
+            assert sent["model"] == "Tencent-Hunyuan/Hy4.1-flash"
+            assert sent["stream"] is True
+            assert sent["messages"] == [{"role": "user", "content": "生成故事"}]
+
+            persisted = (tmp_path / "state" / "models.json").read_text("utf-8")
+            assert secret not in persisted
+            assert '"adapter_type": "modelscope"' in persisted
+
+            invalid = client.post(
+                "/api/v1/models/register", headers=HEADERS,
+                json={
+                    "name": "缺少视频模式", "provider": "ModelScope 魔塔", "model_type": "video",
+                    "adapter_type": "modelscope", "endpoint": "https://api-inference.modelscope.cn", "model_name": "x",
+                },
+            )
+            assert invalid.status_code == 422
+            assert invalid.json()["error"]["code"] == "INVALID_SCHEMA"
+
+        def record(model_name: str) -> RegisteredModel:
+            return RegisteredModel(
+                id=f"modelscope-{model_name}", name=model_name, provider="ModelScope 魔塔", model_type="text",
+                model_version="", deployment_type="local", endpoint=f"http://127.0.0.1:{server.server_port}/v1",
+                model_name=model_name, credential_env="MELODYSTORY_TEST_MODELSCOPE_KEY", enabled=True,
+                created_at="2026-01-01T00:00:00Z", updated_at="2026-01-01T00:00:00Z", adapter_type="modelscope",
+            )
+
+        fallback = asyncio.run(ModelScopeTextAdapter(record("json-fallback")).submit({"prompt": "兼容测试"}))
+        assert fallback["text"] == "兼容的非流式回答"
+
+        with pytest.raises(ServiceError) as error:
+            asyncio.run(ModelScopeTextAdapter(record("only-reasoning")).submit({"prompt": "只返回推理"}))
+        assert error.value.code == "MODEL_UNAVAILABLE"
+        assert "最终回答" in error.value.message
     finally:
         server.shutdown()
         server.server_close()

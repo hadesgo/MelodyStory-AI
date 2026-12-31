@@ -536,7 +536,7 @@ class ModelRegisterRequest(StrictModel):
     name: str = Field(min_length=1, max_length=80)
     provider: str = Field(min_length=1, max_length=80)
     model_type: Literal["text", "image", "video"] = "text"
-    adapter_type: Literal["openai_compatible", "comfyui"] = "openai_compatible"
+    adapter_type: Literal["openai_compatible", "modelscope", "comfyui"] = "openai_compatible"
     model_version: str = Field(default="", max_length=80)
     deployment_type: Literal["cloud", "local"] = "cloud"
     endpoint: str = Field(min_length=4, max_length=500)
@@ -549,11 +549,12 @@ class ModelRegisterRequest(StrictModel):
     expected_latency_seconds: float = Field(default=0, ge=0, le=86400)
     min_vram_gb: float = Field(default=0, ge=0, le=512)
     license_name: str = Field(default="", max_length=120)
+    generation_mode: Literal["image_to_video", "text_to_video"] | None = None
 
     @model_validator(mode="after")
     def validate_adapter(self):
         if self.adapter_type == "openai_compatible" and self.model_type != "text":
-            raise ValueError("OpenAI 兼容协议当前只支持文本模型")
+            raise ValueError("通用 OpenAI 兼容适配器只支持文本模型；魔塔 AIGC 请使用 modelscope 适配器")
         if self.adapter_type == "comfyui" and self.model_type == "text":
             raise ValueError("ComfyUI 适配器只支持图像和视频模型")
         if self.workflow_json is not None:
@@ -563,6 +564,13 @@ class ModelRegisterRequest(StrictModel):
                 raise ValueError("workflow_json 不能超过 1 MB")
         if self.adapter_type == "comfyui" and self.model_type == "video" and not self.workflow_json:
             raise ValueError("视频工作流必须显式注册 workflow_json")
+        if self.adapter_type == "modelscope":
+            if self.model_type == "video" and self.generation_mode is None:
+                raise ValueError("魔塔视频模型必须显式登记 text_to_video 或 image_to_video")
+            if self.model_type != "video" and self.generation_mode is not None:
+                raise ValueError("generation_mode 只适用于魔塔视频模型")
+        elif self.generation_mode is not None:
+            raise ValueError("generation_mode 只适用于魔塔视频模型")
         return self
 
 
@@ -581,3 +589,4 @@ class ModelUpdateRequest(StrictModel):
     expected_latency_seconds: float | None = Field(default=None, ge=0, le=86400)
     min_vram_gb: float | None = Field(default=None, ge=0, le=512)
     license_name: str | None = Field(default=None, max_length=120)
+    generation_mode: Literal["image_to_video", "text_to_video"] | None = None

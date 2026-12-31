@@ -54,7 +54,7 @@ Python FastAPI
 Model Adapters
    │
    ├── Local LLM
-   ├── Cloud LLM
+   ├── Cloud LLM / ModelScope API-Inference
    ├── Image Models
    ├── Video Models
    ├── Audio Models
@@ -605,7 +605,63 @@ interface ProjectSettings {
 
 ### POST /models/register
 
-注册外部模型。文本模型使用 `adapter_type = "openai_compatible"`、`model_type = "text"`；图像与视频模型使用 `adapter_type = "comfyui"`、`model_type = "image" | "video"`。ComfyUI 示例：
+注册外部模型。通用文本模型使用 `adapter_type = "openai_compatible"`、`model_type = "text"`；ModelScope 魔塔 API-Inference 模型使用 `adapter_type = "modelscope"`，按能力登记为 `text`、`image` 或 `video`。魔塔视频模型必须同时给出 `generation_mode = "text_to_video" | "image_to_video"`，非视频模型不得带该字段。ComfyUI 图像与视频模型使用 `adapter_type = "comfyui"`、`model_type = "image" | "video"`。魔塔文本预设示例：
+
+```json
+{
+  "name": "魔塔 Hy4.1 Flash 故事引擎",
+  "provider": "ModelScope 魔塔",
+  "model_type": "text",
+  "adapter_type": "modelscope",
+  "deployment_type": "cloud",
+  "endpoint": "https://api-inference.modelscope.cn/v1",
+  "model_name": "Tencent-Hunyuan/Hy4.1-flash",
+  "credential_env": "MODELSCOPE_API_KEY",
+  "enabled": true,
+  "quality_tier": "standard",
+  "estimated_cost_usd": null
+}
+```
+
+`credential_env` 只保存环境变量名，服务进程从环境读取 `MODELSCOPE_API_KEY`，响应体和 `models.json` 均不保存真实令牌。魔塔适配器向 `/chat/completions` 发送 `stream = true`，接受 `text/event-stream` 并只拼接 `choices[0].delta.content`；`reasoning_content` 会被忽略，不会进入最终文本、任务结果或日志。仅返回推理而没有最终回答、流内错误、无效 JSON、超过 8 MB 或 HTTP 非成功状态都会明确失败。服务若忽略流式参数并返回 `application/json`，适配器仍按一次完整 Chat Completions 响应解析。模型 ID 必须填写魔塔 API-Inference 当前支持且账号可调用的值，预设不代表平台已保证该模型持续在线或免费配额。
+
+魔塔 AIGC 图像与视频示例：
+
+```json
+{
+  "name": "魔塔 Qwen-Image 关键帧",
+  "provider": "ModelScope 魔塔",
+  "model_type": "image",
+  "adapter_type": "modelscope",
+  "deployment_type": "cloud",
+  "endpoint": "https://api-inference.modelscope.cn",
+  "model_name": "Qwen/Qwen-Image",
+  "credential_env": "MODELSCOPE_API_KEY",
+  "enabled": true,
+  "generation_mode": null
+}
+```
+
+```json
+{
+  "name": "魔塔图生视频",
+  "provider": "ModelScope 魔塔",
+  "model_type": "video",
+  "adapter_type": "modelscope",
+  "generation_mode": "image_to_video",
+  "deployment_type": "cloud",
+  "endpoint": "https://api-inference.modelscope.cn",
+  "model_name": "按当前魔塔 AIGC 模型页填写",
+  "credential_env": "MODELSCOPE_API_KEY",
+  "enabled": true
+}
+```
+
+魔塔图像适配器只声明 `text_to_image`，将请求的宽高、随机种子、反向提示词及可选 `steps`、`guidance` 转为 `/v1/images/generations` 载荷，并发送 `X-ModelScope-Async-Mode: true`。视频适配器只暴露登记的 `text_to_video` 或 `image_to_video` 能力，向 `/v1/videos/generations` 发送提示词、`size`、整数秒 `duration`、种子及可选参数；图生视频额外发送 `media = [{type: "image", url: "data:image/...;base64,..."}]`，关键帧必须位于项目根目录内、可解码、为 PNG/JPEG/WebP 且不超过 32 MB。项目相对路径、本地绝对路径和原始文件都不会发送给上游。
+
+提交成功后适配器按任务类型携带 `X-ModelScope-Task-Type: image_generation | video_generation` 查询 `/v1/tasks/{task_id}`，后台轮询间隔为 5 秒，避免远端的慢任务被高频状态请求触发限流。图像成功读取 `output_images[0]`，视频成功读取 `outputs.url`；下载地址只接受 HTTPS，本机测试服务可例外使用 loopback HTTP，且下载请求不携带魔塔 Bearer 凭证、不跟随重定向。图像下载上限 32 MB，经 Pillow 重新解码并记录实际宽高；视频下载上限 512 MB，文件头必须是 MP4/WebM，并经 FFprobe 读取实际宽高、时长、帧率和可播放编码。上游 `FAILED`、未知状态、空产物、损坏文件或越界输出均返回 `MODEL_UNAVAILABLE` 并清理本次半成品。官方当前公开文档未定义任务取消确认接口，因此运行中取消返回 `TASK_CANCEL_FAILED`；这不影响任务失败后的显式重试，重试会创建新的远端任务。
+
+ComfyUI 示例：
 
 ```json
 {
@@ -638,13 +694,13 @@ interface ProjectSettings {
 
 ### POST /models/{model_id}/load
 
-文本模型通过 `/models`、ComfyUI 模型通过 `/system_stats` 验证地址与凭证，并标记为已加载。注册模型不会自动加载；故事生成、局部重写、图像和视频生成都只接受对应类型、已加载且启用的模型。每次 Python 服务重启后需要重新加载外部模型，避免在未验证连接状态时静默调用。
+通用 OpenAI 兼容与魔塔模型通过 `/v1/models`、ComfyUI 模型通过 `/system_stats` 验证地址与凭证，并标记为已加载。注册模型不会自动加载；故事生成、局部重写、图像和视频生成都只接受对应类型、已加载且启用的模型。每次 Python 服务重启后需要重新加载外部模型，避免在未验证连接状态时静默调用。
 
 ### POST /models/{model_id}/unload
 
 卸载外部模型。后续新提交的后台任务会返回 `MODEL_UNAVAILABLE`；卸载前已经进入模型适配器的 HTTP 调用可能最多运行到适配器超时，并按其正常结果或错误结束。
 
-模型适配器不跟随 HTTP 重定向。注册、测试、加载、文本调用以及 ComfyUI 的工作流提交、上传、轮询和结果下载只要收到 `3xx` 就按 `MODEL_UNAVAILABLE` 失败，Bearer 凭证不会发送到重定向目标。ComfyUI 取消会调用 `/interrupt` 并把该 `prompt_id` 从 `/queue` 删除；取消失败不会伪造完成结果。
+模型适配器不跟随 HTTP 重定向。注册、测试、加载、文本调用（包括魔塔 SSE 流）、魔塔 AIGC 提交与轮询以及 ComfyUI 的工作流提交、上传、轮询和结果下载只要收到 `3xx` 就按 `MODEL_UNAVAILABLE` 失败，Bearer 凭证不会发送到重定向目标。魔塔产物 URL 的下载请求完全不附带该凭证。ComfyUI 取消会调用 `/interrupt` 并把该 `prompt_id` 从 `/queue` 删除；取消失败不会伪造完成结果。魔塔 AIGC 没有文档化的取消确认接口，不猜测调用未公开端点。
 
 ### GET /models/{model_id}/capabilities
 
